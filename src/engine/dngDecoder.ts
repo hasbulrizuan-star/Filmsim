@@ -24,7 +24,9 @@ interface TiffIfd {
   blackRepeatH: number;
   whiteLevel: number;
   asShotNeutral: [number, number, number] | null;
+  asShotWhiteXY: [number, number] | null;
   colorMatrix: number[] | null;
+  forwardMatrix: number[] | null;
   activeArea: [number, number, number, number] | null; // top, left, bottom, right
   subIfds: number[];
   little: boolean;
@@ -109,7 +111,9 @@ function parseIfd(view: DataView, offset: number, little: boolean, visited: Set<
     blackRepeatH: 1,
     whiteLevel: 0,
     asShotNeutral: null,
+    asShotWhiteXY: null,
     colorMatrix: null,
+    forwardMatrix: null,
     activeArea: null,
     subIfds: [],
     little,
@@ -117,6 +121,8 @@ function parseIfd(view: DataView, offset: number, little: boolean, visited: Set<
 
   let cm1: number[] | null = null;
   let cm2: number[] | null = null;
+  let fm1: number[] | null = null;
+  let fm2: number[] | null = null;
 
   for (let i = 0; i < count; i++) {
     const entry = offset + 2 + i * 12;
@@ -244,9 +250,26 @@ function parseIfd(view: DataView, offset: number, little: boolean, visited: Set<
         }
         break;
       }
+      case 0xc629: {
+        const v = readUIntArray(view, entry, type, Math.min(num, 2), little);
+        if (v.length === 2 && v[0] > 0.1 && v[0] < 0.8 && v[1] > 0.1 && v[1] < 0.8) {
+          ifd.asShotWhiteXY = [v[0], v[1]];
+        }
+        break;
+      }
       case 0xc68d: {
         const v = readUIntArray(view, entry, type, Math.min(num, 4), little);
         if (v.length === 4) ifd.activeArea = [v[0], v[1], v[2], v[3]];
+        break;
+      }
+      case 0xc714: {
+        const v = readUIntArray(view, entry, type, Math.min(num, 9), little);
+        if (v.length === 9) fm1 = v;
+        break;
+      }
+      case 0xc715: {
+        const v = readUIntArray(view, entry, type, Math.min(num, 9), little);
+        if (v.length === 9) fm2 = v;
         break;
       }
       default:
@@ -254,8 +277,9 @@ function parseIfd(view: DataView, offset: number, little: boolean, visited: Set<
     }
   }
 
-  // Prefer ColorMatrix2 (usually D65/D55 daylight) over ColorMatrix1 (often StdA tungsten)
+  // Prefer Matrix2 (usually D65/D55 daylight) over Matrix1 (often StdA tungsten)
   ifd.colorMatrix = cm2 ?? cm1;
+  ifd.forwardMatrix = fm2 ?? fm1;
   out.push(ifd);
 
   for (const sub of ifd.subIfds) {
@@ -309,37 +333,97 @@ const XYZ_D50_TO_SRGB = [
   0.0719453, -0.2289914, 1.4052427,
 ];
 
-function buildCamToSrgbMatrix(
+const D50_WHITE: [number, number, number] = [0.9642, 1.0, 0.8249];
+
+function resolveWhiteBalanceGain(
+  neutral: [number, number, number] | null,
+  whiteXY: [number, number] | null,
   colorMatrix: number[] | null,
-  wbGain: [number, number, number],
-): number[] {
-  const identity = [1, 0, 0, 0, 1, 0, 0, 0, 1];
-  if (!colorMatrix) return identity;
+): [number, number, number] {
+  const clampGain = (g: number) => (Number.isFinite(g) ? Math.max(0.25, Math.min(4.5, g)) : 1);
 
-  const camToXyz = invert3x3(colorMatrix);
-  if (!camToXyz) return identity;
-
-  // Apply AsShotNeutral white balance in camera space before converting to XYZ -> sRGB
-  const wbDiag = [
-    wbGain[0], 0, 0,
-    0, wbGain[1], 0,
-    0, 0, wbGain[2],
-  ];
-  const combined = mul3x3(XYZ_D50_TO_SRGB, mul3x3(camToXyz, wbDiag));
-
-  // Normalize rows so white-balanced [1, 1, 1] stays neutral [1, 1, 1]
-  const out = new Array<number>(9);
-  for (let r = 0; r < 3; r++) {
-    const s = combined[r * 3] + combined[r * 3 + 1] + combined[r * 3 + 2];
-    if (!Number.isFinite(s) || Math.abs(s) < 0.05) return identity;
-    out[r * 3] = combined[r * 3] / s;
-    out[r * 3 + 1] = combined[r * 3 + 1] / s;
-    out[r * 3 + 2] = combined[r * 3 + 2] / s;
+  if (neutral && neutral[0] > 0 && neutral[1] > 0 && neutral[2] > 0) {
+    return [clampGain(neutral[1] / neutral[0]), 1, clampGain(neutral[1] / neutral[2])];
   }
 
-  // Sanity guard against inverted/corrupt vendor matrices
-  if (out[0] < 0.4 || out[4] < 0.4 || out[8] < 0.4) return identity;
+  if (whiteXY && colorMatrix) {
+    const [wx, wy] = whiteXY;
+    const xyz: [number, number, number] = [wx / wy, 1, (1 - wx - wy) / wy];
+    const camR = colorMatrix[0] * xyz[0] + colorMatrix[1] * xyz[1] + colorMatrix[2] * xyz[2];
+    const camG = colorMatrix[3] * xyz[0] + colorMatrix[4] * xyz[1] + colorMatrix[5] * xyz[2];
+    const camB = colorMatrix[6] * xyz[0] + colorMatrix[7] * xyz[1] + colorMatrix[8] * xyz[2];
+    if (camR > 1e-4 && camG > 1e-4 && camB > 1e-4) {
+      return [clampGain(camG / camR), 1, clampGain(camG / camB)];
+    }
+  }
+
+  return [1, 1, 1];
+}
+
+function normalizeMatrixRows(m: number[]): number[] | null {
+  const out = new Array<number>(9);
+  for (let r = 0; r < 3; r++) {
+    const s = m[r * 3] + m[r * 3 + 1] + m[r * 3 + 2];
+    if (!Number.isFinite(s) || Math.abs(s) < 0.05) return null;
+    out[r * 3] = m[r * 3] / s;
+    out[r * 3 + 1] = m[r * 3 + 1] / s;
+    out[r * 3 + 2] = m[r * 3 + 2] / s;
+  }
+  // Strict sanity bounds so a corrupt vendor matrix can never blow up a color channel
+  for (let i = 0; i < 9; i++) {
+    if (!Number.isFinite(out[i]) || Math.abs(out[i]) > 4.0) return null;
+  }
+  if (out[0] < 0.5 || out[0] > 3.5 || out[4] < 0.5 || out[4] > 3.5 || out[8] < 0.5 || out[8] > 3.5) {
+    return null;
+  }
   return out;
+}
+
+/**
+ * Builds a matrix mapping WHITE-BALANCED camera RGB -> Linear sRGB D65.
+ * Never bakes WB gains inside before row-normalization (which can explode the green row).
+ */
+function buildCamWbToSrgbMatrix(
+  colorMatrix: number[] | null,
+  forwardMatrix: number[] | null,
+): number[] {
+  const identity = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+
+  // 1. Prefer DNG ForwardMatrix (maps white-balanced camera RGB directly to XYZ D50)
+  if (forwardMatrix) {
+    const m = normalizeMatrixRows(mul3x3(XYZ_D50_TO_SRGB, forwardMatrix));
+    if (m) return m;
+  }
+
+  // 2. Fallback: D50-normalized ColorMatrix (maps XYZ D50 -> camera RGB)
+  if (colorMatrix) {
+    const d0 =
+      colorMatrix[0] * D50_WHITE[0] +
+      colorMatrix[1] * D50_WHITE[1] +
+      colorMatrix[2] * D50_WHITE[2];
+    const d1 =
+      colorMatrix[3] * D50_WHITE[0] +
+      colorMatrix[4] * D50_WHITE[1] +
+      colorMatrix[5] * D50_WHITE[2];
+    const d2 =
+      colorMatrix[6] * D50_WHITE[0] +
+      colorMatrix[7] * D50_WHITE[1] +
+      colorMatrix[8] * D50_WHITE[2];
+    if (Math.abs(d0) > 1e-4 && Math.abs(d1) > 1e-4 && Math.abs(d2) > 1e-4) {
+      const cmNorm = [
+        colorMatrix[0] / d0, colorMatrix[1] / d0, colorMatrix[2] / d0,
+        colorMatrix[3] / d1, colorMatrix[4] / d1, colorMatrix[5] / d1,
+        colorMatrix[6] / d2, colorMatrix[7] / d2, colorMatrix[8] / d2,
+      ];
+      const camToXyz = invert3x3(cmNorm);
+      if (camToXyz) {
+        const m = normalizeMatrixRows(mul3x3(XYZ_D50_TO_SRGB, camToXyz));
+        if (m) return m;
+      }
+    }
+  }
+
+  return identity;
 }
 
 function readPackedSample(
@@ -463,7 +547,9 @@ function decodeCfaBayerIfd(
   view: DataView,
   rootOrientation: number,
   colorMatrixFallback: number[] | null,
+  forwardMatrixFallback: number[] | null,
   wbFallback: [number, number, number] | null,
+  whiteXyFallback: [number, number] | null,
 ): DngDecodeResult | null {
   const readSample = makePixelReader(ifd, bytes, view);
   if (!readSample) return null;
@@ -514,22 +600,19 @@ function decodeCfaBayerIfd(
   };
 
   const cfaColor = (x: number, y: number): number => {
-    return pat[(y % patH) * patW + (x % patW)] ?? 1;
+    const ly = ((y - cropY0) % patH + patH) % patH;
+    const lx = ((x - cropX0) % patW + patW) % patW;
+    return pat[ly * patW + lx] ?? 1;
   };
 
-  const neutral = ifd.asShotNeutral ?? wbFallback;
-  let wb: [number, number, number] = [1, 1, 1];
-  if (neutral && neutral[0] > 0 && neutral[1] > 0 && neutral[2] > 0) {
-    wb = [neutral[1] / neutral[0], 1, neutral[1] / neutral[2]];
-  }
-  const m = buildCamToSrgbMatrix(ifd.colorMatrix ?? colorMatrixFallback, wb);
-
-  // If matrix fell back to identity, apply WB directly
-  const matrixIsIdentity =
-    Math.abs(m[0] - 1) < 1e-4 &&
-    Math.abs(m[1]) < 1e-4 &&
-    Math.abs(m[4] - 1) < 1e-4 &&
-    Math.abs(m[8] - 1) < 1e-4;
+  const cm = ifd.colorMatrix ?? colorMatrixFallback;
+  const fm = ifd.forwardMatrix ?? forwardMatrixFallback;
+  const wb = resolveWhiteBalanceGain(
+    ifd.asShotNeutral ?? wbFallback,
+    ifd.asShotWhiteXY ?? whiteXyFallback,
+    cm,
+  );
+  const m = buildCamWbToSrgbMatrix(cm, fm);
 
   const canvas = document.createElement('canvas');
   canvas.width = outW;
@@ -625,24 +708,14 @@ function decodeCfaBayerIfd(
         }
       }
 
-      // White balance & Camera->sRGB transform
+      // Apply white balance gains FIRST, then convert WB camera RGB -> Linear sRGB
       const wr = r * wb[0];
       const wg = g * wb[1];
       const wbB = b * wb[2];
 
-      let sr: number;
-      let sg: number;
-      let sb: number;
-      if (matrixIsIdentity) {
-        sr = wr;
-        sg = wg;
-        sb = wbB;
-      } else {
-        // Matrix already includes wbDiag normalized to white
-        sr = m[0] * r + m[1] * g + m[2] * b;
-        sg = m[3] * r + m[4] * g + m[5] * b;
-        sb = m[6] * r + m[7] * g + m[8] * b;
-      }
+      const sr = m[0] * wr + m[1] * wg + m[2] * wbB;
+      const sg = m[3] * wr + m[4] * wg + m[5] * wbB;
+      const sb = m[6] * wr + m[7] * wg + m[8] * wbB;
 
       const idx = (oy * outW + ox) * 4;
       dst[idx] = linToSrgbByte(softHighlightRolloff(sr));
@@ -663,6 +736,10 @@ function decodeRgbIfd(
   view: DataView,
   rootOrientation: number,
   isLinearRaw: boolean,
+  colorMatrixFallback: number[] | null,
+  forwardMatrixFallback: number[] | null,
+  wbFallback: [number, number, number] | null,
+  whiteXyFallback: [number, number] | null,
 ): DngDecodeResult | null {
   const readSample = makePixelReader(ifd, bytes, view);
   if (!readSample) return null;
@@ -677,12 +754,16 @@ function decodeRgbIfd(
   const outW = Math.max(1, Math.round(ifd.width * scale));
   const outH = Math.max(1, Math.round(ifd.height * scale));
 
-  const neutral = ifd.asShotNeutral;
-  const wb: [number, number, number] =
-    isLinearRaw && neutral && neutral[0] > 0 && neutral[1] > 0 && neutral[2] > 0
-      ? [neutral[1] / neutral[0], 1, neutral[1] / neutral[2]]
-      : [1, 1, 1];
-  const m = isLinearRaw ? buildCamToSrgbMatrix(ifd.colorMatrix, wb) : null;
+  const cm = ifd.colorMatrix ?? colorMatrixFallback;
+  const fm = ifd.forwardMatrix ?? forwardMatrixFallback;
+  const wb: [number, number, number] = isLinearRaw
+    ? resolveWhiteBalanceGain(
+        ifd.asShotNeutral ?? wbFallback,
+        ifd.asShotWhiteXY ?? whiteXyFallback,
+        cm,
+      )
+    : [1, 1, 1];
+  const m = isLinearRaw ? buildCamWbToSrgbMatrix(cm, fm) : null;
 
   const canvas = document.createElement('canvas');
   canvas.width = outW;
@@ -703,9 +784,12 @@ function decodeRgbIfd(
       const idx = (oy * outW + ox) * 4;
 
       if (isLinearRaw) {
-        const sr = m ? m[0] * rRaw + m[1] * gRaw + m[2] * bRaw : rRaw * wb[0];
-        const sg = m ? m[3] * rRaw + m[4] * gRaw + m[5] * bRaw : gRaw * wb[1];
-        const sb = m ? m[6] * rRaw + m[7] * gRaw + m[8] * bRaw : bRaw * wb[2];
+        const wr = rRaw * wb[0];
+        const wg = gRaw * wb[1];
+        const wbB = bRaw * wb[2];
+        const sr = m ? m[0] * wr + m[1] * wg + m[2] * wbB : wr;
+        const sg = m ? m[3] * wr + m[4] * wg + m[5] * wbB : wg;
+        const sb = m ? m[6] * wr + m[7] * wg + m[8] * wbB : wbB;
         dst[idx] = linToSrgbByte(softHighlightRolloff(sr));
         dst[idx + 1] = linToSrgbByte(softHighlightRolloff(sg));
         dst[idx + 2] = linToSrgbByte(softHighlightRolloff(sb));
@@ -769,7 +853,9 @@ export function decodeUncompressedDng(buffer: ArrayBuffer): DngInspectSummary {
 
   const rootOrientation = ifds[0].orientation || 1;
   const colorMatrixFallback = ifds.find((i) => i.colorMatrix)?.colorMatrix ?? null;
+  const forwardMatrixFallback = ifds.find((i) => i.forwardMatrix)?.forwardMatrix ?? null;
   const wbFallback = ifds.find((i) => i.asShotNeutral)?.asShotNeutral ?? null;
+  const whiteXyFallback = ifds.find((i) => i.asShotWhiteXY)?.asShotWhiteXY ?? null;
 
   // 1. Prefer largest uncompressed CFA Bayer image (true RAW sensor data!)
   const cfaCandidates = ifds
@@ -785,7 +871,16 @@ export function decodeUncompressedDng(buffer: ArrayBuffer): DngInspectSummary {
     .sort((a, b) => b.width * b.height - a.width * a.height);
 
   for (const ifd of cfaCandidates) {
-    const decoded = decodeCfaBayerIfd(ifd, bytes, view, rootOrientation, colorMatrixFallback, wbFallback);
+    const decoded = decodeCfaBayerIfd(
+      ifd,
+      bytes,
+      view,
+      rootOrientation,
+      colorMatrixFallback,
+      forwardMatrixFallback,
+      wbFallback,
+      whiteXyFallback,
+    );
     if (decoded) return { result: decoded, diagnostic: null };
   }
 
@@ -804,7 +899,17 @@ export function decodeUncompressedDng(buffer: ArrayBuffer): DngInspectSummary {
     .sort((a, b) => b.width * b.height - a.width * a.height);
 
   for (const ifd of rgbCandidates) {
-    const decoded = decodeRgbIfd(ifd, bytes, view, rootOrientation, ifd.photometric === 34892);
+    const decoded = decodeRgbIfd(
+      ifd,
+      bytes,
+      view,
+      rootOrientation,
+      ifd.photometric === 34892,
+      colorMatrixFallback,
+      forwardMatrixFallback,
+      wbFallback,
+      whiteXyFallback,
+    );
     if (decoded) return { result: decoded, diagnostic: null };
   }
 

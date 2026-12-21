@@ -10,10 +10,10 @@ export interface WbPreset {
 
 export const WB_PRESETS: WbPreset[] = [
   { id: 'daylight', label: 'Day', kelvin: 5500, warmth: 0, tint: 0 },
-  { id: 'cloudy', label: 'Cloudy', kelvin: 6500, warmth: 20, tint: 4 },
-  { id: 'shade', label: 'Shade', kelvin: 7500, warmth: 40, tint: 8 },
-  { id: 'tungsten', label: 'Tungsten', kelvin: 3200, warmth: -76, tint: 4 },
-  { id: 'fluorescent', label: 'Fluor', kelvin: 4200, warmth: -43, tint: 22 },
+  { id: 'cloudy', label: 'Cloudy', kelvin: 6500, warmth: 12, tint: 2 },
+  { id: 'shade', label: 'Shade', kelvin: 7500, warmth: 24, tint: 4 },
+  { id: 'tungsten', label: 'Tungsten', kelvin: 3200, warmth: -45, tint: 2 },
+  { id: 'fluorescent', label: 'Fluor', kelvin: 4200, warmth: -25, tint: 18 },
 ];
 
 export function warmthToKelvin(warmth: number): number {
@@ -38,12 +38,12 @@ export function solveWhiteBalanceFromLinear(
   const g = Math.max(1e-4, gIn);
   const b = Math.max(1e-4, bIn);
 
-  const w = Math.log2(b / r) / 1.3;
-  const warmth = Math.max(-100, Math.min(100, Math.round((w / 0.5) * 100)));
+  const w = Math.log2(b / r) / 1.44;
+  const warmth = Math.max(-100, Math.min(100, Math.round((w / 0.85) * 100)));
 
   const rbGeo = Math.sqrt(r * b);
-  const t = (Math.log2(g / rbGeo) - 0.04 * Math.abs(w)) / 0.74;
-  const tint = Math.max(-100, Math.min(100, Math.round((t / 0.28) * 100)));
+  const t = Math.log2(g / rbGeo) - 0.04 * Math.abs(w);
+  const tint = Math.max(-100, Math.min(100, Math.round((t / 0.85) * 100)));
 
   return { warmth, tint };
 }

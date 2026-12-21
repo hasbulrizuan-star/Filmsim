@@ -1,4 +1,4 @@
-name: Build Native APK & EXE
+name: Build Android APK
 
 on:
   workflow_dispatch:
@@ -55,7 +55,7 @@ jobs:
         shell: bash
         run: |
           python3 - <<'PY'
-          import os, re
+          import os
 
           manifest_path = "android/app/src/main/AndroidManifest.xml"
           with open(manifest_path, "r", encoding="utf-8") as f:
@@ -153,71 +153,4 @@ jobs:
         with:
           name: FilmSim-Pocket-Android-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-
-  build-windows-exe:
-    name: Windows EXE
-    runs-on: windows-latest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Install dependencies
-        shell: bash
-        run: npm install --no-audit --no-fund --legacy-peer-deps
-
-      - name: Bundle offline libraw-wasm (best effort)
-        shell: bash
-        run: |
-          npm install --no-save --no-audit --no-fund --legacy-peer-deps libraw-wasm || true
-          mkdir -p public/libraw-wasm
-          if [ -d node_modules/libraw-wasm/dist ]; then
-            cp -r node_modules/libraw-wasm/dist/* public/libraw-wasm/
-          elif [ -f node_modules/libraw-wasm/index.mjs ]; then
-            cp -r node_modules/libraw-wasm/* public/libraw-wasm/
-          fi
-
-      - name: Build web assets
-        shell: bash
-        run: npm run build
-
-      - name: Prepare isolated Electron app folder
-        shell: bash
-        run: |
-          rm -rf build-app release
-          mkdir -p build-app
-          cp -r dist build-app/dist
-          cp -r electron build-app/electron
-          cat <<'EOF' > build-app/package.json
-          {
-            "name": "filmsim-pocket",
-            "productName": "FilmSim Pocket",
-            "version": "1.0.0",
-            "description": "Linear-light film simulation studio with RAW decoding and 3D LUTs",
-            "author": "FilmSim Pocket",
-            "main": "electron/main.cjs"
-          }
-          EOF
-
-      - name: Package Windows EXE (Installer + Portable)
-        shell: bash
-        env:
-          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-        run: |
-          npm install --no-save --no-audit --no-fund --legacy-peer-deps electron electron-builder
-          ELECTRON_VER=$(node -p "require('./node_modules/electron/package.json').version")
-          echo "Using Electron version: $ELECTRON_VER"
-          npx electron-builder --config electron-builder.json --win --config.electronVersion="$ELECTRON_VER"
-          ls -la release/
-
-      - name: Upload Windows EXE
-        uses: actions/upload-artifact@v4
-        with:
-          name: FilmSim-Pocket-Windows-EXE
-          path: release/*.exe
           if-no-files-found: error

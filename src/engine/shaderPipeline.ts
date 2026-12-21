@@ -75,12 +75,12 @@ float luma709(vec3 c) {
 }
 
 vec3 applyWhiteBalance(vec3 lin, float warmth, float tint) {
-  float w = warmth * 0.50;
-  float t = tint * 0.28;
+  float w = warmth * 0.85;
+  float t = tint * 0.85;
   vec3 gain = vec3(
-    exp2(w * 0.65 + t * 0.32),
-    exp2(-abs(w) * 0.04 - t * 0.42),
-    exp2(-w * 0.65 + t * 0.32)
+    exp2(w * 0.72 + t * 0.42),
+    exp2(-abs(w) * 0.04 - t * 0.58),
+    exp2(-w * 0.72 + t * 0.42)
   );
   return lin * gain;
 }
@@ -909,11 +909,11 @@ export function renderFallback2D(
 
   const strength = adj.strength / 100;
   const expMul = Math.pow(2, adj.exposure + (autoOn ? params.autoBase.ev : 0));
-  const wbW = (adj.warmth / 100) * 0.50;
-  const wbT = (adj.tint / 100) * 0.28;
-  const wbR = Math.pow(2, wbW * 0.65 + wbT * 0.32) * (autoOn ? params.autoBase.wbGain[0] : 1);
-  const wbG = Math.pow(2, -Math.abs(wbW) * 0.04 - wbT * 0.42) * (autoOn ? params.autoBase.wbGain[1] : 1);
-  const wbB = Math.pow(2, -wbW * 0.65 + wbT * 0.32) * (autoOn ? params.autoBase.wbGain[2] : 1);
+  const wbW = (adj.warmth / 100) * 0.85;
+  const wbT = (adj.tint / 100) * 0.85;
+  const wbR = Math.pow(2, wbW * 0.72 + wbT * 0.42) * (autoOn ? params.autoBase.wbGain[0] : 1);
+  const wbG = Math.pow(2, -Math.abs(wbW) * 0.04 - wbT * 0.58) * (autoOn ? params.autoBase.wbGain[1] : 1);
+  const wbB = Math.pow(2, -wbW * 0.72 + wbT * 0.42) * (autoOn ? params.autoBase.wbGain[2] : 1);
 
   const hi = adj.highlights / 100 - (autoOn ? params.autoBase.highlightRecovery : 0);
   const sh = adj.shadows / 100 + (autoOn ? params.autoBase.shadowLift : 0);
