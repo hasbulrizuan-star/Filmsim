@@ -93,6 +93,7 @@ jobs:
               import android.content.ContentResolver;
               import android.content.ContentValues;
               import android.content.Context;
+              import android.content.Intent;
               import android.content.pm.PackageManager;
               import android.graphics.ImageFormat;
               import android.graphics.Rect;
@@ -116,6 +117,7 @@ jobs:
               import android.os.Handler;
               import android.os.HandlerThread;
               import android.provider.MediaStore;
+              import android.provider.Settings;
               import android.util.Base64;
               import android.util.Range;
               import android.util.Size;
@@ -123,11 +125,14 @@ jobs:
               import android.view.Surface;
               import android.view.WindowManager;
               import android.webkit.JavascriptInterface;
+              import android.webkit.PermissionRequest;
+              import android.webkit.WebSettings;
               import android.webkit.WebView;
               import androidx.annotation.NonNull;
               import androidx.core.app.ActivityCompat;
               import androidx.core.content.ContextCompat;
               import com.getcapacitor.BridgeActivity;
+              import com.getcapacitor.BridgeWebChromeClient;
               import java.io.File;
               import java.io.FileInputStream;
               import java.io.FileOutputStream;
@@ -143,6 +148,7 @@ jobs:
               import java.util.Map;
               import java.util.Set;
               import java.util.UUID;
+              import java.util.concurrent.ExecutorService;
               import java.util.concurrent.Executors;
               import org.json.JSONArray;
               import org.json.JSONObject;
@@ -151,17 +157,83 @@ jobs:
                   private static final int PERMISSION_REQUEST_CODE = 4001;
                   private float savedScreenBrightness = -1.0f;
 
+                  private boolean lastKnownCameraGranted = false;
+
                   @Override
                   public void onCreate(Bundle savedInstanceState) {
                       super.onCreate(savedInstanceState);
                       if (this.bridge != null && this.bridge.getWebView() != null) {
+                          WebView wv = this.bridge.getWebView();
+                          WebSettings ws = wv.getSettings();
+                          ws.setMediaPlaybackRequiresUserGesture(false);
+                          ws.setJavaScriptEnabled(true);
                           savedScreenBrightness = getWindow().getAttributes().screenBrightness;
-                          this.bridge.getWebView().addJavascriptInterface(
+                          wv.addJavascriptInterface(
                               new FilmSimBridge(this),
                               "AndroidFilmSim"
                           );
+                          wv.setWebChromeClient(new BridgeWebChromeClient(this.bridge) {
+                              @Override
+                              public void onPermissionRequest(final PermissionRequest request) {
+                                  boolean wantsCamera = false;
+                                  if (request != null && request.getResources() != null) {
+                                      for (String res : request.getResources()) {
+                                          if (PermissionRequest.RESOURCE_VIDEO_CAPTURE.equals(res)) {
+                                              wantsCamera = true;
+                                              break;
+                                          }
+                                      }
+                                  }
+                                  if (wantsCamera && ContextCompat.checkSelfPermission(
+                                          MainActivity.this, Manifest.permission.CAMERA)
+                                          == PackageManager.PERMISSION_GRANTED) {
+                                      request.grant(new String[]{ PermissionRequest.RESOURCE_VIDEO_CAPTURE });
+                                      return;
+                                  }
+                                  super.onPermissionRequest(request);
+                              }
+                          });
                       }
+                      lastKnownCameraGranted = ContextCompat.checkSelfPermission(
+                          this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
                       requestRuntimePermissions();
+                  }
+
+                  @Override
+                  public void onResume() {
+                      super.onResume();
+                      boolean granted = ContextCompat.checkSelfPermission(
+                          this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+                      if (granted != lastKnownCameraGranted) {
+                          lastKnownCameraGranted = granted;
+                          notifyPermissionsUpdated(granted);
+                      }
+                  }
+
+                  @Override
+                  public void onRequestPermissionsResult(int requestCode, @NonNull String[] permissions, @NonNull int[] grantResults) {
+                      super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+                      if (requestCode == PERMISSION_REQUEST_CODE) {
+                          boolean granted = ContextCompat.checkSelfPermission(
+                              this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+                          lastKnownCameraGranted = granted;
+                          notifyPermissionsUpdated(granted);
+                      }
+                  }
+
+                  private void notifyPermissionsUpdated(final boolean cameraGranted) {
+                      runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              if (bridge != null && bridge.getWebView() != null) {
+                                  bridge.getWebView().evaluateJavascript(
+                                      "if(window.__filmsimPermissionsUpdated){window.__filmsimPermissionsUpdated(" +
+                                      (cameraGranted ? "true" : "false") + ");}",
+                                      null
+                                  );
+                              }
+                          }
+                      });
                   }
 
                   private void requestRuntimePermissions() {
@@ -262,6 +334,37 @@ jobs:
                           if (mm >= 100) return "periscope";
                           if (mm >= 42) return "tele";
                           return "wide";
+                      }
+
+                      @JavascriptInterface
+                      public boolean hasCameraPermission() {
+                          return ContextCompat.checkSelfPermission(
+                              context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
+                      }
+
+                      @JavascriptInterface
+                      public void requestCameraPermission() {
+                          runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  requestRuntimePermissions();
+                              }
+                          });
+                      }
+
+                      @JavascriptInterface
+                      public void openAppSettings() {
+                          runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  try {
+                                      Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                                      intent.setData(Uri.fromParts("package", getPackageName(), null));
+                                      intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                                      startActivity(intent);
+                                  } catch (Exception ignored) {}
+                              }
+                          });
                       }
 
                       @JavascriptInterface
@@ -410,12 +513,14 @@ jobs:
                               final int jpegOrientation = computeJpegOrientation(targetCc);
                               final ImageReader reader = ImageReader.newInstance(best.getWidth(), best.getHeight(), ImageFormat.JPEG, 2);
                               final CameraDevice[] deviceHolder = new CameraDevice[1];
+                              final ExecutorService[] execHolder = new ExecutorService[1];
                               final boolean[] done = new boolean[]{ false };
 
                               final Runnable cleanup = new Runnable() {
                                   @Override
                                   public void run() {
                                       try { if (deviceHolder[0] != null) deviceHolder[0].close(); } catch (Exception ignored) {}
+                                      try { if (execHolder[0] != null) execHolder[0].shutdownNow(); } catch (Exception ignored) {}
                                       try { reader.close(); } catch (Exception ignored) {}
                                       try { thread.quitSafely(); } catch (Exception ignored) {}
                                   }
@@ -524,10 +629,11 @@ jobs:
                                           if (usePhysical && Build.VERSION.SDK_INT >= 28) {
                                               OutputConfiguration outCfg = new OutputConfiguration(surface);
                                               outCfg.setPhysicalCameraId(physicalId);
+                                              execHolder[0] = Executors.newSingleThreadExecutor();
                                               SessionConfiguration sc = new SessionConfiguration(
                                                   SessionConfiguration.SESSION_REGULAR,
                                                   Collections.singletonList(outCfg),
-                                                  Executors.newSingleThreadExecutor(),
+                                                  execHolder[0],
                                                   sessionCb
                                               );
                                               camera.createCaptureSession(sc);

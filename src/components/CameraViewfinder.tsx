@@ -17,7 +17,10 @@ import {
   FlashMode,
   getNativeCameraSensors,
   hasNativeCameraBridge,
+  hasNativeCameraPermission,
   NativeCameraSensor,
+  openNativeAppSettings,
+  requestNativeCameraPermission,
   setNativeScreenFlashBrightness,
   setNativeTorch,
 } from '../engine/nativeCamera';
@@ -232,6 +235,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const [ready, setReady] = useState(false);
   const [switchingLabel, setSwitchingLabel] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [needsPermission, setNeedsPermission] = useState(false);
+  const attemptIdRef = useRef(0);
 
   const [flashMode, setFlashMode] = useState<FlashMode>('off');
   const [screenFlashBurst, setScreenFlashBurst] = useState(false);
@@ -346,13 +351,84 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     [],
   );
 
+  const withTimeout = <T,>(promise: Promise<T>, ms: number, label: string): Promise<T> =>
+    new Promise<T>((resolve, reject) => {
+      const id = window.setTimeout(() => {
+        reject(new Error(`${label} timed out`));
+      }, ms);
+      promise.then(
+        (val) => {
+          window.clearTimeout(id);
+          resolve(val);
+        },
+        (err) => {
+          window.clearTimeout(id);
+          reject(err);
+        },
+      );
+    });
+
+  const attachAndPlayStream = useCallback(async (stream: MediaStream, attemptId: number): Promise<boolean> => {
+    let video = videoRef.current;
+    for (let wait = 0; !video && wait < 10; wait++) {
+      if (attemptId !== attemptIdRef.current) return false;
+      await new Promise((r) => setTimeout(r, 40));
+      video = videoRef.current;
+    }
+    if (!video || attemptId !== attemptIdRef.current) return false;
+    video.srcObject = stream;
+    video.muted = true;
+    video.playsInline = true;
+
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.clearTimeout(timer);
+        video.removeEventListener('playing', done);
+        video.removeEventListener('loadeddata', done);
+        video.removeEventListener('loadedmetadata', onMeta);
+        resolve();
+      };
+      const onMeta = () => {
+        video.play().catch(() => {});
+        if (video.videoWidth > 0) done();
+      };
+      const timer = window.setTimeout(done, 2500);
+      video.addEventListener('playing', done);
+      video.addEventListener('loadeddata', done);
+      video.addEventListener('loadedmetadata', onMeta);
+      video.play().then(() => {
+        if (video.videoWidth > 0 || video.readyState >= 2) done();
+      }).catch(() => {
+        // Keep waiting briefly for loadeddata / playing event or timeout
+      });
+    });
+
+    if (attemptId !== attemptIdRef.current) return false;
+    return true;
+  }, []);
+
   const startCamera = useCallback(
     async (mode: 'environment' | 'user', preferredDeviceId?: string, mmHint?: string) => {
+      const attemptId = ++attemptIdRef.current;
       await disableTorch();
       stopStream();
       setError(null);
+      setNeedsPermission(false);
       setSwitchingLabel(mmHint ? `Switching to ${mmHint}…` : 'Opening camera…');
       setPreviewCropScale(1);
+
+      // Inside Android APK: verify runtime CAMERA permission BEFORE calling getUserMedia()
+      // so WebView never deadlocks waiting on a racing Android permission dialog.
+      const nativePerm = hasNativeCameraPermission();
+      if (nativePerm === false) {
+        setNeedsPermission(true);
+        setError('Allow camera permission to start the live viewfinder, or open photos from your gallery.');
+        setSwitchingLabel(null);
+        return;
+      }
 
       // Discover ALL native Android Camera2 physical sensors (ultrawide, wide, tele, periscope, front!)
       const native = getNativeCameraSensors();
@@ -369,35 +445,103 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         return;
       }
 
-      const buildConstraints = (deviceId?: string): MediaStreamConstraints => {
-        const video: MediaTrackConstraints = {
-          width: { ideal: 3840 },
-          height: { ideal: 2880 },
-        };
-        if (deviceId) {
-          video.deviceId = { exact: deviceId };
-        } else {
-          video.facingMode = { ideal: mode };
+      const candidates: MediaStreamConstraints[] = [];
+      if (preferredDeviceId) {
+        candidates.push({
+          video: {
+            deviceId: { exact: preferredDeviceId },
+            width: { ideal: 1920 },
+            height: { ideal: 1440 },
+          },
+          audio: false,
+        });
+      }
+      candidates.push({
+        video: {
+          facingMode: { ideal: mode },
+          width: { ideal: 1920 },
+          height: { ideal: 1440 },
+        },
+        audio: false,
+      });
+      candidates.push({
+        video: { facingMode: mode },
+        audio: false,
+      });
+      candidates.push({
+        video: true,
+        audio: false,
+      });
+
+      let acquiredStream: MediaStream | null = null;
+      let lastErr: unknown = null;
+
+      for (let i = 0; i < candidates.length; i++) {
+        if (attemptId !== attemptIdRef.current) return;
+        setSwitchingLabel(
+          i === 0
+            ? mmHint
+              ? `Switching to ${mmHint}…`
+              : 'Starting camera…'
+            : 'Connecting camera feed…',
+        );
+        try {
+          const stream = await withTimeout(
+            navigator.mediaDevices.getUserMedia(candidates[i]),
+            8000,
+            'Camera startup',
+          );
+          if (attemptId !== attemptIdRef.current) {
+            stream.getTracks().forEach((t) => t.stop());
+            return;
+          }
+          acquiredStream = stream;
+          break;
+        } catch (err) {
+          lastErr = err;
+          if (err instanceof DOMException && err.name === 'NotAllowedError') {
+            break;
+          }
         }
-        return { video, audio: false };
-      };
+      }
+
+      if (!acquiredStream) {
+        if (attemptId !== attemptIdRef.current) return;
+        const isDenied =
+          lastErr instanceof DOMException &&
+          (lastErr.name === 'NotAllowedError' || lastErr.name === 'PermissionDeniedError');
+        setNeedsPermission(isDenied);
+        const detail =
+          lastErr instanceof Error && lastErr.message
+            ? ` (${lastErr.message})`
+            : '';
+        setError(
+          isDenied
+            ? 'Camera permission is blocked. Allow camera access or open photos from your gallery.'
+            : `Could not start live camera preview${detail}. Try Retry, Device camera, or Open gallery.`,
+        );
+        setSwitchingLabel(null);
+        return;
+      }
 
       try {
-        const stream = await navigator.mediaDevices.getUserMedia(buildConstraints(preferredDeviceId));
-        streamRef.current = stream;
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          await videoRef.current.play();
-          setReady(true);
+        streamRef.current = acquiredStream;
+        setSwitchingLabel('Starting preview…');
+        const stillCurrent = await attachAndPlayStream(acquiredStream, attemptId);
+        if (!stillCurrent) {
+          acquiredStream.getTracks().forEach((t) => t.stop());
+          return;
         }
+        setReady(true);
 
-        const track = stream.getVideoTracks()[0];
+        const track = acquiredStream.getVideoTracks()[0];
         const devId = track?.getSettings?.().deviceId || preferredDeviceId || '';
         setActiveDeviceId(devId);
 
         let discovered: LensOption[] = [];
         try {
           const allDevices = await navigator.mediaDevices.enumerateDevices();
+          if (attemptId !== attemptIdRef.current) return;
           discovered = buildWebLensList(allDevices);
           setWebLenses(discovered);
         } catch {
@@ -427,47 +571,49 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           }
         }
 
-        inspectTrackCapabilities(stream, mode, devId);
-      } catch (err) {
-        try {
-          const fallbackStream = await navigator.mediaDevices.getUserMedia({
-            video: { facingMode: { ideal: mode } },
-            audio: false,
-          });
-          streamRef.current = fallbackStream;
-          if (videoRef.current) {
-            videoRef.current.srcObject = fallbackStream;
-            await videoRef.current.play();
-            setReady(true);
-          }
-          const track = fallbackStream.getVideoTracks()[0];
-          const devId = track?.getSettings?.().deviceId || '';
-          setActiveDeviceId(devId);
-          inspectTrackCapabilities(fallbackStream, mode, devId);
-        } catch {
-          const msg =
-            err instanceof DOMException && err.name === 'NotAllowedError'
-              ? 'Camera permission is blocked. Allow camera access in settings or open photos from your gallery.'
-              : 'No live camera detected on this device. You can still shoot via device camera or open your gallery.';
-          setError(msg);
-        }
+        inspectTrackCapabilities(acquiredStream, mode, devId);
       } finally {
-        setSwitchingLabel(null);
+        if (attemptId === attemptIdRef.current) {
+          setSwitchingLabel(null);
+        }
       }
     },
-    [stopStream, disableTorch, inspectTrackCapabilities],
+    [stopStream, disableTorch, inspectTrackCapabilities, attachAndPlayStream],
   );
+
+  // Listen for native Android permission dialog results & app-settings returns
+  useEffect(() => {
+    if (!active) return;
+    window.__filmsimPermissionsUpdated = (cameraGranted: boolean) => {
+      if (cameraGranted) {
+        setNeedsPermission(false);
+        setError(null);
+        startCamera(facingMode);
+      } else {
+        setNeedsPermission(true);
+        setError('Camera permission is required for the live viewfinder. Allow access or open your gallery.');
+        setSwitchingLabel(null);
+      }
+    };
+    return () => {
+      if (window.__filmsimPermissionsUpdated) {
+        delete window.__filmsimPermissionsUpdated;
+      }
+    };
+  }, [active, facingMode, startCamera]);
 
   // Start / stop stream when switching between Camera & Edit modes
   useEffect(() => {
     if (active) {
       startCamera(facingMode);
     } else {
+      attemptIdRef.current += 1;
       disableTorch();
       setNativeScreenFlashBrightness(false);
       stopStream();
     }
     return () => {
+      attemptIdRef.current += 1;
       disableTorch();
       setNativeScreenFlashBrightness(false);
       stopStream();
@@ -692,6 +838,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           const msg = err instanceof Error ? err.message : 'Native lens capture failed';
           onToast(`${msg} — retrying standard capture`, 'warning');
         } finally {
+          await new Promise((r) => setTimeout(r, 180));
           await startCamera(facingMode, undefined, activeMmLabel);
         }
         return;
@@ -946,19 +1093,43 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             </div>
             <div className="space-y-2">
               <h1 className="text-lg font-semibold text-[#f4f4f5] tracking-tight">
-                Camera unavailable
+                {needsPermission ? 'Camera permission needed' : 'Camera unavailable'}
               </h1>
               <p className="text-sm text-[#a1a1aa] leading-relaxed">{error}</p>
             </div>
             <div className="flex flex-col gap-2.5">
-              <button
-                type="button"
-                onClick={onOpenGallery}
-                className="min-h-[48px] px-5 rounded-xl bg-[#e85d2a] hover:bg-[#f06d3d] text-white text-sm font-medium flex items-center justify-center gap-2 transition-colors"
-              >
-                <ImagePlus className="w-4 h-4" />
-                Open gallery or RAW
-              </button>
+              {needsPermission && hasNativeCameraBridge() ? (
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const started = requestNativeCameraPermission();
+                      if (!started) startCamera(facingMode);
+                    }}
+                    className="min-h-[48px] px-4 rounded-xl bg-[#e85d2a] hover:bg-[#f06d3d] text-white text-sm font-medium transition-colors"
+                  >
+                    Allow camera
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (!openNativeAppSettings()) startCamera(facingMode);
+                    }}
+                    className="min-h-[48px] px-4 rounded-xl bg-[#1c1c1f] hover:bg-[#252529] text-[#f4f4f5] border border-white/10 text-sm font-medium transition-colors"
+                  >
+                    App settings
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onOpenGallery}
+                  className="min-h-[48px] px-5 rounded-xl bg-[#e85d2a] hover:bg-[#f06d3d] text-white text-sm font-medium flex items-center justify-center gap-2 transition-colors"
+                >
+                  <ImagePlus className="w-4 h-4" />
+                  Open gallery or RAW
+                </button>
+              )}
               <div className="grid grid-cols-2 gap-2.5">
                 <button
                   type="button"
@@ -976,6 +1147,16 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                   Retry camera
                 </button>
               </div>
+              {needsPermission && hasNativeCameraBridge() && (
+                <button
+                  type="button"
+                  onClick={onOpenGallery}
+                  className="min-h-[44px] px-4 rounded-xl bg-[#1c1c1f] hover:bg-[#252529] text-[#f4f4f5] border border-white/10 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <ImagePlus className="w-3.5 h-3.5" />
+                  Open gallery or RAW
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onLoadSamples}
@@ -1000,6 +1181,13 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
               playsInline
               muted
               autoPlay
+              onLoadedMetadata={() => {
+                videoRef.current?.play().catch(() => {});
+              }}
+              onPlaying={() => {
+                setReady(true);
+                setSwitchingLabel(null);
+              }}
               className="w-full h-full object-cover transition-transform duration-200"
               style={{
                 filter: LIVE_PROFILE_FILTERS[selectedProfileId],

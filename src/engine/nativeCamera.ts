@@ -14,6 +14,9 @@ export type FlashMode = 'off' | 'auto' | 'on' | 'torch';
 
 export interface AndroidCameraBridge {
   getCameraSensors?: () => string;
+  hasCameraPermission?: () => boolean;
+  requestCameraPermission?: () => void;
+  openAppSettings?: () => void;
   setTorch?: (cameraId: string, enabled: boolean) => boolean;
   setScreenFlashBrightness?: (active: boolean) => void;
   captureNativePhoto?: (
@@ -35,6 +38,42 @@ declare global {
       ok: boolean,
       errorMsg: string,
     ) => void;
+    __filmsimPermissionsUpdated?: (cameraGranted: boolean) => void;
+  }
+}
+
+export function hasNativeCameraPermission(): boolean | null {
+  if (typeof window === 'undefined') return null;
+  const fn = window.AndroidFilmSim?.hasCameraPermission;
+  if (typeof fn !== 'function') return null;
+  try {
+    return Boolean(fn.call(window.AndroidFilmSim));
+  } catch {
+    return null;
+  }
+}
+
+export function requestNativeCameraPermission(): boolean {
+  if (typeof window === 'undefined') return false;
+  const fn = window.AndroidFilmSim?.requestCameraPermission;
+  if (typeof fn !== 'function') return false;
+  try {
+    fn.call(window.AndroidFilmSim);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function openNativeAppSettings(): boolean {
+  if (typeof window === 'undefined') return false;
+  const fn = window.AndroidFilmSim?.openAppSettings;
+  if (typeof fn !== 'function') return false;
+  try {
+    fn.call(window.AndroidFilmSim);
+    return true;
+  } catch {
+    return false;
   }
 }
 
