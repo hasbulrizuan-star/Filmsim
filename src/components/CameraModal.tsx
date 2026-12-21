@@ -1,10 +1,138 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Camera, RefreshCw, Upload, X } from 'lucide-react';
 
 interface CameraModalProps {
   open: boolean;
   onClose: () => void;
   onCapture: (file: File) => void;
+}
+
+interface LensOption {
+  id: string;
+  deviceId: string;
+  facing: 'environment' | 'user';
+  focalMm: number;
+  /** Concise label shown on chip, e.g. "13mm", "24mm", "70mm", "24mm M" */
+  mmLabel: string;
+  rawLabel: string;
+  /** Optional hardware zoom factor when lens is accessed via logical camera zoom */
+  zoomTarget?: number;
+}
+
+const BASE_REAR_MM = 24;
+const BASE_FRONT_MM = 24;
+const FALLBACK_REAR_ORDER_MM = [24, 13, 70, 120, 48, 240];
+const FALLBACK_FRONT_ORDER_MM = [24, 18, 32];
+
+function inferFacing(label: string, fallbackIndex: number): 'environment' | 'user' {
+  const lower = label.toLowerCase();
+  if (/(front|user|selfie|facing front|inner)/.test(lower)) return 'user';
+  if (/(back|rear|environment|facing back|outer|wide|ultra|tele|macro|periscope)/.test(lower)) {
+    return 'environment';
+  }
+  // Common Android/laptop fallback: index 0 is rear/primary, index 1 is front
+  return fallbackIndex === 1 ? 'user' : 'environment';
+}
+
+function inferFocalMm(
+  label: string,
+  facing: 'environment' | 'user',
+  usedMm: Set<number>,
+  facingIndex: number,
+): { mm: number; suffix: string } {
+  const lower = label.toLowerCase();
+
+  // 1. Honor explicit mm focal length if Android camera label reports it (e.g. "23mm", "77 mm")
+  const explicit = lower.match(/\b(\d{2,3})\s*mm\b/);
+  if (explicit) {
+    const val = parseInt(explicit[1], 10);
+    if (val >= 10 && val <= 400) {
+      return { mm: val, suffix: /macro/.test(lower) ? ' M' : '' };
+    }
+  }
+
+  // 2. Semantic lens names commonly emitted by Samsung / Xiaomi / OnePlus / Sony / Pixel WebViews
+  if (/macro/.test(lower)) return { mm: 24, suffix: ' M' };
+  if (/ultra|0\.5x?|super\s*wide/.test(lower)) return { mm: 13, suffix: '' };
+  if (/0\.6x?/.test(lower)) return { mm: 15, suffix: '' };
+  if (/10x/.test(lower)) return { mm: 240, suffix: '' };
+  if (/5x|periscope/.test(lower)) return { mm: 120, suffix: '' };
+  if (/3x|tele/.test(lower)) return { mm: 70, suffix: '' };
+  if (/2x/.test(lower)) return { mm: 48, suffix: '' };
+  if (/1x|main|wide|primary/.test(lower)) {
+    return { mm: facing === 'user' ? BASE_FRONT_MM : BASE_REAR_MM, suffix: '' };
+  }
+
+  // 3. Unlabeled Android secondary cameras (e.g. "camera2 2, facing back")
+  const palette = facing === 'user' ? FALLBACK_FRONT_ORDER_MM : FALLBACK_REAR_ORDER_MM;
+  const candidate = palette[facingIndex] ?? BASE_REAR_MM + facingIndex * 24;
+  if (!usedMm.has(candidate)) return { mm: candidate, suffix: '' };
+  for (const fallback of palette) {
+    if (!usedMm.has(fallback)) return { mm: fallback, suffix: '' };
+  }
+  return { mm: candidate, suffix: '' };
+}
+
+function buildLensList(devices: MediaDeviceInfo[]): LensOption[] {
+  const videoInputs = devices.filter((d) => d.kind === 'videoinput');
+  if (videoInputs.length === 0) return [];
+
+  const usedRearMm = new Set<number>();
+  const usedFrontMm = new Set<number>();
+  let rearIdx = 0;
+  let frontIdx = 0;
+
+  const parsed: LensOption[] = videoInputs.map((dev, idx) => {
+    const facing = inferFacing(dev.label || '', idx);
+    const used = facing === 'user' ? usedFrontMm : usedRearMm;
+    const fIdx = facing === 'user' ? frontIdx++ : rearIdx++;
+    const { mm, suffix } = inferFocalMm(dev.label || '', facing, used, fIdx);
+    used.add(mm);
+
+    return {
+      id: dev.deviceId || `cam-${idx}`,
+      deviceId: dev.deviceId,
+      facing,
+      focalMm: mm,
+      mmLabel: `${mm}mm${suffix}`,
+      rawLabel: dev.label || `${facing === 'user' ? 'Front' : 'Rear'} lens ${fIdx + 1}`,
+    };
+  });
+
+  // Sort lenses from widest focal length (lowest mm) to longest telephoto
+  return parsed.sort((a, b) => a.focalMm - b.focalMm);
+}
+
+function buildZoomChips(
+  baseDeviceId: string,
+  facing: 'environment' | 'user',
+  minZoom: number,
+  maxZoom: number,
+): LensOption[] {
+  if (!(maxZoom > minZoom + 0.15)) return [];
+  const baseMm = facing === 'user' ? BASE_FRONT_MM : BASE_REAR_MM;
+  const stops = [0.55, 0.6, 1, 1.5, 2, 3, 5, 10];
+  const options: LensOption[] = [];
+  const seenMm = new Set<number>();
+
+  for (const factor of stops) {
+    if (factor < minZoom - 0.02 || factor > maxZoom + 0.02) continue;
+    const clamped = Math.max(minZoom, Math.min(maxZoom, factor));
+    const mm = factor <= 0.6 ? (minZoom <= 0.54 ? 13 : 15) : Math.round(baseMm * clamped);
+    if (seenMm.has(mm)) continue;
+    seenMm.add(mm);
+    options.push({
+      id: `zoom-${facing}-${clamped.toFixed(2)}`,
+      deviceId: baseDeviceId,
+      facing,
+      focalMm: mm,
+      mmLabel: `${mm}mm`,
+      rawLabel: `Optical zoom ${mm}mm (${clamped.toFixed(1)}×)`,
+      zoomTarget: clamped,
+    });
+  }
+
+  return options.sort((a, b) => a.focalMm - b.focalMm);
 }
 
 export const CameraModal: React.FC<CameraModalProps> = ({
@@ -15,8 +143,13 @@ export const CameraModal: React.FC<CameraModalProps> = ({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fallbackInputRef = useRef<HTMLInputElement | null>(null);
+  const activeTrackRef = useRef<MediaStreamTrack | null>(null);
 
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
+  const [lenses, setLenses] = useState<LensOption[]>([]);
+  const [zoomOptions, setZoomOptions] = useState<LensOption[]>([]);
+  const [activeLensId, setActiveLensId] = useState<string | null>(null);
+  const [activeMmLabel, setActiveMmLabel] = useState<string>('24mm');
   const [error, setError] = useState<string | null>(null);
   const [ready, setReady] = useState(false);
   const [flash, setFlash] = useState(false);
@@ -27,11 +160,36 @@ export const CameraModal: React.FC<CameraModalProps> = ({
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
+    activeTrackRef.current = null;
     setReady(false);
   }, []);
 
+  const inspectTrackCapabilities = useCallback(
+    (stream: MediaStream, facing: 'environment' | 'user', deviceId: string) => {
+      const track = stream.getVideoTracks()[0];
+      activeTrackRef.current = track ?? null;
+      if (!track || typeof track.getCapabilities !== 'function') {
+        setZoomOptions([]);
+        return;
+      }
+      try {
+        const caps = track.getCapabilities() as MediaTrackCapabilities & {
+          zoom?: { min?: number; max?: number; step?: number };
+        };
+        if (caps.zoom && typeof caps.zoom.min === 'number' && typeof caps.zoom.max === 'number') {
+          setZoomOptions(buildZoomChips(deviceId, facing, caps.zoom.min, caps.zoom.max));
+        } else {
+          setZoomOptions([]);
+        }
+      } catch {
+        setZoomOptions([]);
+      }
+    },
+    [],
+  );
+
   const startCamera = useCallback(
-    async (mode: 'environment' | 'user') => {
+    async (mode: 'environment' | 'user', preferredDeviceId?: string, mmLabelHint?: string) => {
       stopStream();
       setError(null);
 
@@ -40,25 +198,59 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         return;
       }
 
+      const buildConstraints = (deviceId?: string): MediaStreamConstraints => {
+        const video: MediaTrackConstraints = {
+          width: { ideal: 3840 },
+          height: { ideal: 2880 },
+        };
+        if (deviceId) {
+          video.deviceId = { exact: deviceId };
+        } else {
+          video.facingMode = { ideal: mode };
+        }
+        return { video, audio: false };
+      };
+
       try {
-        const stream = await navigator.mediaDevices.getUserMedia({
-          video: {
-            facingMode: { ideal: mode },
-            width: { ideal: 2560 },
-            height: { ideal: 1920 },
-          },
-          audio: false,
-        });
+        const stream = await navigator.mediaDevices.getUserMedia(buildConstraints(preferredDeviceId));
         streamRef.current = stream;
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play();
           setReady(true);
         }
+
+        const track = stream.getVideoTracks()[0];
+        const settings = track?.getSettings?.();
+        const activeDeviceId = settings?.deviceId || preferredDeviceId || '';
+
+        // Enumerate ALL physical lenses AFTER permission is granted (Android hides labels before!)
+        let discovered: LensOption[] = [];
+        try {
+          const allDevices = await navigator.mediaDevices.enumerateDevices();
+          discovered = buildLensList(allDevices);
+          setLenses(discovered);
+        } catch {
+          // Keep existing lenses list
+        }
+
+        const matchedLens =
+          discovered.find((l) => l.deviceId && l.deviceId === activeDeviceId) ??
+          discovered.find((l) => l.facing === mode);
+
+        if (matchedLens) {
+          setActiveLensId(matchedLens.id);
+          setActiveMmLabel(mmLabelHint || matchedLens.mmLabel);
+        } else {
+          setActiveLensId(activeDeviceId || null);
+          setActiveMmLabel(mmLabelHint || `${mode === 'user' ? BASE_FRONT_MM : BASE_REAR_MM}mm`);
+        }
+
+        inspectTrackCapabilities(stream, mode, activeDeviceId);
       } catch (err) {
         try {
           const fallbackStream = await navigator.mediaDevices.getUserMedia({
-            video: true,
+            video: { facingMode: { ideal: mode } },
             audio: false,
           });
           streamRef.current = fallbackStream;
@@ -67,6 +259,9 @@ export const CameraModal: React.FC<CameraModalProps> = ({
             await videoRef.current.play();
             setReady(true);
           }
+          const track = fallbackStream.getVideoTracks()[0];
+          const devId = track?.getSettings?.().deviceId || '';
+          inspectTrackCapabilities(fallbackStream, mode, devId);
         } catch {
           const msg =
             err instanceof DOMException && err.name === 'NotAllowedError'
@@ -76,12 +271,13 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         }
       }
     },
-    [stopStream],
+    [stopStream, inspectTrackCapabilities],
   );
 
   useEffect(() => {
     if (open) {
       setCapturedCount(0);
+      setZoomOptions([]);
       startCamera(facingMode);
     } else {
       stopStream();
@@ -91,7 +287,37 @@ export const CameraModal: React.FC<CameraModalProps> = ({
     };
   }, [open, facingMode, startCamera, stopStream]);
 
+  // Show physical lenses for the current side (Rear vs Front), OR hardware zoom mm chips if
+  // Android exposes only a single logical camera with multi-lens zoom!
+  const visibleLenses = useMemo(() => {
+    const physicalForSide = lenses.filter((l) => l.facing === facingMode);
+    if (physicalForSide.length >= 2) return physicalForSide;
+    if (zoomOptions.length >= 2) return zoomOptions;
+    if (physicalForSide.length === 1) return physicalForSide;
+    return zoomOptions;
+  }, [lenses, facingMode, zoomOptions]);
+
+  const handleSelectLens = async (lens: LensOption) => {
+    if (typeof lens.zoomTarget === 'number' && activeTrackRef.current) {
+      try {
+        await activeTrackRef.current.applyConstraints({
+          advanced: [{ zoom: lens.zoomTarget } as MediaTrackConstraintSet],
+        });
+        setActiveLensId(lens.id);
+        setActiveMmLabel(lens.mmLabel);
+      } catch {
+        // Fallback: ignore unsupported zoom step
+      }
+      return;
+    }
+
+    setActiveLensId(lens.id);
+    setActiveMmLabel(lens.mmLabel);
+    await startCamera(lens.facing, lens.deviceId, lens.mmLabel);
+  };
+
   const handleFlip = () => {
+    setZoomOptions([]);
     setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'));
   };
 
@@ -120,7 +346,8 @@ export const CameraModal: React.FC<CameraModalProps> = ({
         canvas.height = 0;
         if (!blob) return;
         const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-        const file = new File([blob], `IMG_${stamp}.jpg`, { type: 'image/jpeg' });
+        const safeMm = activeMmLabel.replace(/\s+/g, '');
+        const file = new File([blob], `IMG_${stamp}_${safeMm}.jpg`, { type: 'image/jpeg' });
         setCapturedCount((c) => c + 1);
         onCapture(file);
       },
@@ -156,8 +383,11 @@ export const CameraModal: React.FC<CameraModalProps> = ({
           <X className="w-5 h-5" />
         </button>
 
-        <div className="text-sm font-medium text-[#f4f4f5] tabular-nums">
-          {capturedCount > 0 ? `Camera · ${capturedCount} added` : 'Camera'}
+        <div className="flex items-center gap-2 text-sm font-medium text-[#f4f4f5] tabular-nums">
+          <span>{capturedCount > 0 ? `Camera · ${capturedCount} added` : 'Camera'}</span>
+          <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-white/[0.08] text-[#e85d2a]">
+            {activeMmLabel}
+          </span>
         </div>
 
         <button
@@ -233,6 +463,36 @@ export const CameraModal: React.FC<CameraModalProps> = ({
                 <div />
               </div>
             )}
+
+            {/* Focal-length lens switcher (physical Android lenses + hardware zoom stops in mm) */}
+            {ready && visibleLenses.length > 0 && (
+              <div className="absolute bottom-3 left-0 right-0 flex justify-center px-3 pointer-events-none">
+                <div className="pointer-events-auto inline-flex items-center gap-1 p-1 rounded-xl bg-black/65 backdrop-blur-md border border-white/15 max-w-full overflow-x-auto no-scrollbar">
+                  {visibleLenses.map((lens) => {
+                    const isActive =
+                      activeLensId === lens.id ||
+                      (activeLensId === null && lens.mmLabel === activeMmLabel);
+                    return (
+                      <button
+                        key={lens.id}
+                        type="button"
+                        onClick={() => handleSelectLens(lens)}
+                        aria-pressed={isActive}
+                        title={lens.rawLabel}
+                        className={`min-h-[38px] min-w-[50px] px-2.5 rounded-lg font-mono text-xs font-medium tabular-nums transition-colors whitespace-nowrap ${
+                          isActive
+                            ? 'bg-[#e85d2a] text-white'
+                            : 'text-[#e4e4e7] hover:bg-white/[0.12]'
+                        }`}
+                      >
+                        {lens.mmLabel}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
             <div
               className={`pointer-events-none absolute inset-0 bg-white transition-opacity duration-100 ${
                 flash ? 'opacity-80' : 'opacity-0'

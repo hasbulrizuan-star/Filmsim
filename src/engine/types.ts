@@ -146,6 +146,8 @@ export interface Adjustments {
   halation: number;
   /** Optical vignette (0..100) */
   vignette: number;
+  /** Luminance-only optical sharpening (0..100) */
+  sharpen: number;
 }
 
 export interface AutoBase {
@@ -297,6 +299,7 @@ export const DEFAULT_ADJUSTMENTS: Adjustments = {
   grain: 0,
   halation: 0,
   vignette: 0,
+  sharpen: 0,
 };
 
 export const DEFAULT_AUTO_BASE: AutoBase = {

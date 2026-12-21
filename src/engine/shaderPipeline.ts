@@ -209,6 +209,7 @@ uniform float uHalation;
 uniform float uGrain;
 uniform float uGrainScale;
 uniform float uVignette;
+uniform float uSharpen;
 uniform vec2 uResolution;
 
 ${COMMON_MATH_GLSL}
@@ -264,6 +265,29 @@ void main() {
 
   // 1. sRGB -> Linear Light Decode (IEC 61966-2-1)
   vec3 lin = srgbToLinear(src);
+
+  // 1b. Luminance-only halo-clamped optical sharpening (before film tone & grain)
+  if (uSharpen > 0.001) {
+    vec2 texel = 1.0 / max(uResolution, vec2(1.0));
+    float rad = clamp(max(uResolution.x, uResolution.y) / 1400.0, 0.75, 2.2);
+    vec2 stepUv = texel * rad;
+    vec3 n0 = srgbToLinear(texture2D(uImage, vUv + vec2(-stepUv.x, -stepUv.y)).rgb);
+    vec3 n1 = srgbToLinear(texture2D(uImage, vUv + vec2( 0.0,      -stepUv.y)).rgb);
+    vec3 n2 = srgbToLinear(texture2D(uImage, vUv + vec2( stepUv.x, -stepUv.y)).rgb);
+    vec3 n3 = srgbToLinear(texture2D(uImage, vUv + vec2(-stepUv.x,  0.0     )).rgb);
+    vec3 n5 = srgbToLinear(texture2D(uImage, vUv + vec2( stepUv.x,  0.0     )).rgb);
+    vec3 n6 = srgbToLinear(texture2D(uImage, vUv + vec2(-stepUv.x,  stepUv.y)).rgb);
+    vec3 n7 = srgbToLinear(texture2D(uImage, vUv + vec2( 0.0,       stepUv.y)).rgb);
+    vec3 n8 = srgbToLinear(texture2D(uImage, vUv + vec2( stepUv.x,  stepUv.y)).rgb);
+    vec3 blur = (n1 + n3 + n5 + n7) * 0.125 + (n0 + n2 + n6 + n8) * 0.0625 + lin * 0.25;
+    float lC = luma709(lin);
+    float lB = luma709(blur);
+    float detail = lC - lB;
+    float damped = detail / (1.0 + abs(detail) * 6.0);
+    float lGain = clamp(lC + damped * uSharpen * 2.6, 0.0, 4.0);
+    float ratio = lC > 0.0005 ? lGain / lC : 1.0;
+    lin = max(lin * clamp(ratio, 0.25, 2.5), vec3(0.0));
+  }
 
   // 2. Auto-Base Corrections (RAW) + User Exposure / WB / Tone Zones
   lin *= exp2(clamp(uAutoEv, -4.0, 4.0)) * uAutoWbGain;
@@ -784,6 +808,7 @@ export class FilmSimEngine {
     gl.uniform1f(gl.getUniformLocation(p, 'uGrain'), adj.grain / 100);
     gl.uniform1f(gl.getUniformLocation(p, 'uGrainScale'), profile.grainScale);
     gl.uniform1f(gl.getUniformLocation(p, 'uVignette'), adj.vignette / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uSharpen'), (adj.sharpen ?? 0) / 100);
     gl.uniform2f(gl.getUniformLocation(p, 'uResolution'), w, h);
 
     this.drawQuad(this.progFilm);
@@ -922,6 +947,9 @@ export function renderFallback2D(
   const grainAmt = (adj.grain / 100) * 0.14;
   const halationAmt = adj.halation / 100;
   const vigAmt = (adj.vignette / 100) * 0.36;
+  const sharpenAmt = (adj.sharpen ?? 0) / 100;
+  const srcCopy = sharpenAmt > 0.001 ? new Uint8ClampedArray(d) : null;
+  const radStep = Math.max(1, Math.min(2, Math.round(Math.max(w, h) / 1400)));
   const lut = params.lut;
   const lutStr = params.lutStrength / 100;
 
@@ -935,9 +963,40 @@ export function renderFallback2D(
     const ny = (y / Math.max(1, h - 1) - 0.5) * 2;
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * 4;
-      let r = SRGB_TO_LIN[d[i]] * expMul * wbR;
-      let g = SRGB_TO_LIN[d[i + 1]] * expMul * wbG;
-      let b = SRGB_TO_LIN[d[i + 2]] * expMul * wbB;
+      let baseR = SRGB_TO_LIN[d[i]];
+      let baseG = SRGB_TO_LIN[d[i + 1]];
+      let baseB = SRGB_TO_LIN[d[i + 2]];
+
+      if (srcCopy && sharpenAmt > 0.001) {
+        const xm = x >= radStep ? x - radStep : 0;
+        const xp = x + radStep < w ? x + radStep : w - 1;
+        const ym = y >= radStep ? y - radStep : 0;
+        const yp = y + radStep < h ? y + radStep : h - 1;
+        const sampleLuma = (px: number, py: number) => {
+          const idx = (py * w + px) * 4;
+          return (
+            0.2126 * SRGB_TO_LIN[srcCopy[idx]] +
+            0.7152 * SRGB_TO_LIN[srcCopy[idx + 1]] +
+            0.0722 * SRGB_TO_LIN[srcCopy[idx + 2]]
+          );
+        };
+        const lC = 0.2126 * baseR + 0.7152 * baseG + 0.0722 * baseB;
+        const lBlur =
+          (sampleLuma(xm, y) + sampleLuma(xp, y) + sampleLuma(x, ym) + sampleLuma(x, yp)) * 0.125 +
+          (sampleLuma(xm, ym) + sampleLuma(xp, ym) + sampleLuma(xm, yp) + sampleLuma(xp, yp)) * 0.0625 +
+          lC * 0.25;
+        const detail = lC - lBlur;
+        const damped = detail / (1 + Math.abs(detail) * 6);
+        const lGain = Math.max(0, Math.min(4, lC + damped * sharpenAmt * 2.6));
+        const ratio = lC > 0.0005 ? Math.max(0.25, Math.min(2.5, lGain / lC)) : 1;
+        baseR *= ratio;
+        baseG *= ratio;
+        baseB *= ratio;
+      }
+
+      let r = baseR * expMul * wbR;
+      let g = baseG * expMul * wbG;
+      let b = baseB * expMul * wbB;
 
       const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
       const shBase = Math.max(0, Math.min(1, 1 - l / 0.34));

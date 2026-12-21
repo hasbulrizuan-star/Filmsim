@@ -489,6 +489,18 @@ export const AdjustSection: React.FC<AdjustSectionProps> = ({
           onChange={(v) => onChange('vignette', v)}
           onCommit={onCommitHistory}
         />
+        <DarkroomSlider
+          id={`${prefix}-sharpen`}
+          label="Sharpen"
+          value={adjustments.sharpen ?? 0}
+          min={0}
+          max={100}
+          step={1}
+          defaultValue={0}
+          formatValue={(v) => `${Math.round(v)}%`}
+          onChange={(v) => onChange('sharpen', v)}
+          onCommit={onCommitHistory}
+        />
       </div>
 
       {compact && (
