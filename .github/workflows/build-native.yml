@@ -51,13 +51,95 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Enable largeHeap for high-res RAW editing
+      - name: Configure Android permissions & largeHeap
         shell: bash
         run: |
-          MANIFEST="android/app/src/main/AndroidManifest.xml"
-          if ! grep -q 'android:largeHeap' "$MANIFEST"; then
-            sed -i 's/<application/<application android:largeHeap="true"/' "$MANIFEST"
-          fi
+          python3 - <<'PY'
+          import os, re
+
+          manifest_path = "android/app/src/main/AndroidManifest.xml"
+          with open(manifest_path, "r", encoding="utf-8") as f:
+              xml = f.read()
+
+          # Enable largeHeap & legacy storage on <application>
+          if "android:largeHeap=" not in xml:
+              xml = xml.replace("<application", '<application android:largeHeap="true"', 1)
+          if "android:requestLegacyExternalStorage=" not in xml:
+              xml = xml.replace("<application", '<application android:requestLegacyExternalStorage="true"', 1)
+
+          perms = [
+              '<uses-permission android:name="android.permission.CAMERA" />',
+              '<uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />',
+              '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
+              '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />',
+              '<uses-feature android:name="android.hardware.camera" android:required="false" />',
+          ]
+          missing = [p for p in perms if p not in xml]
+          if missing:
+              xml = xml.replace("</manifest>", "\n    " + "\n    ".join(missing) + "\n</manifest>")
+
+          with open(manifest_path, "w", encoding="utf-8") as f:
+              f.write(xml)
+
+          # Update MainActivity.java to request Camera & Media/Storage permissions at startup
+          main_activity_path = "android/app/src/main/java/com/filmsimpocket/app/MainActivity.java"
+          os.makedirs(os.path.dirname(main_activity_path), exist_ok=True)
+          java_code = """package com.filmsimpocket.app;
+
+          import android.Manifest;
+          import android.content.pm.PackageManager;
+          import android.os.Build;
+          import android.os.Bundle;
+          import androidx.core.app.ActivityCompat;
+          import androidx.core.content.ContextCompat;
+          import com.getcapacitor.BridgeActivity;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class MainActivity extends BridgeActivity {
+              private static final int PERMISSION_REQUEST_CODE = 4001;
+
+              @Override
+              public void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  requestRuntimePermissions();
+              }
+
+              private void requestRuntimePermissions() {
+                  List<String> needed = new ArrayList<>();
+                  if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
+                          != PackageManager.PERMISSION_GRANTED) {
+                      needed.add(Manifest.permission.CAMERA);
+                  }
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES)
+                              != PackageManager.PERMISSION_GRANTED) {
+                          needed.add(Manifest.permission.READ_MEDIA_IMAGES);
+                      }
+                  } else {
+                      if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE)
+                              != PackageManager.PERMISSION_GRANTED) {
+                          needed.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+                      }
+                      if (Build.VERSION.SDK_INT <= 29 &&
+                              ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                              != PackageManager.PERMISSION_GRANTED) {
+                          needed.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+                      }
+                  }
+                  if (!needed.isEmpty()) {
+                      ActivityCompat.requestPermissions(
+                          this,
+                          needed.toArray(new String[0]),
+                          PERMISSION_REQUEST_CODE
+                      );
+                  }
+              }
+          }
+          """
+          with open(main_activity_path, "w", encoding="utf-8") as f:
+              f.write("\n".join(line[10:] if line.startswith("          ") else line for line in java_code.splitlines()))
+          PY
 
       - name: Build Debug APK
         shell: bash
@@ -104,13 +186,34 @@ jobs:
         shell: bash
         run: npm run build
 
+      - name: Prepare isolated Electron app folder
+        shell: bash
+        run: |
+          rm -rf build-app release
+          mkdir -p build-app
+          cp -r dist build-app/dist
+          cp -r electron build-app/electron
+          cat <<'EOF' > build-app/package.json
+          {
+            "name": "filmsim-pocket",
+            "productName": "FilmSim Pocket",
+            "version": "1.0.0",
+            "description": "Linear-light film simulation studio with RAW decoding and 3D LUTs",
+            "author": "FilmSim Pocket",
+            "main": "electron/main.cjs"
+          }
+          EOF
+
       - name: Package Windows EXE (Installer + Portable)
         shell: bash
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
         run: |
           npm install --no-save --no-audit --no-fund --legacy-peer-deps electron electron-builder
-          npx electron-builder --config electron-builder.json --win
+          ELECTRON_VER=$(node -p "require('./node_modules/electron/package.json').version")
+          echo "Using Electron version: $ELECTRON_VER"
+          npx electron-builder --config electron-builder.json --win --config.electronVersion="$ELECTRON_VER"
+          ls -la release/
 
       - name: Upload Windows EXE
         uses: actions/upload-artifact@v4

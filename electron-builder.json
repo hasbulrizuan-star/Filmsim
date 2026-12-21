@@ -2,13 +2,12 @@
   "appId": "com.filmsimpocket.app",
   "productName": "FilmSim Pocket",
   "directories": {
+    "app": "build-app",
     "output": "release"
   },
-  "extraMetadata": {
-    "main": "electron/main.cjs",
-    "author": "FilmSim Pocket",
-    "description": "Linear-light film simulation studio with RAW decoding and 3D LUTs"
-  },
+  "npmRebuild": false,
+  "nodeGypRebuild": false,
+  "buildDependenciesFromSource": false,
   "files": [
     "dist/**/*",
     "electron/**/*",
