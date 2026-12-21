@@ -1,3 +1,5 @@
+import type { AndroidCameraBridge } from './nativeCamera';
+
 export interface AndroidFilmSimBridge {
   beginSave: (filename: string, mimeType: string) => string;
   writeChunk: (sessionId: string, base64Chunk: string) => boolean;
@@ -7,7 +9,7 @@ export interface AndroidFilmSimBridge {
 
 declare global {
   interface Window {
-    AndroidFilmSim?: AndroidFilmSimBridge;
+    AndroidFilmSim?: AndroidFilmSimBridge & AndroidCameraBridge;
   }
 }
 

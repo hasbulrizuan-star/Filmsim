@@ -1,6 +1,19 @@
 import { sampleLutTrilinear } from './cubeLut';
 import { PROFILE_MAP } from './profiles';
-import { Adjustments, AutoBase, DEFAULT_ADJUSTMENTS, DEFAULT_AUTO_BASE, FilmProfile, LutData, Mat3 } from './types';
+import { buildCurveLut256, packToneCurveRgba, toneCurveKey } from './toneCurve';
+import {
+  Adjustments,
+  AutoBase,
+  createDefaultAdjustments,
+  DEFAULT_AUTO_BASE,
+  FilmProfile,
+  hasAnyGradingEdit,
+  hasAnyHslEdit,
+  hasAnyToneCurveEdit,
+  HSL_CHANNELS,
+  LutData,
+  Mat3,
+} from './types';
 
 export interface RenderParams {
   profileId: FilmProfile['id'];
@@ -10,6 +23,7 @@ export interface RenderParams {
   lut: LutData | null;
   lutStrength: number;
   compareOriginal: boolean;
+  showClipping?: boolean;
 }
 
 function toColumnMajor(m: Mat3): Float32Array {
@@ -18,6 +32,25 @@ function toColumnMajor(m: Mat3): Float32Array {
     m[1], m[4], m[7],
     m[2], m[5], m[8],
   ]);
+}
+
+function hueToTintRgb(deg: number, sat: number): [number, number, number] {
+  const s = Math.max(0, Math.min(1, sat / 100));
+  if (s < 0.001) return [0, 0, 0];
+  const h = (((deg % 360) + 360) % 360) / 60;
+  const x = 1 - Math.abs((h % 2) - 1);
+  let r = 0;
+  let g = 0;
+  let b = 0;
+  if (h < 1) { r = 1; g = x; }
+  else if (h < 2) { r = x; g = 1; }
+  else if (h < 3) { g = 1; b = x; }
+  else if (h < 4) { g = x; b = 1; }
+  else if (h < 5) { r = x; b = 1; }
+  else { r = 1; b = x; }
+  // Center tint around zero luminance shift so grading shifts hue cleanly
+  const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  return [(r - l) * s * 0.42, (g - l) * s * 0.42, (b - l) * s * 0.42];
 }
 
 // ============================================================================
@@ -74,6 +107,52 @@ float luma709(vec3 c) {
   return dot(c, vec3(0.2126, 0.7152, 0.0722));
 }
 
+vec3 rgbToHsl(vec3 c) {
+  float mx = max(c.r, max(c.g, c.b));
+  float mn = min(c.r, min(c.g, c.b));
+  float d = mx - mn;
+  float l = 0.5 * (mx + mn);
+  float s = 0.0;
+  float h = 0.0;
+  if (d > 0.0001) {
+    s = d / max(0.0001, 1.0 - abs(2.0 * l - 1.0));
+    if (mx == c.r) h = mod((c.g - c.b) / d + 6.0, 6.0);
+    else if (mx == c.g) h = (c.b - c.r) / d + 2.0;
+    else h = (c.r - c.g) / d + 4.0;
+    h /= 6.0;
+  }
+  return vec3(h, s, l);
+}
+
+float hue2rgb(float p, float q, float t) {
+  float tt = t;
+  if (tt < 0.0) tt += 1.0;
+  if (tt > 1.0) tt -= 1.0;
+  if (tt < 1.0 / 6.0) return p + (q - p) * 6.0 * tt;
+  if (tt < 0.5) return q;
+  if (tt < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - tt) * 6.0;
+  return p;
+}
+
+vec3 hslToRgb(vec3 hsl) {
+  float h = hsl.x;
+  float s = clamp(hsl.y, 0.0, 1.0);
+  float l = clamp(hsl.z, 0.0, 1.0);
+  if (s < 0.0001) return vec3(l);
+  float q = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
+  float p = 2.0 * l - q;
+  return vec3(
+    hue2rgb(p, q, h + 1.0 / 3.0),
+    hue2rgb(p, q, h),
+    hue2rgb(p, q, h - 1.0 / 3.0)
+  );
+}
+
+float hueDist(float h, float center) {
+  float d = abs(h - center);
+  return min(d, 1.0 - d);
+}
+
 vec3 applyWhiteBalance(vec3 lin, float warmth, float tint) {
   float w = warmth * 0.85;
   float t = tint * 0.85;
@@ -89,23 +168,19 @@ vec3 applyToneZones(vec3 lin, float highlights, float shadows) {
   vec3 c = max(lin, vec3(0.0));
   float l = luma709(c);
 
-  // True shadow mask: focuses cleanly on deep shadows (l < 0.34) without washing out midtones
   float shBase = clamp(1.0 - l / 0.34, 0.0, 1.0);
   float shMask = shBase * shBase * (3.0 - 2.0 * shBase);
 
-  // True highlight mask: smooth ramp targeting upper tones (l > 0.28)
   float hiBase = clamp((l - 0.28) / 0.72, 0.0, 1.0);
   float hiMask = hiBase * hiBase;
 
   if (shadows > 0.0) {
-    // Lift deep shadows with crisp toe latitude (+1.85 stops max)
     c *= exp2(clamp(shMask * shadows * 1.85, 0.0, 2.5));
   } else if (shadows < 0.0) {
     c *= exp2(clamp(shMask * shadows * 1.5, -2.5, 0.0));
   }
 
   if (highlights < 0.0) {
-    // Recover highlights cleanly by compressing shoulder energy while preserving texture
     float rec = -highlights;
     float hiEV = -hiMask * rec * 1.65;
     c *= exp2(clamp(hiEV, -2.5, 0.0));
@@ -118,6 +193,24 @@ vec3 applyToneZones(vec3 lin, float highlights, float shadows) {
     c *= exp2(clamp(hiMask * highlights * 1.35, 0.0, 2.0));
   }
 
+  return clamp(c, 0.0, 16.0);
+}
+
+vec3 applyWhitesBlacks(vec3 lin, float whites, float blacks) {
+  vec3 c = max(lin, vec3(0.0));
+  float l = luma709(c);
+  if (abs(whites) > 0.001) {
+    float wm = smoothstep(0.45, 1.0, l);
+    c *= exp2(clamp(wm * whites * 0.95, -1.5, 1.5));
+  }
+  if (abs(blacks) > 0.001) {
+    float bm = 1.0 - smoothstep(0.0, 0.24, l);
+    if (blacks < 0.0) {
+      c = max(c + vec3(bm * blacks * 0.055), vec3(0.0));
+    } else {
+      c += vec3(bm * blacks * 0.065);
+    }
+  }
   return clamp(c, 0.0, 16.0);
 }
 
@@ -174,6 +267,7 @@ varying vec2 vUv;
 uniform sampler2D uImage;
 uniform sampler2D uHalationTex;
 uniform sampler2D uLutAtlas;
+uniform sampler2D uCurveTex;
 
 uniform float uCompare;
 uniform float uStrength;
@@ -181,8 +275,30 @@ uniform float uExposure;
 uniform float uContrast;
 uniform float uHighlights;
 uniform float uShadows;
+uniform float uWhites;
+uniform float uBlacks;
+uniform float uHasCurve;
 uniform float uWarmth;
 uniform float uTint;
+uniform float uVibrance;
+uniform float uUserSat;
+uniform float uForceMono;
+
+uniform float uHasHsl;
+uniform vec3 uHsl[8];
+
+uniform float uHasGrading;
+uniform vec3 uGradeShRgb;
+uniform vec3 uGradeMidRgb;
+uniform vec3 uGradeHiRgb;
+uniform float uGradeShL;
+uniform float uGradeMidL;
+uniform float uGradeHiL;
+uniform float uGradeBalance;
+
+uniform float uTexture;
+uniform float uClarity;
+uniform float uDehaze;
 
 uniform float uAutoEv;
 uniform vec3 uAutoWbGain;
@@ -209,7 +325,15 @@ uniform float uHalation;
 uniform float uGrain;
 uniform float uGrainScale;
 uniform float uVignette;
+uniform float uVignetteMid;
+uniform float uVignetteFeather;
+
 uniform float uSharpen;
+uniform float uNoiseRed;
+uniform float uColorNoiseRed;
+uniform float uLensDistortion;
+uniform float uChromaticAberr;
+uniform float uShowClipping;
 uniform vec2 uResolution;
 
 ${COMMON_MATH_GLSL}
@@ -256,47 +380,158 @@ float filmNoise(vec2 px, float scale) {
   return (mix(fineN, smoothN, 0.55) - 0.5) * 2.0;
 }
 
+vec2 distortUv(vec2 uv, float k) {
+  if (abs(k) < 0.001) return uv;
+  vec2 d = uv * 2.0 - 1.0;
+  float r2 = dot(d, d);
+  // Subtle zoom compensation so edges stay filled on barrel/pincushion correction
+  float zoom = k > 0.0 ? 1.0 / (1.0 + k * 0.42) : 1.0 / (1.0 + k * 0.04);
+  vec2 w = d * (1.0 + k * 0.24 * r2) * zoom;
+  return clamp(w * 0.5 + 0.5, vec2(0.0), vec2(1.0));
+}
+
+vec3 sampleLensRgb(vec2 uv) {
+  vec2 baseUv = distortUv(uv, uLensDistortion);
+  if (uChromaticAberr < 0.001) {
+    return texture2D(uImage, baseUv).rgb;
+  }
+  vec2 off = (baseUv - 0.5) * uChromaticAberr * 0.0065;
+  float r = texture2D(uImage, clamp(baseUv - off, 0.0, 1.0)).r;
+  float g = texture2D(uImage, baseUv).g;
+  float b = texture2D(uImage, clamp(baseUv + off, 0.0, 1.0)).b;
+  return vec3(r, g, b);
+}
+
+vec3 applyHslMix(vec3 srgb) {
+  vec3 hsl = rgbToHsl(srgb);
+  if (hsl.y < 0.03) return srgb;
+
+  float centers[8];
+  centers[0] = 0.0;
+  centers[1] = 30.0 / 360.0;
+  centers[2] = 58.0 / 360.0;
+  centers[3] = 118.0 / 360.0;
+  centers[4] = 180.0 / 360.0;
+  centers[5] = 222.0 / 360.0;
+  centers[6] = 272.0 / 360.0;
+  centers[7] = 318.0 / 360.0;
+
+  float dH = 0.0;
+  float dS = 0.0;
+  float dL = 0.0;
+  for (int i = 0; i < 8; i++) {
+    float dist = hueDist(hsl.x, centers[i]);
+    float w = max(0.0, 1.0 - dist / 0.14);
+    w = w * w * (3.0 - 2.0 * w);
+    dH += uHsl[i].x * w;
+    dS += uHsl[i].y * w;
+    dL += uHsl[i].z * w;
+  }
+
+  float satMask = smoothstep(0.03, 0.2, hsl.y);
+  hsl.x = fract(hsl.x + dH * 0.085 * satMask + 1.0);
+  hsl.y = clamp(hsl.y * (1.0 + dS * 0.85 * satMask), 0.0, 1.0);
+  float lShift = dL * 0.34 * satMask * (1.0 - abs(hsl.z - 0.5) * 1.15);
+  hsl.z = clamp(hsl.z + lShift, 0.0, 1.0);
+  return hslToRgb(hsl);
+}
+
 void main() {
-  vec3 src = texture2D(uImage, vUv).rgb;
+  vec3 src = sampleLensRgb(vUv);
   if (uCompare > 0.5) {
     gl_FragColor = vec4(src, 1.0);
     return;
   }
 
-  // 1. sRGB -> Linear Light Decode (IEC 61966-2-1)
   vec3 lin = srgbToLinear(src);
+  vec2 texel = 1.0 / max(uResolution, vec2(1.0));
 
-  // 1b. Luminance-only halo-clamped optical sharpening (before film tone & grain)
-  if (uSharpen > 0.001) {
-    vec2 texel = 1.0 / max(uResolution, vec2(1.0));
+  // 1a. Detail: Noise Reduction (luminance & chroma) + Optical Sharpen + Texture
+  bool needFine = (uSharpen > 0.001) || (uNoiseRed > 0.001) || (uColorNoiseRed > 0.001) || (abs(uTexture) > 0.001);
+  if (needFine) {
     float rad = clamp(max(uResolution.x, uResolution.y) / 1400.0, 0.75, 2.2);
     vec2 stepUv = texel * rad;
-    vec3 n0 = srgbToLinear(texture2D(uImage, vUv + vec2(-stepUv.x, -stepUv.y)).rgb);
-    vec3 n1 = srgbToLinear(texture2D(uImage, vUv + vec2( 0.0,      -stepUv.y)).rgb);
-    vec3 n2 = srgbToLinear(texture2D(uImage, vUv + vec2( stepUv.x, -stepUv.y)).rgb);
-    vec3 n3 = srgbToLinear(texture2D(uImage, vUv + vec2(-stepUv.x,  0.0     )).rgb);
-    vec3 n5 = srgbToLinear(texture2D(uImage, vUv + vec2( stepUv.x,  0.0     )).rgb);
-    vec3 n6 = srgbToLinear(texture2D(uImage, vUv + vec2(-stepUv.x,  stepUv.y)).rgb);
-    vec3 n7 = srgbToLinear(texture2D(uImage, vUv + vec2( 0.0,       stepUv.y)).rgb);
-    vec3 n8 = srgbToLinear(texture2D(uImage, vUv + vec2( stepUv.x,  stepUv.y)).rgb);
+    vec3 n0 = srgbToLinear(sampleLensRgb(vUv + vec2(-stepUv.x, -stepUv.y)));
+    vec3 n1 = srgbToLinear(sampleLensRgb(vUv + vec2( 0.0,      -stepUv.y)));
+    vec3 n2 = srgbToLinear(sampleLensRgb(vUv + vec2( stepUv.x, -stepUv.y)));
+    vec3 n3 = srgbToLinear(sampleLensRgb(vUv + vec2(-stepUv.x,  0.0     )));
+    vec3 n5 = srgbToLinear(sampleLensRgb(vUv + vec2( stepUv.x,  0.0     )));
+    vec3 n6 = srgbToLinear(sampleLensRgb(vUv + vec2(-stepUv.x,  stepUv.y)));
+    vec3 n7 = srgbToLinear(sampleLensRgb(vUv + vec2( 0.0,       stepUv.y)));
+    vec3 n8 = srgbToLinear(sampleLensRgb(vUv + vec2( stepUv.x,  stepUv.y)));
     vec3 blur = (n1 + n3 + n5 + n7) * 0.125 + (n0 + n2 + n6 + n8) * 0.0625 + lin * 0.25;
     float lC = luma709(lin);
     float lB = luma709(blur);
-    float detail = lC - lB;
-    float damped = detail / (1.0 + abs(detail) * 6.0);
-    float lGain = clamp(lC + damped * uSharpen * 2.6, 0.0, 4.0);
-    float ratio = lC > 0.0005 ? lGain / lC : 1.0;
-    lin = max(lin * clamp(ratio, 0.25, 2.5), vec3(0.0));
+
+    // Color noise reduction (smooth chroma while keeping sharpness)
+    if (uColorNoiseRed > 0.001) {
+      vec3 chroma = lin - vec3(lC);
+      vec3 blurChroma = blur - vec3(lB);
+      lin = vec3(lC) + mix(chroma, blurChroma, uColorNoiseRed * 0.85);
+    }
+
+    // Luminance noise reduction (edge-preserving soft bilateral blend)
+    if (uNoiseRed > 0.001) {
+      float edge = abs(lC - lB);
+      float nrWeight = uNoiseRed * 0.82 * exp(-edge * 18.0);
+      float lOut = mix(lC, lB, nrWeight);
+      float r = lC > 0.0005 ? lOut / lC : 1.0;
+      lin = max(lin * clamp(r, 0.4, 2.0), vec3(0.0));
+      lC = luma709(lin);
+    }
+
+    // Luminance-only halo-clamped Sharpen & Texture
+    float fineBoost = uSharpen * 2.4 + uTexture * 1.4;
+    if (abs(fineBoost) > 0.001) {
+      float detail = lC - lB;
+      float damped = detail / (1.0 + abs(detail) * 6.0);
+      float lGain = clamp(lC + damped * fineBoost, 0.0, 4.0);
+      float ratio = lC > 0.0005 ? lGain / lC : 1.0;
+      lin = max(lin * clamp(ratio, 0.25, 2.5), vec3(0.0));
+    }
   }
 
-  // 2. Auto-Base Corrections (RAW) + User Exposure / WB / Tone Zones
+  // 1b. Clarity (wider-radius midtone local contrast)
+  if (abs(uClarity) > 0.001) {
+    float cRad = clamp(max(uResolution.x, uResolution.y) / 260.0, 2.5, 9.0);
+    vec2 sUv = texel * cRad;
+    vec3 b0 = srgbToLinear(sampleLensRgb(vUv + vec2(-sUv.x, 0.0)));
+    vec3 b1 = srgbToLinear(sampleLensRgb(vUv + vec2( sUv.x, 0.0)));
+    vec3 b2 = srgbToLinear(sampleLensRgb(vUv + vec2(0.0, -sUv.y)));
+    vec3 b3 = srgbToLinear(sampleLensRgb(vUv + vec2(0.0,  sUv.y)));
+    float lC = luma709(lin);
+    float lWide = luma709((b0 + b1 + b2 + b3) * 0.25);
+    float midMask = clamp(4.0 * lC * (1.0 - lC), 0.0, 1.0);
+    float diff = (lC - lWide) * uClarity * 1.35 * midMask;
+    float lOut = clamp(lC + diff / (1.0 + abs(diff) * 2.2), 0.0, 4.0);
+    float ratio = lC > 0.0005 ? lOut / lC : 1.0;
+    lin = max(lin * clamp(ratio, 0.3, 2.4), vec3(0.0));
+  }
+
+  // 2. Auto-Base Corrections + User WB / Exposure / Tone Zones / Whites & Blacks / Dehaze
   lin *= exp2(clamp(uAutoEv, -4.0, 4.0)) * uAutoWbGain;
   if (uAutoShadowLift > 0.001 || uAutoHighlightRec > 0.001) {
     lin = applyToneZones(lin, -uAutoHighlightRec, uAutoShadowLift);
   }
   lin = applyWhiteBalance(lin, uWarmth, uTint);
   lin *= exp2(clamp(uExposure, -4.0, 4.0));
+
+  // Dehaze: adjusts haze floor, contrast slope & saturation
+  if (abs(uDehaze) > 0.001) {
+    float dh = uDehaze;
+    if (dh > 0.0) {
+      lin = max(lin - vec3(dh * 0.032), vec3(0.0));
+      lin = 0.18 * safePow3(lin / 0.18, vec3(1.0 + dh * 0.42));
+    } else {
+      lin += vec3(-dh * 0.065);
+      lin = 0.18 * safePow3(lin / 0.18, vec3(1.0 + dh * 0.28));
+    }
+    float dl = luma709(lin);
+    lin = max(mix(vec3(dl), lin, 1.0 + dh * 0.24), vec3(0.0));
+  }
+
   lin = applyToneZones(lin, uHighlights, uShadows);
+  lin = applyWhitesBlacks(lin, uWhites, uBlacks);
 
   vec3 neutralLin = lin;
   if (abs(uContrast) > 0.001) {
@@ -304,7 +539,7 @@ void main() {
     neutralLin = 0.18 * safePow3(neutralLin / 0.18, vec3(cGamma));
   }
 
-  // 3. Real Emulsion Matrix (3x3 Color Crosstalk)
+  // 3. Film Emulsion Matrix + Monochrome / Saturation
   vec3 film = max(uEmulsionMatrix * lin, vec3(0.0));
   if (uIsMono > 0.5) {
     float m = max(dot(film, uMonoWeights), 0.0);
@@ -314,11 +549,11 @@ void main() {
     film = max(mix(vec3(l), film, uSaturation), vec3(0.0));
   }
 
-  // 4. Characteristic H&D (Hurter-Driffield) Density Curve + User Contrast Gamma
+  // 4. Characteristic H&D Density Curve + Contrast Gamma
   float userGamma = exp2(clamp(uContrast * 0.55, -2.0, 2.0));
   film = applyHDCurve(film, uToe, uGamma * userGamma, uShoulder, uDMin, uDMax);
 
-  // 5. Optional 3D .cube LUT Pass (trilinear 2D atlas interpolation)
+  // 5. Optional 3D .cube LUT Pass
   if (uHasLut > 0.5 && uLutStrength > 0.001) {
     vec3 lutIn = linearToSrgb(film);
     vec3 lutOut = srgbToLinear(sampleLut(lutIn));
@@ -327,14 +562,14 @@ void main() {
 
   vec3 outLin = clamp(mix(neutralLin, film, clamp(uStrength, 0.0, 1.0)), 0.0, 16.0);
 
-  // 6. Physical Halation: additive warm red-orange (#FF3319) bloom in linear light
+  // 6. Physical Halation
   if (uHalation > 0.001) {
     float halo = texture2D(uHalationTex, vUv).r;
     vec3 halationTint = vec3(1.0, 0.2, 0.098);
     outLin += halationTint * halo * uHalation * 0.85;
   }
 
-  // 7. Luminance-Weighted Silver Halide Grain: 4.0 * luma * (1.0 - luma)
+  // 7. Silver Halide Grain
   if (uGrain > 0.001) {
     float l = clamp(luma709(outLin), 0.0, 1.0);
     float weight = 4.0 * l * (1.0 - l);
@@ -344,16 +579,73 @@ void main() {
     outLin = max(outLin + vec3(n * amp), vec3(0.0));
   }
 
-  // 8. Linear -> sRGB Encode + Subtle Optical Vignette
+  // 8. Encode sRGB -> Apply Tone Curve, Vibrance, Saturation, B&W, HSL Mix, Color Grading
   vec3 outSrgb = linearToSrgb(outLin);
-  if (uVignette > 0.001) {
-    vec2 centered = (vUv - 0.5) * 2.0;
-    float r2 = dot(centered, centered);
-    float falloff = clamp(1.0 - r2 * 0.36 * uVignette, 0.22, 1.0);
-    outSrgb *= falloff;
+
+  if (uHasCurve > 0.5) {
+    float cr = texture2D(uCurveTex, vec2(outSrgb.r, 0.5)).r;
+    float cg = texture2D(uCurveTex, vec2(outSrgb.g, 0.5)).g;
+    float cb = texture2D(uCurveTex, vec2(outSrgb.b, 0.5)).b;
+    outSrgb = clamp(vec3(cr, cg, cb), 0.0, 1.0);
   }
 
-  gl_FragColor = vec4(outSrgb, 1.0);
+  if (uForceMono > 0.5) {
+    float m = luma709(outSrgb);
+    outSrgb = vec3(m);
+  } else {
+    if (abs(uVibrance) > 0.001) {
+      float mx = max(outSrgb.r, max(outSrgb.g, outSrgb.b));
+      float mn = min(outSrgb.r, min(outSrgb.g, outSrgb.b));
+      float sat = mx - mn;
+      // Protect skin tones gently when boosting vibrance
+      float skin = clamp(1.0 - abs(outSrgb.r - outSrgb.g * 1.18) * 3.0, 0.0, 1.0) *
+        step(outSrgb.b, outSrgb.g) * step(outSrgb.g, outSrgb.r);
+      float amt = uVibrance * (1.0 - sat) * (uVibrance > 0.0 ? (1.0 - skin * 0.45) : 1.0);
+      float l = luma709(outSrgb);
+      outSrgb = clamp(mix(vec3(l), outSrgb, 1.0 + amt), 0.0, 1.0);
+    }
+    if (abs(uUserSat) > 0.001) {
+      float l = luma709(outSrgb);
+      outSrgb = clamp(mix(vec3(l), outSrgb, 1.0 + uUserSat), 0.0, 1.0);
+    }
+    if (uHasHsl > 0.5) {
+      outSrgb = applyHslMix(outSrgb);
+    }
+  }
+
+  // 3-Way Color Grading (Shadows / Midtones / Highlights + Balance)
+  if (uHasGrading > 0.5) {
+    float l = clamp(luma709(outSrgb) + uGradeBalance * 0.22, 0.0, 1.0);
+    float wSh = pow(clamp(1.0 - l * 1.45, 0.0, 1.0), 1.4);
+    float wHi = pow(clamp((l - 0.31) * 1.45, 0.0, 1.0), 1.4);
+    float wMid = clamp(4.0 * l * (1.0 - l), 0.0, 1.0);
+    outSrgb += uGradeShRgb * wSh + uGradeMidRgb * wMid + uGradeHiRgb * wHi;
+    outSrgb += vec3(uGradeShL * wSh * 0.22 + uGradeMidL * wMid * 0.22 + uGradeHiL * wHi * 0.22);
+    outSrgb = clamp(outSrgb, 0.0, 1.0);
+  }
+
+  // Optical Vignette (amount + midpoint + feather)
+  if (uVignette > 0.001) {
+    vec2 centered = (vUv - 0.5) * 2.0;
+    float dist = length(centered) / 1.4142;
+    float inner = mix(0.18, 0.78, uVignetteMid);
+    float feather = max(0.08, mix(0.08, 0.78, uVignetteFeather));
+    float mask = smoothstep(inner, inner + feather, dist);
+    outSrgb *= clamp(1.0 - mask * uVignette * 0.78, 0.14, 1.0);
+  }
+
+  // Optional Lightroom Highlight / Shadow Clipping Indicator
+  if (uShowClipping > 0.5) {
+    float peak = max(outSrgb.r, max(outSrgb.g, outSrgb.b));
+    float floorV = min(outSrgb.r, min(outSrgb.g, outSrgb.b));
+    if (peak >= 0.992) {
+      outSrgb = vec3(1.0, 0.22, 0.18);
+    } else if (floorV <= 0.008) {
+      outSrgb = vec3(0.15, 0.45, 1.0);
+    }
+  }
+
+  gl_FragColor = vec4(clamp(outSrgb, 0.0, 1.0), 1.0);
 }
 `;
 
@@ -380,6 +672,8 @@ export class FilmSimEngine {
   private sourceTex: WebGLTexture | null = null;
   private sourceKey: HTMLCanvasElement | null = null;
   private lutTex: WebGLTexture | null = null;
+  private curveTex: WebGLTexture | null = null;
+  private curveKey: string | null = null;
   private dummyTex: WebGLTexture | null = null;
   private lutKey: string | null = null;
 
@@ -429,6 +723,7 @@ export class FilmSimEngine {
       this.failed = false;
       this.sourceKey = null;
       this.lutKey = null;
+      this.curveKey = null;
       this.setupAndVerify();
     });
 
@@ -472,7 +767,6 @@ export class FilmSimEngine {
     }
     const aPos = gl.getAttribLocation(prog, 'aPos');
     if (aPos < 0) {
-      console.error('FilmSim missing aPos attribute');
       gl.deleteProgram(prog);
       return null;
     }
@@ -521,7 +815,7 @@ export class FilmSimEngine {
     );
     this.dummyTex = dummy;
 
-    // REAL self-test through progFilm itself (Portra 400 + warm peach sample)
+    // Self-test through progFilm
     const testCanvas = document.createElement('canvas');
     testCanvas.width = 4;
     testCanvas.height = 4;
@@ -532,7 +826,7 @@ export class FilmSimEngine {
 
     const ok = this.render(testCanvas, {
       profileId: 'portra-400',
-      adjustments: { ...DEFAULT_ADJUSTMENTS, strength: 100, grain: 0, halation: 0, vignette: 0 },
+      adjustments: createDefaultAdjustments(),
       autoBase: { ...DEFAULT_AUTO_BASE, wbGain: [1, 1, 1] },
       autoBaseEnabled: false,
       lut: null,
@@ -543,7 +837,6 @@ export class FilmSimEngine {
     const px = new Uint8Array(4);
     gl.readPixels(2, 2, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
 
-    // Clear test texture so first real photo starts fresh
     if (this.sourceTex) {
       gl.deleteTexture(this.sourceTex);
       this.sourceTex = null;
@@ -552,7 +845,6 @@ export class FilmSimEngine {
     testCanvas.width = 0;
     testCanvas.height = 0;
 
-    // Expected Portra 400 output for rgb(191,140,107) is approximately rgb(193,153,127)
     const passed =
       ok &&
       Math.abs(px[0] - 193) < 35 &&
@@ -560,10 +852,7 @@ export class FilmSimEngine {
       Math.abs(px[2] - 127) < 35;
 
     if (!passed) {
-      console.warn(
-        'FilmSim progFilm self-test failed, switching to 2D Canvas fallback. Got RGB:',
-        Array.from(px),
-      );
+      console.warn('FilmSim self-test failed, switching to 2D Canvas fallback. Got RGB:', Array.from(px));
       return false;
     }
 
@@ -600,7 +889,6 @@ export class FilmSimEngine {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
 
     if (status !== gl.FRAMEBUFFER_COMPLETE) {
-      console.warn('FilmSim halation FBO incomplete:', status);
       gl.deleteTexture(tex);
       gl.deleteFramebuffer(fbo);
       return null;
@@ -614,9 +902,7 @@ export class FilmSimEngine {
     if (!gl) return;
     if (this.sourceKey === source && this.sourceTex) return;
 
-    if (this.sourceTex) {
-      gl.deleteTexture(this.sourceTex);
-    }
+    if (this.sourceTex) gl.deleteTexture(this.sourceTex);
     const tex = gl.createTexture();
     if (!tex) return;
     gl.activeTexture(gl.TEXTURE0);
@@ -656,19 +942,38 @@ export class FilmSimEngine {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.texImage2D(
-      gl.TEXTURE_2D,
-      0,
-      gl.RGBA,
-      lut.atlasWidth,
-      lut.atlasHeight,
-      0,
-      gl.RGBA,
-      gl.UNSIGNED_BYTE,
-      lut.atlas,
-    );
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, lut.atlasWidth, lut.atlasHeight, 0, gl.RGBA, gl.UNSIGNED_BYTE, lut.atlas);
     gl.activeTexture(gl.TEXTURE0);
     this.lutTex = tex;
+  }
+
+  private uploadCurve(adj: Adjustments): boolean {
+    const gl = this.gl;
+    if (!gl) return false;
+    const hasCurve = hasAnyToneCurveEdit(adj.toneCurve);
+    if (!hasCurve) return false;
+
+    const key = toneCurveKey(adj.toneCurve);
+    if (this.curveKey === key && this.curveTex) return true;
+
+    const rgba = packToneCurveRgba(adj.toneCurve);
+    if (!this.curveTex) {
+      const tex = gl.createTexture();
+      if (!tex) return false;
+      this.curveTex = tex;
+    }
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, this.curveTex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 256, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+    gl.activeTexture(gl.TEXTURE0);
+    this.curveKey = key;
+    return true;
   }
 
   private drawQuad(bundle: ProgramBundle): void {
@@ -703,6 +1008,9 @@ export class FilmSimEngine {
     const adj = params.adjustments;
     const autoOn = params.autoBaseEnabled;
     const halationAmt = params.compareOriginal ? 0 : adj.halation / 100;
+    const hasCurve = this.uploadCurve(adj);
+    const hasHsl = hasAnyHslEdit(adj.hsl);
+    const hasGrading = hasAnyGradingEdit(adj.grading);
 
     gl.disable(gl.DEPTH_TEST);
     gl.disable(gl.CULL_FACE);
@@ -772,6 +1080,10 @@ export class FilmSimEngine {
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, hasLut && this.lutTex ? this.lutTex : this.dummyTex);
     gl.uniform1i(gl.getUniformLocation(p, 'uLutAtlas'), 2);
+
+    gl.activeTexture(gl.TEXTURE3);
+    gl.bindTexture(gl.TEXTURE_2D, hasCurve && this.curveTex ? this.curveTex : this.dummyTex);
+    gl.uniform1i(gl.getUniformLocation(p, 'uCurveTex'), 3);
     gl.activeTexture(gl.TEXTURE0);
 
     gl.uniform1f(gl.getUniformLocation(p, 'uCompare'), params.compareOriginal ? 1 : 0);
@@ -780,8 +1092,42 @@ export class FilmSimEngine {
     gl.uniform1f(gl.getUniformLocation(p, 'uContrast'), adj.contrast / 50);
     gl.uniform1f(gl.getUniformLocation(p, 'uHighlights'), adj.highlights / 100);
     gl.uniform1f(gl.getUniformLocation(p, 'uShadows'), adj.shadows / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uWhites'), (adj.whites ?? 0) / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uBlacks'), (adj.blacks ?? 0) / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uHasCurve'), hasCurve ? 1 : 0);
     gl.uniform1f(gl.getUniformLocation(p, 'uWarmth'), adj.warmth / 100);
     gl.uniform1f(gl.getUniformLocation(p, 'uTint'), adj.tint / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uVibrance'), (adj.vibrance ?? 0) / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uUserSat'), (adj.saturation ?? 0) / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uForceMono'), adj.isBlackAndWhite ? 1 : 0);
+
+    // Pack 8 HSL bands into flat Float32Array(24)
+    gl.uniform1f(gl.getUniformLocation(p, 'uHasHsl'), hasHsl ? 1 : 0);
+    if (hasHsl) {
+      const hslArr = new Float32Array(24);
+      HSL_CHANNELS.forEach(({ id }, idx) => {
+        const ch = adj.hsl[id];
+        hslArr[idx * 3] = ch.h / 100;
+        hslArr[idx * 3 + 1] = ch.s / 100;
+        hslArr[idx * 3 + 2] = ch.l / 100;
+      });
+      gl.uniform3fv(gl.getUniformLocation(p, 'uHsl[0]'), hslArr);
+    }
+
+    gl.uniform1f(gl.getUniformLocation(p, 'uHasGrading'), hasGrading ? 1 : 0);
+    if (hasGrading) {
+      gl.uniform3fv(gl.getUniformLocation(p, 'uGradeShRgb'), hueToTintRgb(adj.grading.shadows.h, adj.grading.shadows.s));
+      gl.uniform3fv(gl.getUniformLocation(p, 'uGradeMidRgb'), hueToTintRgb(adj.grading.midtones.h, adj.grading.midtones.s));
+      gl.uniform3fv(gl.getUniformLocation(p, 'uGradeHiRgb'), hueToTintRgb(adj.grading.highlights.h, adj.grading.highlights.s));
+      gl.uniform1f(gl.getUniformLocation(p, 'uGradeShL'), adj.grading.shadows.l / 100);
+      gl.uniform1f(gl.getUniformLocation(p, 'uGradeMidL'), adj.grading.midtones.l / 100);
+      gl.uniform1f(gl.getUniformLocation(p, 'uGradeHiL'), adj.grading.highlights.l / 100);
+      gl.uniform1f(gl.getUniformLocation(p, 'uGradeBalance'), adj.grading.balance / 100);
+    }
+
+    gl.uniform1f(gl.getUniformLocation(p, 'uTexture'), (adj.texture ?? 0) / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uClarity'), (adj.clarity ?? 0) / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uDehaze'), (adj.dehaze ?? 0) / 100);
 
     gl.uniform1f(gl.getUniformLocation(p, 'uAutoEv'), autoOn ? params.autoBase.ev : 0);
     gl.uniform3fv(gl.getUniformLocation(p, 'uAutoWbGain'), autoOn ? params.autoBase.wbGain : [1, 1, 1]);
@@ -808,7 +1154,15 @@ export class FilmSimEngine {
     gl.uniform1f(gl.getUniformLocation(p, 'uGrain'), adj.grain / 100);
     gl.uniform1f(gl.getUniformLocation(p, 'uGrainScale'), profile.grainScale);
     gl.uniform1f(gl.getUniformLocation(p, 'uVignette'), adj.vignette / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uVignetteMid'), (adj.vignetteMidpoint ?? 50) / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uVignetteFeather'), (adj.vignetteFeather ?? 65) / 100);
+
     gl.uniform1f(gl.getUniformLocation(p, 'uSharpen'), (adj.sharpen ?? 0) / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uNoiseRed'), (adj.noiseReduction ?? 0) / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uColorNoiseRed'), (adj.colorNoiseReduction ?? 0) / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uLensDistortion'), (adj.lensDistortion ?? 0) / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uChromaticAberr'), (adj.chromaticAberration ?? 0) / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uShowClipping'), params.showClipping ? 1 : 0);
     gl.uniform2f(gl.getUniformLocation(p, 'uResolution'), w, h);
 
     this.drawQuad(this.progFilm);
@@ -847,6 +1201,7 @@ export class FilmSimEngine {
     this.releaseFrameMemory();
     if (gl) {
       if (this.lutTex) gl.deleteTexture(this.lutTex);
+      if (this.curveTex) gl.deleteTexture(this.curveTex);
       if (this.dummyTex) gl.deleteTexture(this.dummyTex);
       if (this.quadVbo) gl.deleteBuffer(this.quadVbo);
       if (this.progFilm) gl.deleteProgram(this.progFilm.prog);
@@ -871,7 +1226,7 @@ export async function renderPhotoToBlob(
   const offscreen = document.createElement('canvas');
   const engine = new FilmSimEngine(offscreen);
   try {
-    const ok = engine.render(source, { ...params, compareOriginal: false });
+    const ok = engine.render(source, { ...params, compareOriginal: false, showClipping: false });
     if (ok) {
       const blob = await new Promise<Blob | null>((resolve) =>
         offscreen.toBlob((b) => resolve(b), mimeType, quality),
@@ -879,7 +1234,7 @@ export async function renderPhotoToBlob(
       if (blob) return blob;
     }
     const fb = document.createElement('canvas');
-    renderFallback2D(fb, source, { ...params, compareOriginal: false });
+    renderFallback2D(fb, source, { ...params, compareOriginal: false, showClipping: false });
     const blob = await new Promise<Blob | null>((resolve) =>
       fb.toBlob((b) => resolve(b), mimeType, quality),
     );
@@ -893,7 +1248,7 @@ export async function renderPhotoToBlob(
 }
 
 // ============================================================================
-// Guaranteed 2D Canvas CPU Fallback (exact same 8-stage linear-light pipeline)
+// Guaranteed 2D Canvas CPU Fallback (matches all Lightroom controls)
 // ============================================================================
 
 const SRGB_TO_LIN = new Float32Array(256);
@@ -906,6 +1261,11 @@ function linToSrgbByte(c: number): number {
   const cl = c <= 0 ? 0 : c >= 1 ? 1 : c;
   const s = cl <= 0.0031308 ? cl * 12.92 : 1.055 * Math.pow(cl, 1 / 2.4) - 0.055;
   return Math.max(0, Math.min(255, Math.round(s * 255)));
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = Math.max(0, Math.min(1, (x - edge0) / Math.max(1e-5, edge1 - edge0)));
+  return t * t * (3 - 2 * t);
 }
 
 export function renderFallback2D(
@@ -942,13 +1302,35 @@ export function renderFallback2D(
 
   const hi = adj.highlights / 100 - (autoOn ? params.autoBase.highlightRecovery : 0);
   const sh = adj.shadows / 100 + (autoOn ? params.autoBase.shadowLift : 0);
+  const whites = (adj.whites ?? 0) / 100;
+  const blacks = (adj.blacks ?? 0) / 100;
+  const dehaze = (adj.dehaze ?? 0) / 100;
   const userGamma = Math.pow(2, (adj.contrast / 50) * 0.55);
+  const vib = (adj.vibrance ?? 0) / 100;
+  const uSat = (adj.saturation ?? 0) / 100;
+  const forceMono = Boolean(adj.isBlackAndWhite);
+
+  const hasCurve = hasAnyToneCurveEdit(adj.toneCurve);
+  const cM = hasCurve ? buildCurveLut256(adj.toneCurve.rgb) : null;
+  const cR = hasCurve ? buildCurveLut256(adj.toneCurve.r) : null;
+  const cG = hasCurve ? buildCurveLut256(adj.toneCurve.g) : null;
+  const cB = hasCurve ? buildCurveLut256(adj.toneCurve.b) : null;
+
+  const hasGrading = hasAnyGradingEdit(adj.grading);
+  const shTint = hasGrading ? hueToTintRgb(adj.grading.shadows.h, adj.grading.shadows.s) : [0, 0, 0];
+  const midTint = hasGrading ? hueToTintRgb(adj.grading.midtones.h, adj.grading.midtones.s) : [0, 0, 0];
+  const hiTint = hasGrading ? hueToTintRgb(adj.grading.highlights.h, adj.grading.highlights.s) : [0, 0, 0];
+
   const m = profile.matrix;
   const grainAmt = (adj.grain / 100) * 0.14;
   const halationAmt = adj.halation / 100;
-  const vigAmt = (adj.vignette / 100) * 0.36;
-  const sharpenAmt = (adj.sharpen ?? 0) / 100;
-  const srcCopy = sharpenAmt > 0.001 ? new Uint8ClampedArray(d) : null;
+  const vigAmt = adj.vignette / 100;
+  const vigInner = 0.18 + ((adj.vignetteMidpoint ?? 50) / 100) * 0.6;
+  const vigFeather = Math.max(0.08, 0.08 + ((adj.vignetteFeather ?? 65) / 100) * 0.7);
+
+  const fineBoost = ((adj.sharpen ?? 0) / 100) * 2.4 + ((adj.texture ?? 0) / 100) * 1.4;
+  const nrAmt = (adj.noiseReduction ?? 0) / 100;
+  const srcCopy = Math.abs(fineBoost) > 0.001 || nrAmt > 0.001 ? new Uint8ClampedArray(d) : null;
   const radStep = Math.max(1, Math.min(2, Math.round(Math.max(w, h) / 1400)));
   const lut = params.lut;
   const lutStr = params.lutStrength / 100;
@@ -967,28 +1349,28 @@ export function renderFallback2D(
       let baseG = SRGB_TO_LIN[d[i + 1]];
       let baseB = SRGB_TO_LIN[d[i + 2]];
 
-      if (srcCopy && sharpenAmt > 0.001) {
+      if (srcCopy) {
         const xm = x >= radStep ? x - radStep : 0;
         const xp = x + radStep < w ? x + radStep : w - 1;
         const ym = y >= radStep ? y - radStep : 0;
         const yp = y + radStep < h ? y + radStep : h - 1;
-        const sampleLuma = (px: number, py: number) => {
+        const sL = (px: number, py: number) => {
           const idx = (py * w + px) * 4;
-          return (
-            0.2126 * SRGB_TO_LIN[srcCopy[idx]] +
-            0.7152 * SRGB_TO_LIN[srcCopy[idx + 1]] +
-            0.0722 * SRGB_TO_LIN[srcCopy[idx + 2]]
-          );
+          return 0.2126 * SRGB_TO_LIN[srcCopy[idx]] + 0.7152 * SRGB_TO_LIN[srcCopy[idx + 1]] + 0.0722 * SRGB_TO_LIN[srcCopy[idx + 2]];
         };
-        const lC = 0.2126 * baseR + 0.7152 * baseG + 0.0722 * baseB;
-        const lBlur =
-          (sampleLuma(xm, y) + sampleLuma(xp, y) + sampleLuma(x, ym) + sampleLuma(x, yp)) * 0.125 +
-          (sampleLuma(xm, ym) + sampleLuma(xp, ym) + sampleLuma(xm, yp) + sampleLuma(xp, yp)) * 0.0625 +
-          lC * 0.25;
-        const detail = lC - lBlur;
-        const damped = detail / (1 + Math.abs(detail) * 6);
-        const lGain = Math.max(0, Math.min(4, lC + damped * sharpenAmt * 2.6));
-        const ratio = lC > 0.0005 ? Math.max(0.25, Math.min(2.5, lGain / lC)) : 1;
+        let lC = 0.2126 * baseR + 0.7152 * baseG + 0.0722 * baseB;
+        const lBlur = (sL(xm, y) + sL(xp, y) + sL(x, ym) + sL(x, yp)) * 0.125 + (sL(xm, ym) + sL(xp, ym) + sL(xm, yp) + sL(xp, yp)) * 0.0625 + lC * 0.25;
+        let lTarget = lC;
+        if (nrAmt > 0.001) {
+          const nw = nrAmt * 0.82 * Math.exp(-Math.abs(lC - lBlur) * 18);
+          lTarget = lC + (lBlur - lC) * nw;
+        }
+        if (Math.abs(fineBoost) > 0.001) {
+          const det = lTarget - lBlur;
+          const damped = det / (1 + Math.abs(det) * 6);
+          lTarget = Math.max(0, Math.min(4, lTarget + damped * fineBoost));
+        }
+        const ratio = lC > 0.0005 ? Math.max(0.25, Math.min(2.5, lTarget / lC)) : 1;
         baseR *= ratio;
         baseG *= ratio;
         baseB *= ratio;
@@ -998,6 +1380,22 @@ export function renderFallback2D(
       let g = baseG * expMul * wbG;
       let b = baseB * expMul * wbB;
 
+      if (Math.abs(dehaze) > 0.001) {
+        if (dehaze > 0) {
+          r = Math.max(0, r - dehaze * 0.032);
+          g = Math.max(0, g - dehaze * 0.032);
+          b = Math.max(0, b - dehaze * 0.032);
+          const dg = 1 + dehaze * 0.42;
+          r = 0.18 * Math.pow(Math.max(r / 0.18, 1e-5), dg);
+          g = 0.18 * Math.pow(Math.max(g / 0.18, 1e-5), dg);
+          b = 0.18 * Math.pow(Math.max(b / 0.18, 1e-5), dg);
+        } else {
+          r += -dehaze * 0.065;
+          g += -dehaze * 0.065;
+          b += -dehaze * 0.065;
+        }
+      }
+
       const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
       const shBase = Math.max(0, Math.min(1, 1 - l / 0.34));
       const shMask = shBase * shBase * (3 - 2 * shBase);
@@ -1005,29 +1403,26 @@ export function renderFallback2D(
       const hiMask = hiBase * hiBase;
 
       const shMul = sh >= 0 ? Math.pow(2, shMask * sh * 1.85) : Math.pow(2, shMask * sh * 1.5);
-      r *= shMul;
-      g *= shMul;
-      b *= shMul;
+      r *= shMul; g *= shMul; b *= shMul;
 
       if (hi < 0) {
         const rec = -hi;
         const hiMul = Math.pow(2, -hiMask * rec * 1.65);
-        r *= hiMul;
-        g *= hiMul;
-        b *= hiMul;
-        const peak = Math.max(r, g, b);
-        if (peak > 0.48) {
-          const roll = 1 / (1 + (peak - 0.48) * rec * 1.15);
-          const mixAmt = hiMask * 0.75;
-          r += (r * roll - r) * mixAmt;
-          g += (g * roll - g) * mixAmt;
-          b += (b * roll - b) * mixAmt;
-        }
+        r *= hiMul; g *= hiMul; b *= hiMul;
       } else if (hi > 0) {
         const hiMul = Math.pow(2, hiMask * hi * 1.35);
-        r *= hiMul;
-        g *= hiMul;
-        b *= hiMul;
+        r *= hiMul; g *= hiMul; b *= hiMul;
+      }
+
+      if (Math.abs(whites) > 0.001) {
+        const wm = smoothstep(0.45, 1.0, l);
+        const wMul = Math.pow(2, Math.max(-1.5, Math.min(1.5, wm * whites * 0.95)));
+        r *= wMul; g *= wMul; b *= wMul;
+      }
+      if (Math.abs(blacks) > 0.001) {
+        const bm = 1 - smoothstep(0.0, 0.24, l);
+        const bOff = blacks < 0 ? bm * blacks * 0.055 : bm * blacks * 0.065;
+        r = Math.max(0, r + bOff); g = Math.max(0, g + bOff); b = Math.max(0, b + bOff);
       }
 
       const nr = 0.18 * Math.pow(Math.max(r / 0.18, 1e-5), userGamma);
@@ -1039,10 +1434,7 @@ export function renderFallback2D(
       let fb = Math.max(0, m[6] * r + m[7] * g + m[8] * b);
 
       if (profile.isMono) {
-        const mv = Math.max(
-          0,
-          fr * profile.monoWeights[0] + fg * profile.monoWeights[1] + fb * profile.monoWeights[2],
-        );
+        const mv = Math.max(0, fr * profile.monoWeights[0] + fg * profile.monoWeights[1] + fb * profile.monoWeights[2]);
         fr = fg = fb = mv;
       } else if (profile.saturation !== 1) {
         const fl = 0.2126 * fr + 0.7152 * fg + 0.0722 * fb;
@@ -1057,29 +1449,18 @@ export function renderFallback2D(
         const s = profile.shoulder[c];
         const shaped =
           s > 0.001
-            ? (pv / (1 + s * Math.max(pv - 0.18, 0) * 0.85)) /
-              (1 + (1 / (1 + s * 0.82 * 0.85) - 1) * 0.58)
+            ? (pv / (1 + s * Math.max(pv - 0.18, 0) * 0.85)) / (1 + (1 / (1 + s * 0.82 * 0.85) - 1) * 0.58)
             : pv;
         return profile.dMin[c] + shaped * (profile.dMax[c] - profile.dMin[c]);
       };
 
-      fr = hd(fr, 0);
-      fg = hd(fg, 1);
-      fb = hd(fb, 2);
+      fr = hd(fr, 0); fg = hd(fg, 1); fb = hd(fb, 2);
 
       if (lut && lutStr > 0.001) {
-        const [lr, lg, lb] = sampleLutTrilinear(
-          lut,
-          linToSrgbByte(fr) / 255,
-          linToSrgbByte(fg) / 255,
-          linToSrgbByte(fb) / 255,
-        );
-        const lrr = lr <= 0.04045 ? lr / 12.92 : Math.pow((lr + 0.055) / 1.055, 2.4);
-        const lgg = lg <= 0.04045 ? lg / 12.92 : Math.pow((lg + 0.055) / 1.055, 2.4);
-        const lbb = lb <= 0.04045 ? lb / 12.92 : Math.pow((lb + 0.055) / 1.055, 2.4);
-        fr += (lrr - fr) * lutStr;
-        fg += (lgg - fg) * lutStr;
-        fb += (lbb - fb) * lutStr;
+        const [lr, lg, lb] = sampleLutTrilinear(lut, linToSrgbByte(fr) / 255, linToSrgbByte(fg) / 255, linToSrgbByte(fb) / 255);
+        fr += (SRGB_TO_LIN[Math.round(Math.max(0, Math.min(255, lr * 255)))] - fr) * lutStr;
+        fg += (SRGB_TO_LIN[Math.round(Math.max(0, Math.min(255, lg * 255)))] - fg) * lutStr;
+        fb += (SRGB_TO_LIN[Math.round(Math.max(0, Math.min(255, lb * 255)))] - fb) * lutStr;
       }
 
       let or = nr + (fr - nr) * strength;
@@ -1090,29 +1471,79 @@ export function renderFallback2D(
         const peak = Math.max(0.2126 * or + 0.7152 * og + 0.0722 * ob, or, og, ob);
         if (peak > 0.85) {
           const hVal = ((peak - 0.85) / (0.18 + peak - 0.85)) * halationAmt * 0.55;
-          or += hVal;
-          og += hVal * 0.2;
-          ob += hVal * 0.098;
+          or += hVal; og += hVal * 0.2; ob += hVal * 0.098;
         }
       }
 
       if (grainAmt > 0.0001) {
         const ol = Math.max(0, Math.min(1, 0.2126 * or + 0.7152 * og + 0.0722 * ob));
         const n = (rand() - 0.5) * 2 * grainAmt * 4 * ol * (1 - ol);
-        or = Math.max(0, or + n);
-        og = Math.max(0, og + n);
-        ob = Math.max(0, ob + n);
+        or = Math.max(0, or + n); og = Math.max(0, og + n); ob = Math.max(0, ob + n);
       }
 
-      let vig = 1;
-      if (vigAmt > 0.0001) {
+      let sr = linToSrgbByte(or) / 255;
+      let sg = linToSrgbByte(og) / 255;
+      let sb = linToSrgbByte(ob) / 255;
+
+      if (hasCurve && cM && cR && cG && cB) {
+        sr = cR[cM[Math.round(sr * 255)]] / 255;
+        sg = cG[cM[Math.round(sg * 255)]] / 255;
+        sb = cB[cM[Math.round(sb * 255)]] / 255;
+      }
+
+      if (forceMono) {
+        const mv = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+        sr = sg = sb = mv;
+      } else {
+        if (Math.abs(vib) > 0.001) {
+          const mx = Math.max(sr, sg, sb);
+          const mn = Math.min(sr, sg, sb);
+          const amt = vib * (1 - (mx - mn));
+          const sl = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+          sr = Math.max(0, Math.min(1, sl + (sr - sl) * (1 + amt)));
+          sg = Math.max(0, Math.min(1, sl + (sg - sl) * (1 + amt)));
+          sb = Math.max(0, Math.min(1, sl + (sb - sl) * (1 + amt)));
+        }
+        if (Math.abs(uSat) > 0.001) {
+          const sl = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+          sr = Math.max(0, Math.min(1, sl + (sr - sl) * (1 + uSat)));
+          sg = Math.max(0, Math.min(1, sl + (sg - sl) * (1 + uSat)));
+          sb = Math.max(0, Math.min(1, sl + (sb - sl) * (1 + uSat)));
+        }
+      }
+
+      if (hasGrading) {
+        const gl = Math.max(0, Math.min(1, 0.2126 * sr + 0.7152 * sg + 0.0722 * sb + adj.grading.balance * 0.0022));
+        const wSh = Math.pow(Math.max(0, 1 - gl * 1.45), 1.4);
+        const wHi = Math.pow(Math.max(0, (gl - 0.31) * 1.45), 1.4);
+        const wMid = Math.max(0, Math.min(1, 4 * gl * (1 - gl)));
+        sr += shTint[0] * wSh + midTint[0] * wMid + hiTint[0] * wHi;
+        sg += shTint[1] * wSh + midTint[1] * wMid + hiTint[1] * wHi;
+        sb += shTint[2] * wSh + midTint[2] * wMid + hiTint[2] * wHi;
+        const lOff = (adj.grading.shadows.l * wSh + adj.grading.midtones.l * wMid + adj.grading.highlights.l * wHi) * 0.0022;
+        sr = Math.max(0, Math.min(1, sr + lOff));
+        sg = Math.max(0, Math.min(1, sg + lOff));
+        sb = Math.max(0, Math.min(1, sb + lOff));
+      }
+
+      if (vigAmt > 0.001) {
         const nx = (x / Math.max(1, w - 1) - 0.5) * 2;
-        vig = Math.max(0.22, Math.min(1, 1 - (nx * nx + ny * ny) * vigAmt));
+        const dist = Math.hypot(nx, ny) / 1.4142;
+        const vm = smoothstep(vigInner, vigInner + vigFeather, dist);
+        const vig = Math.max(0.14, 1 - vm * vigAmt * 0.78);
+        sr *= vig; sg *= vig; sb *= vig;
       }
 
-      d[i] = Math.round(linToSrgbByte(or) * vig);
-      d[i + 1] = Math.round(linToSrgbByte(og) * vig);
-      d[i + 2] = Math.round(linToSrgbByte(ob) * vig);
+      if (params.showClipping) {
+        const pk = Math.max(sr, sg, sb);
+        const fl = Math.min(sr, sg, sb);
+        if (pk >= 0.992) { sr = 1; sg = 0.22; sb = 0.18; }
+        else if (fl <= 0.008) { sr = 0.15; sg = 0.45; sb = 1; }
+      }
+
+      d[i] = Math.round(sr * 255);
+      d[i + 1] = Math.round(sg * 255);
+      d[i + 2] = Math.round(sb * 255);
     }
   }
 

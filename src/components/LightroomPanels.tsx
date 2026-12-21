@@ -1,0 +1,1284 @@
+import React, { useState } from 'react';
+import {
+  BookmarkPlus,
+  ClipboardPaste,
+  Copy,
+  Crosshair,
+  Download,
+  FilePlus2,
+  FlipHorizontal2,
+  FlipVertical2,
+  Images,
+  Pipette,
+  RotateCcw,
+  RotateCw,
+  Share2,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { ASPECT_RATIO_OPTIONS, computeCenteredAspectCrop } from '../engine/cropGeometry';
+import { FILM_PROFILES } from '../engine/profiles';
+import {
+  Adjustments,
+  AspectPreset,
+  CropData,
+  DEFAULT_CROP,
+  ExportOptions,
+  ExportResizeOption,
+  FilmProfileId,
+  HSL_CHANNELS,
+  HslChannel,
+  LutData,
+  PhotoItem,
+  UserPreset,
+} from '../engine/types';
+import { warmthToKelvin, WB_PRESETS } from '../engine/whiteBalance';
+import { ColorWheel } from './ColorWheel';
+import { DarkroomSlider } from './DarkroomSlider';
+import { ToneCurveEditor } from './ToneCurveEditor';
+
+const TEMP_GRADIENT =
+  'linear-gradient(90deg, #4b86e0 0%, #8aa9d6 32%, #d4d4d8 50%, #e5be84 68%, #e88e35 100%)';
+const TINT_GRADIENT =
+  'linear-gradient(90deg, #3ea86b 0%, #88bf9b 30%, #d4d4d8 50%, #cf8cb8 70%, #c84fa1 100%)';
+
+/* ============================================================================
+   1. PRESETS / FILM STOCKS / LUTS / CUSTOM PRESETS
+   ============================================================================ */
+interface PresetsPanelProps {
+  photo: PhotoItem;
+  luts: LutData[];
+  userPresets: UserPreset[];
+  onSelectProfile: (id: FilmProfileId) => void;
+  onApplyUserPreset: (preset: UserPreset) => void;
+  onSaveUserPreset: (name: string) => void;
+  onDeleteUserPreset: (id: string) => void;
+  onImportLut: () => void;
+  onSelectLut: (id: string | null) => void;
+  onRemoveLut: (id: string) => void;
+  onChangeStrength: (v: number) => void;
+  onChangeLutStrength: (v: number) => void;
+  onToggleAutoBase: () => void;
+  showMeteringOverlay: boolean;
+  onToggleMeteringOverlay: () => void;
+  onCommit: () => void;
+}
+
+export const PresetsPanel: React.FC<PresetsPanelProps> = ({
+  photo,
+  luts,
+  userPresets,
+  onSelectProfile,
+  onApplyUserPreset,
+  onSaveUserPreset,
+  onDeleteUserPreset,
+  onImportLut,
+  onSelectLut,
+  onRemoveLut,
+  onChangeStrength,
+  onChangeLutStrength,
+  onToggleAutoBase,
+  showMeteringOverlay,
+  onToggleMeteringOverlay,
+  onCommit,
+}) => {
+  const [creating, setCreating] = useState(false);
+  const [presetName, setPresetName] = useState('');
+  const activeLut = luts.find((l) => l.id === photo.recipe.lutId) ?? null;
+
+  const submitPreset = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!presetName.trim()) return;
+    onSaveUserPreset(presetName.trim());
+    setPresetName('');
+    setCreating(false);
+  };
+
+  return (
+    <div className="space-y-3.5">
+      {/* Film stocks */}
+      <div className="flex items-stretch gap-2 overflow-x-auto no-scrollbar pb-1 -mx-1 px-1">
+        {FILM_PROFILES.map((profile) => {
+          const active = photo.recipe.profileId === profile.id;
+          return (
+            <button
+              key={profile.id}
+              type="button"
+              onClick={() => onSelectProfile(profile.id)}
+              aria-pressed={active}
+              className={`shrink-0 min-h-[54px] px-3 py-2 rounded-xl border text-left flex flex-col justify-between gap-1.5 transition-colors whitespace-nowrap ${
+                active
+                  ? 'bg-[#1c1c1f] border-[#e85d2a] text-[#f4f4f5]'
+                  : 'bg-[#111113] border-white/[0.08] text-[#a1a1aa] hover:border-white/20 hover:text-[#f4f4f5]'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-3 w-full">
+                <span
+                  className="w-5 h-1.5 rounded-sm block"
+                  style={{
+                    background: `linear-gradient(90deg, ${profile.swatch[0]} 0%, ${profile.swatch[1]} 100%)`,
+                  }}
+                />
+                <span className="font-mono text-[10px] text-[#8a8a93] tabular-nums">
+                  {profile.iso}
+                </span>
+              </div>
+              <span className="text-[12px] font-medium leading-none">
+                {profile.shortName}
+              </span>
+            </button>
+          );
+        })}
+
+        <button
+          type="button"
+          onClick={onImportLut}
+          className="shrink-0 min-h-[54px] px-3.5 py-2 rounded-xl border border-dashed border-white/20 hover:border-[#e85d2a] text-[#d4d4d8] hover:text-white flex flex-col items-center justify-center gap-1 transition-colors whitespace-nowrap"
+        >
+          <FilePlus2 className="w-4 h-4 text-[#e85d2a]" />
+          <span className="text-[11px] font-medium leading-none">.cube LUT</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setCreating((v) => !v)}
+          className="shrink-0 min-h-[54px] px-3.5 py-2 rounded-xl border border-dashed border-white/20 hover:border-[#e85d2a] text-[#d4d4d8] hover:text-white flex flex-col items-center justify-center gap-1 transition-colors whitespace-nowrap"
+        >
+          <BookmarkPlus className="w-4 h-4 text-[#e85d2a]" />
+          <span className="text-[11px] font-medium leading-none">Save preset</span>
+        </button>
+      </div>
+
+      {/* Inline save custom preset form */}
+      {creating && (
+        <form onSubmit={submitPreset} className="flex items-center gap-2">
+          <input
+            type="text"
+            value={presetName}
+            onChange={(e) => setPresetName(e.target.value)}
+            placeholder="Preset name (e.g. Warm Street)"
+            maxLength={36}
+            autoFocus
+            className="flex-1 min-w-0 min-h-[38px] px-3 rounded-lg bg-[#0b0b0c] border border-white/15 focus:border-[#e85d2a] outline-none text-xs text-[#f4f4f5]"
+          />
+          <button
+            type="submit"
+            disabled={!presetName.trim()}
+            className="min-h-[38px] px-3.5 rounded-lg bg-[#e85d2a] hover:bg-[#f06d3d] text-white text-xs font-medium disabled:opacity-40 whitespace-nowrap"
+          >
+            Save
+          </button>
+          <button
+            type="button"
+            onClick={() => setCreating(false)}
+            aria-label="Cancel preset save"
+            className="min-h-[38px] min-w-[38px] rounded-lg bg-[#1c1c1f] border border-white/10 text-[#a1a1aa] flex items-center justify-center"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </form>
+      )}
+
+      {/* User saved presets */}
+      {userPresets.length > 0 && (
+        <div className="space-y-1.5">
+          <p className="text-[11px] font-medium text-[#8a8a93]">Saved presets</p>
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+            {userPresets.map((preset) => (
+              <div
+                key={preset.id}
+                className="inline-flex items-center rounded-lg bg-[#111113] border border-white/10 overflow-hidden shrink-0"
+              >
+                <button
+                  type="button"
+                  onClick={() => onApplyUserPreset(preset)}
+                  className="px-2.5 py-1.5 text-xs text-[#f4f4f5] hover:bg-white/[0.06] whitespace-nowrap"
+                >
+                  {preset.name}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDeleteUserPreset(preset.id)}
+                  aria-label={`Delete preset ${preset.name}`}
+                  className="px-1.5 py-1.5 text-[#8a8a93] hover:text-red-400 hover:bg-white/[0.06]"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Imported .cube LUTs */}
+      {luts.length > 0 && (
+        <div className="space-y-2">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {luts.map((lut) => {
+              const isSelected = photo.recipe.lutId === lut.id;
+              return (
+                <div
+                  key={lut.id}
+                  className={`inline-flex items-center rounded-lg border text-xs overflow-hidden ${
+                    isSelected
+                      ? 'bg-[#1c1c1f] border-[#e85d2a] text-[#f4f4f5]'
+                      : 'bg-[#111113] border-white/[0.08] text-[#a1a1aa]'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => onSelectLut(isSelected ? null : lut.id)}
+                    className="px-2.5 py-1.5 flex items-center gap-1.5 max-w-[180px]"
+                  >
+                    <span className="truncate font-medium">{lut.title}</span>
+                    <span className="font-mono text-[10px] text-[#8a8a93]">{lut.size}³</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onRemoveLut(lut.id)}
+                    aria-label={`Remove LUT ${lut.title}`}
+                    className="px-1.5 py-1.5 hover:bg-white/10 text-[#8a8a93] hover:text-white"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+          {activeLut && (
+            <DarkroomSlider
+              id="lut-strength"
+              label="LUT strength"
+              value={photo.recipe.lutStrength}
+              min={0}
+              max={100}
+              defaultValue={100}
+              formatValue={(v) => `${Math.round(v)}%`}
+              onChange={onChangeLutStrength}
+              onCommit={onCommit}
+            />
+          )}
+        </div>
+      )}
+
+      <DarkroomSlider
+        id="film-strength"
+        label="Film strength"
+        value={photo.recipe.adjustments.strength}
+        min={0}
+        max={100}
+        defaultValue={100}
+        formatValue={(v) => `${Math.round(v)}%`}
+        onChange={onChangeStrength}
+        onCommit={onCommit}
+      />
+
+      {/* Smart Subject Exposure */}
+      <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="min-w-0 flex items-center gap-2 text-xs">
+            <span className="font-medium text-[#f4f4f5] whitespace-nowrap">
+              {photo.isRaw ? 'RAW auto-develop' : 'Smart exposure'}
+            </span>
+            <span aria-hidden="true" className="text-white/25">·</span>
+            <span className="font-mono text-[11px] text-[#a1a1aa] truncate">
+              {photo.sceneAnalysis.sceneLabel}
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onToggleMeteringOverlay}
+              aria-pressed={showMeteringOverlay}
+              title="Show detected subject metering overlay"
+              className={`min-w-[32px] min-h-[32px] rounded-lg border flex items-center justify-center transition-colors ${
+                showMeteringOverlay
+                  ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300'
+                  : 'bg-[#1c1c1f] border-white/10 text-[#a1a1aa] hover:text-white'
+              }`}
+            >
+              <Crosshair className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={photo.autoBaseEnabled}
+              aria-label="Toggle smart exposure base"
+              onClick={onToggleAutoBase}
+              className={`relative w-11 h-6 rounded-full transition-colors shrink-0 ${
+                photo.autoBaseEnabled ? 'bg-[#e85d2a]' : 'bg-white/15'
+              }`}
+            >
+              <span
+                className={`block w-4 h-4 rounded-full bg-white transition-transform duration-150 ${
+                  photo.autoBaseEnabled ? 'translate-x-6' : 'translate-x-1'
+                }`}
+              />
+            </button>
+          </div>
+        </div>
+        <p className="font-mono text-[11px] text-[#8a8a93] leading-snug tabular-nums">
+          {photo.autoBaseEnabled
+            ? `${photo.autoBase.ev >= 0 ? '+' : ''}${photo.autoBase.ev.toFixed(2)} EV · ${photo.sceneAnalysis.explanation}`
+            : photo.sceneAnalysis.explanation}
+        </p>
+      </div>
+    </div>
+  );
+};
+
+/* ============================================================================
+   2. LIGHT (Exposure, Contrast, Highlights, Shadows, Whites, Blacks, Tone Curve)
+   ============================================================================ */
+interface LightPanelProps {
+  adjustments: Adjustments;
+  prefix: string;
+  showClipping: boolean;
+  onToggleClipping: () => void;
+  onChange: <K extends keyof Adjustments>(key: K, value: Adjustments[K]) => void;
+  onCommit: () => void;
+}
+
+export const LightPanel: React.FC<LightPanelProps> = ({
+  adjustments,
+  prefix,
+  showClipping,
+  onToggleClipping,
+  onChange,
+  onCommit,
+}) => {
+  const [showCurve, setShowCurve] = useState(false);
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={() => setShowCurve((v) => !v)}
+          aria-pressed={showCurve}
+          className={`min-h-[32px] px-3 rounded-lg border text-xs font-medium transition-colors ${
+            showCurve
+              ? 'bg-[#e85d2a] border-[#e85d2a] text-white'
+              : 'bg-[#1c1c1f] border-white/10 text-[#d4d4d8] hover:border-white/25'
+          }`}
+        >
+          {showCurve ? 'Sliders' : 'Tone curve'}
+        </button>
+
+        <button
+          type="button"
+          onClick={onToggleClipping}
+          aria-pressed={showClipping}
+          title="Show clipped highlights (red) and crushed shadows (blue)"
+          className={`min-h-[32px] px-3 rounded-lg border text-xs font-medium transition-colors ${
+            showClipping
+              ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
+              : 'bg-[#1c1c1f] border-white/10 text-[#a1a1aa] hover:text-white'
+          }`}
+        >
+          Clipping
+        </button>
+      </div>
+
+      {showCurve ? (
+        <ToneCurveEditor
+          curve={adjustments.toneCurve}
+          onChange={(next) => onChange('toneCurve', next)}
+          onCommit={onCommit}
+        />
+      ) : (
+        <div className="space-y-0.5">
+          <DarkroomSlider
+            id={`${prefix}-exposure`}
+            label="Exposure"
+            value={adjustments.exposure}
+            min={-4}
+            max={4}
+            step={0.05}
+            defaultValue={0}
+            centered
+            formatValue={(v) => `${v > 0 ? '+' : ''}${v.toFixed(2)} EV`}
+            onChange={(v) => onChange('exposure', v)}
+            onCommit={onCommit}
+          />
+          <DarkroomSlider
+            id={`${prefix}-contrast`}
+            label="Contrast"
+            value={adjustments.contrast}
+            min={-50}
+            max={50}
+            step={1}
+            defaultValue={0}
+            centered
+            formatValue={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}`}
+            onChange={(v) => onChange('contrast', v)}
+            onCommit={onCommit}
+          />
+          <DarkroomSlider
+            id={`${prefix}-highlights`}
+            label="Highlights"
+            value={adjustments.highlights}
+            min={-100}
+            max={100}
+            step={1}
+            defaultValue={0}
+            centered
+            formatValue={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}`}
+            onChange={(v) => onChange('highlights', v)}
+            onCommit={onCommit}
+          />
+          <DarkroomSlider
+            id={`${prefix}-shadows`}
+            label="Shadows"
+            value={adjustments.shadows}
+            min={-100}
+            max={100}
+            step={1}
+            defaultValue={0}
+            centered
+            formatValue={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}`}
+            onChange={(v) => onChange('shadows', v)}
+            onCommit={onCommit}
+          />
+          <DarkroomSlider
+            id={`${prefix}-whites`}
+            label="Whites"
+            value={adjustments.whites}
+            min={-100}
+            max={100}
+            step={1}
+            defaultValue={0}
+            centered
+            formatValue={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}`}
+            onChange={(v) => onChange('whites', v)}
+            onCommit={onCommit}
+          />
+          <DarkroomSlider
+            id={`${prefix}-blacks`}
+            label="Blacks"
+            value={adjustments.blacks}
+            min={-100}
+            max={100}
+            step={1}
+            defaultValue={0}
+            centered
+            formatValue={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}`}
+            onChange={(v) => onChange('blacks', v)}
+            onCommit={onCommit}
+          />
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* ============================================================================
+   3. COLOR (WB, Vibrance, Saturation, B&W, HSL Mix, 3-Way Color Grading)
+   ============================================================================ */
+interface ColorPanelProps {
+  adjustments: Adjustments;
+  prefix: string;
+  wbPickMode: boolean;
+  onToggleWbPick: () => void;
+  onApplyWbPreset: (warmth: number, tint: number) => void;
+  onAutoWb: () => void;
+  onChange: <K extends keyof Adjustments>(key: K, value: Adjustments[K]) => void;
+  onCommit: () => void;
+}
+
+type ColorSubView = 'basic' | 'mix' | 'grading';
+
+export const ColorPanel: React.FC<ColorPanelProps> = ({
+  adjustments,
+  prefix,
+  wbPickMode,
+  onToggleWbPick,
+  onApplyWbPreset,
+  onAutoWb,
+  onChange,
+  onCommit,
+}) => {
+  const [sub, setSub] = useState<ColorSubView>('basic');
+  const [hslChannel, setHslChannel] = useState<HslChannel>('red');
+  const [gradeTab, setGradeTab] = useState<'shadows' | 'midtones' | 'highlights'>('shadows');
+
+  const activeHsl = adjustments.hsl[hslChannel];
+  const chMeta = HSL_CHANNELS.find((c) => c.id === hslChannel)!;
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <div className="inline-flex p-0.5 rounded-lg bg-[#0b0b0c] border border-white/[0.08]">
+          {([
+            { id: 'basic', label: 'Color' },
+            { id: 'mix', label: 'Mix' },
+            { id: 'grading', label: 'Grading' },
+          ] as const).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setSub(tab.id)}
+              className={`min-h-[30px] px-3 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                sub === tab.id ? 'bg-[#1c1c1f] text-[#f4f4f5]' : 'text-[#8a8a93] hover:text-white'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => {
+            onChange('isBlackAndWhite', !adjustments.isBlackAndWhite);
+            onCommit();
+          }}
+          aria-pressed={adjustments.isBlackAndWhite}
+          className={`min-h-[30px] px-3 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+            adjustments.isBlackAndWhite
+              ? 'bg-[#f4f4f5] border-[#f4f4f5] text-[#0b0b0c]'
+              : 'bg-[#1c1c1f] border-white/10 text-[#d4d4d8]'
+          }`}
+        >
+          B&amp;W
+        </button>
+      </div>
+
+      {sub === 'basic' && (
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono text-[11px] text-[#a1a1aa] tabular-nums">
+              {warmthToKelvin(adjustments.warmth)}K ·{' '}
+              {adjustments.tint > 0 ? `+${Math.round(adjustments.tint)}` : Math.round(adjustments.tint)}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={onAutoWb}
+                className="min-h-[30px] px-2.5 rounded-lg bg-[#1c1c1f] border border-white/10 text-[11px] font-medium text-[#d4d4d8] hover:text-white whitespace-nowrap"
+              >
+                Auto WB
+              </button>
+              <button
+                type="button"
+                onClick={onToggleWbPick}
+                aria-pressed={wbPickMode}
+                className={`min-h-[30px] px-2.5 rounded-lg border text-[11px] font-medium flex items-center gap-1 transition-colors whitespace-nowrap ${
+                  wbPickMode
+                    ? 'bg-[#e85d2a] border-[#e85d2a] text-white'
+                    : 'bg-[#1c1c1f] border-white/10 text-[#d4d4d8]'
+                }`}
+              >
+                <Pipette className="w-3.5 h-3.5" />
+                {wbPickMode ? 'Tap photo' : 'Pick'}
+              </button>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+            {WB_PRESETS.map((preset) => {
+              const active =
+                Math.abs(adjustments.warmth - preset.warmth) <= 1 &&
+                Math.abs(adjustments.tint - preset.tint) <= 1;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  onClick={() => onApplyWbPreset(preset.warmth, preset.tint)}
+                  className={`shrink-0 min-h-[30px] px-2.5 rounded-lg border text-[11px] font-medium transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-[#1c1c1f] border-[#e85d2a] text-white'
+                      : 'bg-[#111113] border-white/[0.08] text-[#a1a1aa]'
+                  }`}
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <DarkroomSlider
+            id={`${prefix}-warmth`}
+            label="Temp"
+            value={adjustments.warmth}
+            min={-100}
+            max={100}
+            defaultValue={0}
+            centered
+            trackGradient={TEMP_GRADIENT}
+            formatValue={(v) => `${warmthToKelvin(v)}K`}
+            onChange={(v) => onChange('warmth', v)}
+            onCommit={onCommit}
+          />
+          <DarkroomSlider
+            id={`${prefix}-tint`}
+            label="Tint"
+            value={adjustments.tint}
+            min={-100}
+            max={100}
+            defaultValue={0}
+            centered
+            trackGradient={TINT_GRADIENT}
+            formatValue={(v) => {
+              const r = Math.round(v);
+              return r === 0 ? '0' : r > 0 ? `+${r} Mag` : `${r} Grn`;
+            }}
+            onChange={(v) => onChange('tint', v)}
+            onCommit={onCommit}
+          />
+          <DarkroomSlider
+            id={`${prefix}-vibrance`}
+            label="Vibrance"
+            value={adjustments.vibrance}
+            min={-100}
+            max={100}
+            defaultValue={0}
+            centered
+            disabled={adjustments.isBlackAndWhite}
+            formatValue={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}`}
+            onChange={(v) => onChange('vibrance', v)}
+            onCommit={onCommit}
+          />
+          <DarkroomSlider
+            id={`${prefix}-saturation`}
+            label="Saturation"
+            value={adjustments.saturation}
+            min={-100}
+            max={100}
+            defaultValue={0}
+            centered
+            disabled={adjustments.isBlackAndWhite}
+            formatValue={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}`}
+            onChange={(v) => onChange('saturation', v)}
+            onCommit={onCommit}
+          />
+        </div>
+      )}
+
+      {sub === 'mix' && (
+        <div className="space-y-2.5">
+          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+            {HSL_CHANNELS.map((c) => {
+              const active = hslChannel === c.id;
+              return (
+                <button
+                  key={c.id}
+                  type="button"
+                  onClick={() => setHslChannel(c.id)}
+                  aria-label={`${c.label} color channel`}
+                  title={c.label}
+                  className={`shrink-0 w-9 h-9 rounded-full flex items-center justify-center border-2 transition-transform ${
+                    active ? 'border-white scale-110' : 'border-transparent'
+                  }`}
+                >
+                  <span
+                    className="w-6 h-6 rounded-full block"
+                    style={{ backgroundColor: c.color }}
+                  />
+                </button>
+              );
+            })}
+          </div>
+          <p className="text-xs font-medium text-[#e4e4e7]">{chMeta.label} channel</p>
+          <DarkroomSlider
+            id={`${prefix}-hsl-h`}
+            label="Hue"
+            value={activeHsl.h}
+            min={-100}
+            max={100}
+            defaultValue={0}
+            centered
+            formatValue={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}`}
+            onChange={(h) =>
+              onChange('hsl', { ...adjustments.hsl, [hslChannel]: { ...activeHsl, h } })
+            }
+            onCommit={onCommit}
+          />
+          <DarkroomSlider
+            id={`${prefix}-hsl-s`}
+            label="Saturation"
+            value={activeHsl.s}
+            min={-100}
+            max={100}
+            defaultValue={0}
+            centered
+            formatValue={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}`}
+            onChange={(s) =>
+              onChange('hsl', { ...adjustments.hsl, [hslChannel]: { ...activeHsl, s } })
+            }
+            onCommit={onCommit}
+          />
+          <DarkroomSlider
+            id={`${prefix}-hsl-l`}
+            label="Luminance"
+            value={activeHsl.l}
+            min={-100}
+            max={100}
+            defaultValue={0}
+            centered
+            formatValue={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}`}
+            onChange={(l) =>
+              onChange('hsl', { ...adjustments.hsl, [hslChannel]: { ...activeHsl, l } })
+            }
+            onCommit={onCommit}
+          />
+        </div>
+      )}
+
+      {sub === 'grading' && (
+        <div className="space-y-3">
+          <div className="grid grid-cols-3 gap-1 p-0.5 rounded-lg bg-[#0b0b0c] border border-white/[0.08]">
+            {(['shadows', 'midtones', 'highlights'] as const).map((g) => (
+              <button
+                key={g}
+                type="button"
+                onClick={() => setGradeTab(g)}
+                className={`min-h-[30px] rounded-md text-xs font-medium capitalize transition-colors ${
+                  gradeTab === g ? 'bg-[#1c1c1f] text-white' : 'text-[#8a8a93]'
+                }`}
+              >
+                {g}
+              </button>
+            ))}
+          </div>
+
+          <ColorWheel
+            label={gradeTab.charAt(0).toUpperCase() + gradeTab.slice(1)}
+            value={adjustments.grading[gradeTab]}
+            onChange={(wheel) =>
+              onChange('grading', { ...adjustments.grading, [gradeTab]: wheel })
+            }
+            onCommit={onCommit}
+          />
+
+          <DarkroomSlider
+            id={`${prefix}-grade-bal`}
+            label="Balance"
+            value={adjustments.grading.balance}
+            min={-100}
+            max={100}
+            defaultValue={0}
+            centered
+            formatValue={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}`}
+            onChange={(balance) => onChange('grading', { ...adjustments.grading, balance })}
+            onCommit={onCommit}
+          />
+        </div>
+      )}
+    </div>
+  );
+};
+
+/* ============================================================================
+   4. EFFECTS (Texture, Clarity, Dehaze, Vignette, Grain, Halation)
+   ============================================================================ */
+interface EffectsPanelProps {
+  adjustments: Adjustments;
+  prefix: string;
+  defaultGrain: number;
+  defaultHalation: number;
+  onChange: <K extends keyof Adjustments>(key: K, value: Adjustments[K]) => void;
+  onCommit: () => void;
+}
+
+export const EffectsPanel: React.FC<EffectsPanelProps> = ({
+  adjustments,
+  prefix,
+  defaultGrain,
+  defaultHalation,
+  onChange,
+  onCommit,
+}) => (
+  <div className="space-y-0.5">
+    <DarkroomSlider
+      id={`${prefix}-texture`}
+      label="Texture"
+      value={adjustments.texture}
+      min={-100}
+      max={100}
+      defaultValue={0}
+      centered
+      formatValue={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}`}
+      onChange={(v) => onChange('texture', v)}
+      onCommit={onCommit}
+    />
+    <DarkroomSlider
+      id={`${prefix}-clarity`}
+      label="Clarity"
+      value={adjustments.clarity}
+      min={-100}
+      max={100}
+      defaultValue={0}
+      centered
+      formatValue={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}`}
+      onChange={(v) => onChange('clarity', v)}
+      onCommit={onCommit}
+    />
+    <DarkroomSlider
+      id={`${prefix}-dehaze`}
+      label="Dehaze"
+      value={adjustments.dehaze}
+      min={-100}
+      max={100}
+      defaultValue={0}
+      centered
+      formatValue={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}`}
+      onChange={(v) => onChange('dehaze', v)}
+      onCommit={onCommit}
+    />
+    <DarkroomSlider
+      id={`${prefix}-vignette`}
+      label="Vignette"
+      value={adjustments.vignette}
+      min={0}
+      max={100}
+      defaultValue={0}
+      formatValue={(v) => `${Math.round(v)}%`}
+      onChange={(v) => onChange('vignette', v)}
+      onCommit={onCommit}
+    />
+    {adjustments.vignette > 0 && (
+      <>
+        <DarkroomSlider
+          id={`${prefix}-vig-mid`}
+          label="Midpoint"
+          value={adjustments.vignetteMidpoint}
+          min={0}
+          max={100}
+          defaultValue={50}
+          formatValue={(v) => `${Math.round(v)}%`}
+          onChange={(v) => onChange('vignetteMidpoint', v)}
+          onCommit={onCommit}
+        />
+        <DarkroomSlider
+          id={`${prefix}-vig-feather`}
+          label="Feather"
+          value={adjustments.vignetteFeather}
+          min={0}
+          max={100}
+          defaultValue={65}
+          formatValue={(v) => `${Math.round(v)}%`}
+          onChange={(v) => onChange('vignetteFeather', v)}
+          onCommit={onCommit}
+        />
+      </>
+    )}
+    <DarkroomSlider
+      id={`${prefix}-grain`}
+      label="Grain"
+      value={adjustments.grain}
+      min={0}
+      max={100}
+      defaultValue={defaultGrain}
+      formatValue={(v) => `${Math.round(v)}%`}
+      onChange={(v) => onChange('grain', v)}
+      onCommit={onCommit}
+    />
+    <DarkroomSlider
+      id={`${prefix}-halation`}
+      label="Halation"
+      value={adjustments.halation}
+      min={0}
+      max={100}
+      defaultValue={defaultHalation}
+      formatValue={(v) => `${Math.round(v)}%`}
+      onChange={(v) => onChange('halation', v)}
+      onCommit={onCommit}
+    />
+  </div>
+);
+
+/* ============================================================================
+   5. DETAIL (Sharpen, Noise Reduction, Color Noise Reduction)
+   ============================================================================ */
+interface DetailPanelProps {
+  adjustments: Adjustments;
+  prefix: string;
+  onChange: <K extends keyof Adjustments>(key: K, value: Adjustments[K]) => void;
+  onCommit: () => void;
+}
+
+export const DetailPanel: React.FC<DetailPanelProps> = ({
+  adjustments,
+  prefix,
+  onChange,
+  onCommit,
+}) => (
+  <div className="space-y-0.5">
+    <DarkroomSlider
+      id={`${prefix}-sharpen`}
+      label="Sharpen"
+      value={adjustments.sharpen}
+      min={0}
+      max={100}
+      defaultValue={0}
+      formatValue={(v) => `${Math.round(v)}%`}
+      onChange={(v) => onChange('sharpen', v)}
+      onCommit={onCommit}
+    />
+    <DarkroomSlider
+      id={`${prefix}-nr`}
+      label="Noise reduction"
+      value={adjustments.noiseReduction}
+      min={0}
+      max={100}
+      defaultValue={0}
+      formatValue={(v) => `${Math.round(v)}%`}
+      onChange={(v) => onChange('noiseReduction', v)}
+      onCommit={onCommit}
+    />
+    <DarkroomSlider
+      id={`${prefix}-cnr`}
+      label="Color noise reduction"
+      value={adjustments.colorNoiseReduction}
+      min={0}
+      max={100}
+      defaultValue={0}
+      formatValue={(v) => `${Math.round(v)}%`}
+      onChange={(v) => onChange('colorNoiseReduction', v)}
+      onCommit={onCommit}
+    />
+  </div>
+);
+
+/* ============================================================================
+   6. CROP / ROTATE / STRAIGHTEN / FLIP
+   ============================================================================ */
+interface CropPanelProps {
+  crop: CropData;
+  imageWidth: number;
+  imageHeight: number;
+  prefix: string;
+  onChange: (next: CropData, commit?: boolean) => void;
+  onCommit: () => void;
+}
+
+export const CropPanel: React.FC<CropPanelProps> = ({
+  crop,
+  imageWidth,
+  imageHeight,
+  prefix,
+  onChange,
+  onCommit,
+}) => {
+  const rotateBy = (delta: 90 | -90) => {
+    const nextRot = (((crop.rotation90 + delta) % 360) + 360) % 360 as 0 | 90 | 180 | 270;
+    onChange({ ...crop, rotation90: nextRot, x: 0, y: 0, w: 1, h: 1 }, true);
+  };
+
+  const applyAspect = (aspect: AspectPreset) => {
+    if (aspect === 'free') {
+      onChange({ ...crop, aspect }, true);
+      return;
+    }
+    const swapped = crop.rotation90 === 90 || crop.rotation90 === 270;
+    const rw = swapped ? imageHeight : imageWidth;
+    const rh = swapped ? imageWidth : imageHeight;
+    const box = computeCenteredAspectCrop(rw, rh, aspect);
+    onChange({ ...crop, aspect, ...box }, true);
+  };
+
+  return (
+    <div className="space-y-3">
+      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+        {ASPECT_RATIO_OPTIONS.map((opt) => (
+          <button
+            key={opt.id}
+            type="button"
+            onClick={() => applyAspect(opt.id)}
+            aria-pressed={crop.aspect === opt.id}
+            className={`shrink-0 min-h-[34px] px-3 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+              crop.aspect === opt.id
+                ? 'bg-[#e85d2a] border-[#e85d2a] text-white'
+                : 'bg-[#111113] border-white/[0.08] text-[#a1a1aa] hover:text-white'
+            }`}
+          >
+            {opt.label}
+          </button>
+        ))}
+      </div>
+
+      <DarkroomSlider
+        id={`${prefix}-straighten`}
+        label="Straighten"
+        value={crop.straighten}
+        min={-45}
+        max={45}
+        step={0.5}
+        defaultValue={0}
+        centered
+        formatValue={(v) => `${v > 0 ? '+' : ''}${v.toFixed(1)}°`}
+        onChange={(straighten) => onChange({ ...crop, straighten })}
+        onCommit={onCommit}
+      />
+
+      <div className="grid grid-cols-5 gap-1.5">
+        <button
+          type="button"
+          onClick={() => rotateBy(-90)}
+          aria-label="Rotate left 90 degrees"
+          title="Rotate left"
+          className="min-h-[40px] rounded-xl bg-[#1c1c1f] border border-white/10 text-[#d4d4d8] hover:text-white flex items-center justify-center"
+        >
+          <RotateCcw className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => rotateBy(90)}
+          aria-label="Rotate right 90 degrees"
+          title="Rotate right"
+          className="min-h-[40px] rounded-xl bg-[#1c1c1f] border border-white/10 text-[#d4d4d8] hover:text-white flex items-center justify-center"
+        >
+          <RotateCw className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange({ ...crop, flipX: !crop.flipX }, true)}
+          aria-pressed={crop.flipX}
+          aria-label="Flip horizontal"
+          title="Flip horizontal"
+          className={`min-h-[40px] rounded-xl border flex items-center justify-center ${
+            crop.flipX
+              ? 'bg-[#e85d2a]/20 border-[#e85d2a] text-[#f4f4f5]'
+              : 'bg-[#1c1c1f] border-white/10 text-[#d4d4d8]'
+          }`}
+        >
+          <FlipHorizontal2 className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange({ ...crop, flipY: !crop.flipY }, true)}
+          aria-pressed={crop.flipY}
+          aria-label="Flip vertical"
+          title="Flip vertical"
+          className={`min-h-[40px] rounded-xl border flex items-center justify-center ${
+            crop.flipY
+              ? 'bg-[#e85d2a]/20 border-[#e85d2a] text-[#f4f4f5]'
+              : 'bg-[#1c1c1f] border-white/10 text-[#d4d4d8]'
+          }`}
+        >
+          <FlipVertical2 className="w-4 h-4" />
+        </button>
+        <button
+          type="button"
+          onClick={() => onChange({ ...DEFAULT_CROP }, true)}
+          className="min-h-[40px] rounded-xl bg-[#1c1c1f] border border-white/10 text-[11px] font-medium text-[#d4d4d8] hover:text-white"
+        >
+          Reset
+        </button>
+      </div>
+    </div>
+  );
+};
+
+/* ============================================================================
+   7. OPTICS (Lens Distortion, Chromatic Aberration)
+   ============================================================================ */
+interface OpticsPanelProps {
+  adjustments: Adjustments;
+  prefix: string;
+  onChange: <K extends keyof Adjustments>(key: K, value: Adjustments[K]) => void;
+  onCommit: () => void;
+}
+
+export const OpticsPanel: React.FC<OpticsPanelProps> = ({
+  adjustments,
+  prefix,
+  onChange,
+  onCommit,
+}) => (
+  <div className="space-y-0.5">
+    <DarkroomSlider
+      id={`${prefix}-distortion`}
+      label="Lens distortion"
+      value={adjustments.lensDistortion}
+      min={-100}
+      max={100}
+      defaultValue={0}
+      centered
+      formatValue={(v) => `${v > 0 ? '+' : ''}${Math.round(v)}`}
+      onChange={(v) => onChange('lensDistortion', v)}
+      onCommit={onCommit}
+    />
+    <DarkroomSlider
+      id={`${prefix}-ca`}
+      label="Chromatic aberration"
+      value={adjustments.chromaticAberration}
+      min={0}
+      max={100}
+      defaultValue={0}
+      formatValue={(v) => `${Math.round(v)}%`}
+      onChange={(v) => onChange('chromaticAberration', v)}
+      onCommit={onCommit}
+    />
+  </div>
+);
+
+/* ============================================================================
+   8. EXPORT (Format, Quality, Resize, Save, Share, Copy/Paste, Batch)
+   ============================================================================ */
+interface ExportPanelProps {
+  photoCount: number;
+  exportOptions: ExportOptions;
+  hasCopiedRecipe: boolean;
+  onChangeOptions: (next: ExportOptions) => void;
+  onSaveSingle: () => void;
+  onShareSingle: () => void;
+  onExportBatch: () => void;
+  onCopyRecipe: () => void;
+  onPasteRecipe: () => void;
+  onApplyToAll: () => void;
+  onResetAll: () => void;
+  busy: boolean;
+}
+
+const RESIZE_OPTIONS: Array<{ id: ExportResizeOption; label: string }> = [
+  { id: 'original', label: 'Original' },
+  { id: '4096', label: '4K' },
+  { id: '2048', label: '2048px' },
+  { id: '1080', label: '1080px' },
+];
+
+export const ExportPanel: React.FC<ExportPanelProps> = ({
+  photoCount,
+  exportOptions,
+  hasCopiedRecipe,
+  onChangeOptions,
+  onSaveSingle,
+  onShareSingle,
+  onExportBatch,
+  onCopyRecipe,
+  onPasteRecipe,
+  onApplyToAll,
+  onResetAll,
+  busy,
+}) => (
+  <div className="space-y-3">
+    <div className="flex items-center justify-between gap-3">
+      <span className="text-xs font-medium text-[#a1a1aa]">Format</span>
+      <div className="inline-flex p-0.5 rounded-lg bg-[#0b0b0c] border border-white/[0.08]">
+        <button
+          type="button"
+          onClick={() => onChangeOptions({ ...exportOptions, format: 'image/jpeg' })}
+          className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+            exportOptions.format === 'image/jpeg' ? 'bg-[#1c1c1f] text-white' : 'text-[#8a8a93]'
+          }`}
+        >
+          JPEG
+        </button>
+        <button
+          type="button"
+          onClick={() => onChangeOptions({ ...exportOptions, format: 'image/png' })}
+          className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+            exportOptions.format === 'image/png' ? 'bg-[#1c1c1f] text-white' : 'text-[#8a8a93]'
+          }`}
+        >
+          PNG
+        </button>
+      </div>
+    </div>
+
+    {exportOptions.format === 'image/jpeg' && (
+      <DarkroomSlider
+        id="export-quality"
+        label="Quality"
+        value={exportOptions.quality}
+        min={60}
+        max={100}
+        defaultValue={94}
+        formatValue={(v) => `${Math.round(v)}%`}
+        onChange={(quality) => onChangeOptions({ ...exportOptions, quality })}
+      />
+    )}
+
+    <div className="flex items-center justify-between gap-2">
+      <span className="text-xs font-medium text-[#a1a1aa]">Size</span>
+      <div className="inline-flex p-0.5 rounded-lg bg-[#0b0b0c] border border-white/[0.08]">
+        {RESIZE_OPTIONS.map((opt) => (
+          <button
+            key={opt.id}
+            type="button"
+            onClick={() => onChangeOptions({ ...exportOptions, resize: opt.id })}
+            className={`px-2.5 py-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+              exportOptions.resize === opt.id ? 'bg-[#1c1c1f] text-white' : 'text-[#8a8a93]'
+            }`}
+          >
+            {opt.label}
+          </button>
+        ))}
+      </div>
+    </div>
+
+    <div className="grid grid-cols-3 gap-1.5">
+      <button
+        type="button"
+        onClick={onCopyRecipe}
+        className="min-h-[38px] rounded-xl bg-[#1c1c1f] border border-white/10 text-xs font-medium text-[#d4d4d8] hover:text-white flex items-center justify-center gap-1"
+      >
+        <Copy className="w-3.5 h-3.5" />
+        Copy
+      </button>
+      <button
+        type="button"
+        onClick={onPasteRecipe}
+        disabled={!hasCopiedRecipe}
+        className="min-h-[38px] rounded-xl bg-[#1c1c1f] border border-white/10 text-xs font-medium text-[#d4d4d8] hover:text-white flex items-center justify-center gap-1 disabled:opacity-35"
+      >
+        <ClipboardPaste className="w-3.5 h-3.5" />
+        Paste
+      </button>
+      <button
+        type="button"
+        onClick={onResetAll}
+        className="min-h-[38px] rounded-xl bg-[#1c1c1f] border border-white/10 text-xs font-medium text-[#d4d4d8] hover:text-white flex items-center justify-center gap-1"
+      >
+        <RotateCcw className="w-3.5 h-3.5" />
+        Reset
+      </button>
+    </div>
+
+    <div className="grid grid-cols-2 gap-2">
+      <button
+        type="button"
+        onClick={onSaveSingle}
+        disabled={busy}
+        className="min-h-[44px] px-4 rounded-xl bg-[#e85d2a] hover:bg-[#f06d3d] text-white text-sm font-medium flex items-center justify-center gap-2 disabled:opacity-45 whitespace-nowrap"
+      >
+        <Download className="w-4 h-4" />
+        Save
+      </button>
+      <button
+        type="button"
+        onClick={onShareSingle}
+        disabled={busy}
+        className="min-h-[44px] px-4 rounded-xl bg-[#1c1c1f] hover:bg-[#252529] border border-white/10 text-[#f4f4f5] text-sm font-medium flex items-center justify-center gap-2 disabled:opacity-45 whitespace-nowrap"
+      >
+        <Share2 className="w-4 h-4" />
+        Share
+      </button>
+    </div>
+
+    {photoCount > 1 && (
+      <div className="space-y-2">
+        <button
+          type="button"
+          onClick={onApplyToAll}
+          disabled={busy}
+          className="w-full min-h-[38px] px-3 rounded-xl bg-transparent hover:bg-white/[0.05] border border-white/10 text-xs font-medium text-[#d4d4d8] flex items-center justify-center gap-1.5 disabled:opacity-40"
+        >
+          <Copy className="w-3.5 h-3.5" />
+          Apply edits to all ({photoCount})
+        </button>
+        <button
+          type="button"
+          onClick={onExportBatch}
+          disabled={busy}
+          className="w-full min-h-[44px] px-4 rounded-xl bg-[#1c1c1f] hover:bg-[#252529] border border-[#e85d2a]/60 text-[#f4f4f5] text-sm font-medium flex items-center justify-center gap-2 disabled:opacity-45 whitespace-nowrap"
+        >
+          <Images className="w-4 h-4 text-[#e85d2a]" />
+          Export all ({photoCount})
+        </button>
+      </div>
+    )}
+  </div>
+);

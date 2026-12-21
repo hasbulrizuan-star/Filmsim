@@ -21,7 +21,7 @@ let cachedMaxEdgePx: number | null = null;
 
 /**
  * Adaptive export edge cap:
- * - Electron desktop (.exe): up to 12288px (capped by GPU MAX_TEXTURE_SIZE)
+ * - Native desktop: up to 12288px (capped by GPU MAX_TEXTURE_SIZE)
  * - Capacitor Android (.apk with largeHeap): up to 6144px
  * - Web desktop with >= 8 GB RAM: up to 8192px
  * - Mobile web browsers: safe 4096px cap to avoid tab kills
@@ -52,7 +52,6 @@ export function getMaxEdgePx(): number {
     }
   }
 
-  // Respect hardware WebGL texture limit so exports never silently fail
   try {
     const probe = document.createElement('canvas');
     const gl = probe.getContext('webgl2') || probe.getContext('webgl');
@@ -97,69 +96,126 @@ export interface FilmProfile {
   name: string;
   shortName: string;
   iso: string;
-  /** 3x3 row-major emulsion crosstalk matrix applied in linear light */
   matrix: Mat3;
-  /** Hurter-Driffield per-channel toe softness / lift (0..0.35) */
   toe: Vec3;
-  /** Hurter-Driffield per-channel midtone gamma slope (0.7..1.45) */
   gamma: Vec3;
-  /** Hurter-Driffield per-channel highlight shoulder roll-off (0.1..1.2) */
   shoulder: Vec3;
-  /** Film base minimum density / shadow tint (linear 0..0.04) */
   dMin: Vec3;
-  /** Highlight white tint multiplier (around 0.92..1.05) */
   dMax: Vec3;
-  /** Saturation multiplier after emulsion matrix */
   saturation: number;
-  /** Whether profile converts to monochrome */
   isMono: boolean;
-  /** Linear channel weights for monochrome conversion */
   monoWeights: Vec3;
-  /** Default halation intensity (0..100) */
   defaultHalation: number;
-  /** Default silver halide grain intensity (0..100) */
   defaultGrain: number;
-  /** Grain softness / size scale */
   grainScale: number;
-  /** Subtle two-color visual swatch representing emulsion palette */
   swatch: [string, string];
+}
+
+export type CurveChannel = 'rgb' | 'r' | 'g' | 'b';
+export type CurvePoint = [number, number];
+
+export interface ToneCurveData {
+  rgb: CurvePoint[];
+  r: CurvePoint[];
+  g: CurvePoint[];
+  b: CurvePoint[];
+}
+
+export type HslChannel =
+  | 'red'
+  | 'orange'
+  | 'yellow'
+  | 'green'
+  | 'aqua'
+  | 'blue'
+  | 'purple'
+  | 'magenta';
+
+export interface HslShift {
+  h: number; // -100..+100
+  s: number; // -100..+100
+  l: number; // -100..+100
+}
+
+export type HslMixData = Record<HslChannel, HslShift>;
+
+export interface GradeWheel {
+  h: number; // 0..360
+  s: number; // 0..100
+  l: number; // -100..+100
+}
+
+export interface ColorGradingData {
+  shadows: GradeWheel;
+  midtones: GradeWheel;
+  highlights: GradeWheel;
+  balance: number; // -100..+100
+}
+
+export type AspectPreset =
+  | 'original'
+  | 'free'
+  | '1:1'
+  | '4:5'
+  | '3:4'
+  | '2:3'
+  | '16:9'
+  | '9:16';
+
+export interface CropData {
+  x: number; // 0..1 normalized left
+  y: number; // 0..1 normalized top
+  w: number; // 0..1 normalized width
+  h: number; // 0..1 normalized height
+  aspect: AspectPreset;
+  rotation90: 0 | 90 | 180 | 270;
+  straighten: number; // -45..+45 degrees
+  flipX: boolean;
+  flipY: boolean;
 }
 
 export interface Adjustments {
   /** Film & LUT blend strength (0..100) */
   strength: number;
-  /** Exposure compensation in EV stops (-3.0..+3.0) */
-  exposure: number;
-  /** Contrast gamma adjustment (-50..+50) */
-  contrast: number;
-  /** Highlight recovery / boost (-100..+100) */
-  highlights: number;
-  /** Shadow lift / crush (-100..+100) */
-  shadows: number;
-  /** White balance temperature warm/cool (-100..+100 -> 2500K..10500K) */
-  warmth: number;
-  /** White balance tint green/magenta (-100..+100) */
-  tint: number;
-  /** Silver halide grain amount (0..100) */
-  grain: number;
-  /** Physical red-orange halation (0..100) */
-  halation: number;
-  /** Optical vignette (0..100) */
-  vignette: number;
-  /** Luminance-only optical sharpening (0..100) */
-  sharpen: number;
+  // Light
+  exposure: number; // -4.0..+4.0 EV
+  contrast: number; // -50..+50
+  highlights: number; // -100..+100
+  shadows: number; // -100..+100
+  whites: number; // -100..+100
+  blacks: number; // -100..+100
+  toneCurve: ToneCurveData;
+  // Color
+  warmth: number; // -100..+100
+  tint: number; // -100..+100
+  vibrance: number; // -100..+100
+  saturation: number; // -100..+100
+  isBlackAndWhite: boolean;
+  hsl: HslMixData;
+  grading: ColorGradingData;
+  // Effects
+  texture: number; // -100..+100
+  clarity: number; // -100..+100
+  dehaze: number; // -100..+100
+  grain: number; // 0..100
+  halation: number; // 0..100
+  vignette: number; // 0..100
+  vignetteMidpoint: number; // 0..100
+  vignetteFeather: number; // 0..100
+  // Detail
+  sharpen: number; // 0..100
+  noiseReduction: number; // 0..100
+  colorNoiseReduction: number; // 0..100
+  // Optics
+  lensDistortion: number; // -100..+100
+  chromaticAberration: number; // 0..100
 }
 
 export interface AutoBase {
-  /** Automatic EV compensation */
   ev: number;
-  /** Automatic grey-world RGB linear gain */
   wbGain: Vec3;
-  /** Automatic warm/cool hint */
   warmth: number;
-  /** Automatic shadow lift (0..1) */
   shadowLift: number;
-  /** Automatic highlight recovery (0..1) */
   highlightRecovery: number;
 }
 
@@ -172,23 +228,16 @@ export type SceneKind =
   | 'balanced';
 
 export interface LightSourceMark {
-  /** Normalized center X (0..1) */
   x: number;
-  /** Normalized center Y (0..1) */
   y: number;
-  /** Normalized radius (0..1, relative to image width) */
   r: number;
   kind: 'sun' | 'lamp' | 'sky';
 }
 
 export interface SubjectBox {
-  /** Normalized top-left X (0..1) */
   x: number;
-  /** Normalized top-left Y (0..1) */
   y: number;
-  /** Normalized width (0..1) */
   w: number;
-  /** Normalized height (0..1) */
   h: number;
 }
 
@@ -209,11 +258,8 @@ export interface LutData {
   fileName: string;
   size: number;
   sourceType: '1D' | '3D';
-  /** Normalized RGB Float32Array (size^3 * 3) */
   data: Float32Array;
-  /** Packed RGBA Uint8Array (size^3 * 4) for WebGL2 TEXTURE_3D */
   rgba3d: Uint8Array;
-  /** Packed tiled 2D RGBA atlas for WebGL1 compatibility */
   atlas: Uint8Array;
   atlasCols: number;
   atlasRows: number;
@@ -226,6 +272,22 @@ export interface Recipe {
   lutId: string | null;
   lutStrength: number;
   adjustments: Adjustments;
+  crop: CropData;
+}
+
+export interface UserPreset {
+  id: string;
+  name: string;
+  createdAt: number;
+  recipe: Omit<Recipe, 'crop'>;
+}
+
+export type ExportResizeOption = 'original' | '4096' | '2048' | '1080';
+
+export interface ExportOptions {
+  format: 'image/jpeg' | 'image/png';
+  quality: number; // 60..100
+  resize: ExportResizeOption;
 }
 
 export type PhotoStatus =
@@ -241,31 +303,22 @@ export interface PhotoItem {
   id: string;
   name: string;
   file: File;
-  /** Cached extracted JPEG blob for RAW embedded previews so export is fast */
   exportBlob?: Blob;
-  /** Whether the source file is a camera RAW format */
   isRaw: boolean;
   rawSource: RawSourceKind;
-  /** Original pixel dimensions before 4096px clamp */
   originalWidth: number;
   originalHeight: number;
-  /** Export pixel dimensions (clamped to MAX_EDGE_PX) */
   width: number;
   height: number;
   wasClamped: boolean;
   isBelowHd: boolean;
-  /** Compact thumbnail data URL for the filmstrip */
   thumbUrl: string;
-  /** Preview-sized canvas (<= 1600px longest edge) for smooth WebGL scrubbing */
   previewCanvas: HTMLCanvasElement;
-  /** Non-destructive auto-develop base computed on load (scene & subject-aware) */
   autoBase: AutoBase;
   autoBaseEnabled: boolean;
-  /** On-device scene, subject & bright light-source analysis */
+  autoEdited: boolean;
   sceneAnalysis: SceneAnalysis;
-  /** Current per-photo film recipe */
   recipe: Recipe;
-  /** Undo/redo stacks per photo */
   history: Recipe[];
   historyIndex: number;
   status: PhotoStatus;
@@ -288,19 +341,94 @@ export interface ToastMessage {
   tone: 'info' | 'success' | 'warning' | 'error';
 }
 
-export const DEFAULT_ADJUSTMENTS: Adjustments = {
-  strength: 100,
-  exposure: 0,
-  contrast: 0,
-  highlights: 0,
-  shadows: 0,
-  warmth: 0,
-  tint: 0,
-  grain: 0,
-  halation: 0,
-  vignette: 0,
-  sharpen: 0,
+export const HSL_CHANNELS: Array<{ id: HslChannel; label: string; color: string; hueCenter: number }> = [
+  { id: 'red', label: 'Red', color: '#e04f4f', hueCenter: 0 },
+  { id: 'orange', label: 'Orange', color: '#e58a3c', hueCenter: 30 },
+  { id: 'yellow', label: 'Yellow', color: '#e0c647', hueCenter: 58 },
+  { id: 'green', label: 'Green', color: '#58b368', hueCenter: 118 },
+  { id: 'aqua', label: 'Aqua', color: '#45b2b8', hueCenter: 180 },
+  { id: 'blue', label: 'Blue', color: '#4c84e0', hueCenter: 222 },
+  { id: 'purple', label: 'Purple', color: '#8f63d6', hueCenter: 272 },
+  { id: 'magenta', label: 'Magenta', color: '#cf5ba6', hueCenter: 318 },
+];
+
+export function createDefaultToneCurve(): ToneCurveData {
+  return {
+    rgb: [[0, 0], [1, 1]],
+    r: [[0, 0], [1, 1]],
+    g: [[0, 0], [1, 1]],
+    b: [[0, 0], [1, 1]],
+  };
+}
+
+export function createDefaultHsl(): HslMixData {
+  return {
+    red: { h: 0, s: 0, l: 0 },
+    orange: { h: 0, s: 0, l: 0 },
+    yellow: { h: 0, s: 0, l: 0 },
+    green: { h: 0, s: 0, l: 0 },
+    aqua: { h: 0, s: 0, l: 0 },
+    blue: { h: 0, s: 0, l: 0 },
+    purple: { h: 0, s: 0, l: 0 },
+    magenta: { h: 0, s: 0, l: 0 },
+  };
+}
+
+export function createDefaultGrading(): ColorGradingData {
+  return {
+    shadows: { h: 215, s: 0, l: 0 },
+    midtones: { h: 40, s: 0, l: 0 },
+    highlights: { h: 38, s: 0, l: 0 },
+    balance: 0,
+  };
+}
+
+export const DEFAULT_CROP: CropData = {
+  x: 0,
+  y: 0,
+  w: 1,
+  h: 1,
+  aspect: 'original',
+  rotation90: 0,
+  straighten: 0,
+  flipX: false,
+  flipY: false,
 };
+
+export function createDefaultAdjustments(): Adjustments {
+  return {
+    strength: 100,
+    exposure: 0,
+    contrast: 0,
+    highlights: 0,
+    shadows: 0,
+    whites: 0,
+    blacks: 0,
+    toneCurve: createDefaultToneCurve(),
+    warmth: 0,
+    tint: 0,
+    vibrance: 0,
+    saturation: 0,
+    isBlackAndWhite: false,
+    hsl: createDefaultHsl(),
+    grading: createDefaultGrading(),
+    texture: 0,
+    clarity: 0,
+    dehaze: 0,
+    grain: 0,
+    halation: 0,
+    vignette: 0,
+    vignetteMidpoint: 50,
+    vignetteFeather: 65,
+    sharpen: 0,
+    noiseReduction: 0,
+    colorNoiseReduction: 0,
+    lensDistortion: 0,
+    chromaticAberration: 0,
+  };
+}
+
+export const DEFAULT_ADJUSTMENTS: Adjustments = createDefaultAdjustments();
 
 export const DEFAULT_AUTO_BASE: AutoBase = {
   ev: 0,
@@ -309,6 +437,50 @@ export const DEFAULT_AUTO_BASE: AutoBase = {
   shadowLift: 0,
   highlightRecovery: 0,
 };
+
+export function cloneCrop(crop: CropData): CropData {
+  return { ...crop };
+}
+
+export function cloneToneCurve(curve: ToneCurveData): ToneCurveData {
+  return {
+    rgb: curve.rgb.map((p) => [p[0], p[1]]),
+    r: curve.r.map((p) => [p[0], p[1]]),
+    g: curve.g.map((p) => [p[0], p[1]]),
+    b: curve.b.map((p) => [p[0], p[1]]),
+  };
+}
+
+export function cloneHsl(hsl: HslMixData): HslMixData {
+  return {
+    red: { ...hsl.red },
+    orange: { ...hsl.orange },
+    yellow: { ...hsl.yellow },
+    green: { ...hsl.green },
+    aqua: { ...hsl.aqua },
+    blue: { ...hsl.blue },
+    purple: { ...hsl.purple },
+    magenta: { ...hsl.magenta },
+  };
+}
+
+export function cloneGrading(g: ColorGradingData): ColorGradingData {
+  return {
+    shadows: { ...g.shadows },
+    midtones: { ...g.midtones },
+    highlights: { ...g.highlights },
+    balance: g.balance,
+  };
+}
+
+export function cloneAdjustments(adj: Adjustments): Adjustments {
+  return {
+    ...adj,
+    toneCurve: cloneToneCurve(adj.toneCurve ?? createDefaultToneCurve()),
+    hsl: cloneHsl(adj.hsl ?? createDefaultHsl()),
+    grading: cloneGrading(adj.grading ?? createDefaultGrading()),
+  };
+}
 
 export function createDefaultRecipe(
   profileId: FilmProfileId = 'portra-400',
@@ -320,10 +492,11 @@ export function createDefaultRecipe(
     lutId: null,
     lutStrength: 100,
     adjustments: {
-      ...DEFAULT_ADJUSTMENTS,
+      ...createDefaultAdjustments(),
       grain: defaultGrain,
       halation: defaultHalation,
     },
+    crop: { ...DEFAULT_CROP },
   };
 }
 
@@ -332,6 +505,64 @@ export function cloneRecipe(recipe: Recipe): Recipe {
     profileId: recipe.profileId,
     lutId: recipe.lutId,
     lutStrength: recipe.lutStrength,
-    adjustments: { ...recipe.adjustments },
+    adjustments: cloneAdjustments(recipe.adjustments),
+    crop: cloneCrop(recipe.crop ?? DEFAULT_CROP),
   };
+}
+
+export function isCropModified(crop?: CropData | null): boolean {
+  if (!crop) return false;
+  return (
+    Math.abs(crop.x) > 0.002 ||
+    Math.abs(crop.y) > 0.002 ||
+    Math.abs(crop.w - 1) > 0.002 ||
+    Math.abs(crop.h - 1) > 0.002 ||
+    crop.rotation90 !== 0 ||
+    Math.abs(crop.straighten) > 0.05 ||
+    crop.flipX ||
+    crop.flipY
+  );
+}
+
+export function isToneCurveIdentity(points: CurvePoint[]): boolean {
+  if (!points || points.length === 0) return true;
+  if (points.length === 2) {
+    return (
+      Math.abs(points[0][0]) < 0.005 &&
+      Math.abs(points[0][1]) < 0.005 &&
+      Math.abs(points[1][0] - 1) < 0.005 &&
+      Math.abs(points[1][1] - 1) < 0.005
+    );
+  }
+  return points.every(([x, y]) => Math.abs(x - y) < 0.008);
+}
+
+export function hasAnyToneCurveEdit(curve?: ToneCurveData | null): boolean {
+  if (!curve) return false;
+  return (
+    !isToneCurveIdentity(curve.rgb) ||
+    !isToneCurveIdentity(curve.r) ||
+    !isToneCurveIdentity(curve.g) ||
+    !isToneCurveIdentity(curve.b)
+  );
+}
+
+export function hasAnyHslEdit(hsl?: HslMixData | null): boolean {
+  if (!hsl) return false;
+  return HSL_CHANNELS.some(({ id }) => {
+    const ch = hsl[id];
+    return Math.abs(ch.h) > 0.5 || Math.abs(ch.s) > 0.5 || Math.abs(ch.l) > 0.5;
+  });
+}
+
+export function hasAnyGradingEdit(grading?: ColorGradingData | null): boolean {
+  if (!grading) return false;
+  return (
+    grading.shadows.s > 0.5 ||
+    Math.abs(grading.shadows.l) > 0.5 ||
+    grading.midtones.s > 0.5 ||
+    Math.abs(grading.midtones.l) > 0.5 ||
+    grading.highlights.s > 0.5 ||
+    Math.abs(grading.highlights.l) > 0.5
+  );
 }

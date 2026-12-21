@@ -51,7 +51,7 @@ jobs:
           npx cap add android
           npx cap sync android
 
-      - name: Configure Android permissions, largeHeap & DCIM/FilmSim save bridge
+      - name: Configure Android permissions, Camera2 multi-sensor bridge & DCIM/FilmSim save bridge
         shell: bash
         run: |
           python3 - <<'PY'
@@ -68,10 +68,13 @@ jobs:
 
           perms = [
               '<uses-permission android:name="android.permission.CAMERA" />',
+              '<uses-permission android:name="android.permission.FLASHLIGHT" />',
               '<uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />',
               '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
               '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />',
               '<uses-feature android:name="android.hardware.camera" android:required="false" />',
+              '<uses-feature android:name="android.hardware.camera.flash" android:required="false" />',
+              '<uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />',
           ]
           missing = [p for p in perms if p not in xml]
           if missing:
@@ -86,38 +89,73 @@ jobs:
               package com.filmsimpocket.app;
 
               import android.Manifest;
+              import android.app.Activity;
               import android.content.ContentResolver;
               import android.content.ContentValues;
               import android.content.Context;
               import android.content.pm.PackageManager;
+              import android.graphics.ImageFormat;
+              import android.graphics.Rect;
+              import android.hardware.camera2.CameraCaptureSession;
+              import android.hardware.camera2.CameraCharacteristics;
+              import android.hardware.camera2.CameraDevice;
+              import android.hardware.camera2.CameraManager;
+              import android.hardware.camera2.CameraMetadata;
+              import android.hardware.camera2.CaptureRequest;
+              import android.hardware.camera2.TotalCaptureResult;
+              import android.hardware.camera2.params.OutputConfiguration;
+              import android.hardware.camera2.params.SessionConfiguration;
+              import android.hardware.camera2.params.StreamConfigurationMap;
+              import android.media.Image;
+              import android.media.ImageReader;
               import android.media.MediaScannerConnection;
               import android.net.Uri;
               import android.os.Build;
               import android.os.Bundle;
               import android.os.Environment;
+              import android.os.Handler;
+              import android.os.HandlerThread;
               import android.provider.MediaStore;
               import android.util.Base64;
+              import android.util.Range;
+              import android.util.Size;
+              import android.util.SizeF;
+              import android.view.Surface;
+              import android.view.WindowManager;
               import android.webkit.JavascriptInterface;
+              import android.webkit.WebView;
+              import androidx.annotation.NonNull;
               import androidx.core.app.ActivityCompat;
               import androidx.core.content.ContextCompat;
               import com.getcapacitor.BridgeActivity;
               import java.io.File;
+              import java.io.FileInputStream;
               import java.io.FileOutputStream;
               import java.io.OutputStream;
+              import java.nio.ByteBuffer;
               import java.util.ArrayList;
+              import java.util.Arrays;
+              import java.util.Collections;
+              import java.util.Comparator;
               import java.util.HashMap;
+              import java.util.HashSet;
               import java.util.List;
               import java.util.Map;
+              import java.util.Set;
               import java.util.UUID;
+              import java.util.concurrent.Executors;
+              import org.json.JSONArray;
               import org.json.JSONObject;
 
               public class MainActivity extends BridgeActivity {
                   private static final int PERMISSION_REQUEST_CODE = 4001;
+                  private float savedScreenBrightness = -1.0f;
 
                   @Override
                   public void onCreate(Bundle savedInstanceState) {
                       super.onCreate(savedInstanceState);
                       if (this.bridge != null && this.bridge.getWebView() != null) {
+                          savedScreenBrightness = getWindow().getAttributes().screenBrightness;
                           this.bridge.getWebView().addJavascriptInterface(
                               new FilmSimBridge(this),
                               "AndroidFilmSim"
@@ -157,6 +195,35 @@ jobs:
                       }
                   }
 
+                  private void setWindowBrightness(final boolean active) {
+                      runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              WindowManager.LayoutParams lp = getWindow().getAttributes();
+                              lp.screenBrightness = active ? 1.0f : savedScreenBrightness;
+                              getWindow().setAttributes(lp);
+                          }
+                      });
+                  }
+
+                  private void notifyNativePhotoReady(final String requestId, final boolean ok, final String errMsg) {
+                      runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              if (bridge != null && bridge.getWebView() != null) {
+                                  WebView wv = bridge.getWebView();
+                                  String safeErr = JSONObject.quote(errMsg == null ? "" : errMsg);
+                                  String safeId = JSONObject.quote(requestId == null ? "" : requestId);
+                                  wv.evaluateJavascript(
+                                      "if(window.__filmsimNativePhotoReady){window.__filmsimNativePhotoReady(" +
+                                      safeId + "," + (ok ? "true" : "false") + "," + safeErr + ");}",
+                                      null
+                                  );
+                              }
+                          }
+                      });
+                  }
+
                   private static class SaveSession {
                       OutputStream stream;
                       Uri uri;
@@ -166,12 +233,402 @@ jobs:
                       boolean isImage;
                   }
 
-                  private static class FilmSimBridge {
+                  private class FilmSimBridge {
                       private final Context context;
                       private final Map<String, SaveSession> sessions = new HashMap<>();
+                      private final Map<String, File> capturedFiles = new HashMap<>();
 
                       FilmSimBridge(Context context) {
                           this.context = context.getApplicationContext();
+                      }
+
+                      private int computeEquiv35mm(CameraCharacteristics cc) {
+                          try {
+                              float[] focals = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                              SizeF sensor = cc.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE);
+                              if (focals != null && focals.length > 0 && sensor != null) {
+                                  float diag = (float) Math.hypot(sensor.getWidth(), sensor.getHeight());
+                                  if (diag > 0.5f) {
+                                      return Math.max(10, Math.min(400, Math.round(focals[0] * (43.2666f / diag))));
+                                  }
+                              }
+                          } catch (Exception ignored) {}
+                          return 24;
+                      }
+
+                      private String inferRole(String facing, int mm) {
+                          if ("user".equals(facing)) return "front";
+                          if (mm <= 18) return "ultrawide";
+                          if (mm >= 100) return "periscope";
+                          if (mm >= 42) return "tele";
+                          return "wide";
+                      }
+
+                      @JavascriptInterface
+                      public String getCameraSensors() {
+                          JSONArray list = new JSONArray();
+                          try {
+                              CameraManager mgr = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
+                              if (mgr == null) return "[]";
+                              Set<String> seenKeys = new HashSet<>();
+                              String[] ids = mgr.getCameraIdList();
+
+                              for (String camId : ids) {
+                                  CameraCharacteristics cc = mgr.getCameraCharacteristics(camId);
+                                  Integer lensFacing = cc.get(CameraCharacteristics.LENS_FACING);
+                                  if (lensFacing == null) continue;
+                                  String facing = lensFacing == CameraCharacteristics.LENS_FACING_FRONT ? "user" : "environment";
+                                  Boolean flashAvail = cc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE);
+                                  boolean hasFlash = Boolean.TRUE.equals(flashAvail);
+
+                                  float minZoom = 1.0f;
+                                  float maxZoom = 1.0f;
+                                  if (Build.VERSION.SDK_INT >= 30) {
+                                      Range<Float> zRange = cc.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                                      if (zRange != null) {
+                                          minZoom = zRange.getLower();
+                                          maxZoom = zRange.getUpper();
+                                      }
+                                  } else {
+                                      Float maxDig = cc.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+                                      if (maxDig != null) maxZoom = maxDig;
+                                  }
+
+                                  // Inspect physical sub-cameras first (ultrawide / main / tele / periscope!)
+                                  Set<String> physicalIds = Build.VERSION.SDK_INT >= 28 ? cc.getPhysicalCameraIds() : Collections.<String>emptySet();
+                                  if (physicalIds != null && !physicalIds.isEmpty()) {
+                                      for (String physId : physicalIds) {
+                                          try {
+                                              CameraCharacteristics pcc = mgr.getCameraCharacteristics(physId);
+                                              int pMm = computeEquiv35mm(pcc);
+                                              float[] pFocals = pcc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                                              float pFocalMm = (pFocals != null && pFocals.length > 0) ? pFocals[0] : 4.2f;
+                                              String dedup = facing + ":" + (Math.round(pMm / 2.0f) * 2);
+                                              if (seenKeys.contains(dedup)) continue;
+                                              seenKeys.add(dedup);
+
+                                              JSONObject obj = new JSONObject();
+                                              obj.put("cameraId", camId);
+                                              obj.put("physicalId", physId);
+                                              obj.put("facing", facing);
+                                              obj.put("equiv35mm", pMm);
+                                              obj.put("focalMm", pFocalMm);
+                                              obj.put("hasFlash", hasFlash);
+                                              obj.put("minZoom", minZoom);
+                                              obj.put("maxZoom", maxZoom);
+                                              obj.put("role", inferRole(facing, pMm));
+                                              list.put(obj);
+                                          } catch (Exception ignored) {}
+                                      }
+                                  }
+
+                                  int mm = computeEquiv35mm(cc);
+                                  float[] focals = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
+                                  float focalMm = (focals != null && focals.length > 0) ? focals[0] : 4.2f;
+                                  String dedup = facing + ":" + (Math.round(mm / 2.0f) * 2);
+                                  if (!seenKeys.contains(dedup)) {
+                                      seenKeys.add(dedup);
+                                      JSONObject obj = new JSONObject();
+                                      obj.put("cameraId", camId);
+                                      obj.put("physicalId", "");
+                                      obj.put("facing", facing);
+                                      obj.put("equiv35mm", mm);
+                                      obj.put("focalMm", focalMm);
+                                      obj.put("hasFlash", hasFlash);
+                                      obj.put("minZoom", minZoom);
+                                      obj.put("maxZoom", maxZoom);
+                                      obj.put("role", inferRole(facing, mm));
+                                      list.put(obj);
+                                  }
+                              }
+                          } catch (Exception ignored) {}
+                          return list.toString();
+                      }
+
+                      @JavascriptInterface
+                      public boolean setTorch(String cameraId, boolean enabled) {
+                          try {
+                              CameraManager mgr = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
+                              if (mgr == null) return false;
+                              String targetId = (cameraId != null && !cameraId.isEmpty()) ? cameraId : "0";
+                              mgr.setTorchMode(targetId, enabled);
+                              return true;
+                          } catch (Exception e) {
+                              return false;
+                          }
+                      }
+
+                      @JavascriptInterface
+                      public void setScreenFlashBrightness(boolean active) {
+                          setWindowBrightness(active);
+                      }
+
+                      @JavascriptInterface
+                      public void captureNativePhoto(
+                          final String cameraId,
+                          final String physicalId,
+                          final String flashMode,
+                          final float zoomRatio,
+                          final String requestId
+                      ) {
+                          if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA)
+                                  != PackageManager.PERMISSION_GRANTED) {
+                              notifyNativePhotoReady(requestId, false, "Camera permission not granted");
+                              return;
+                          }
+
+                          final HandlerThread thread = new HandlerThread("FilmSimCam2_" + requestId);
+                          thread.start();
+                          final Handler handler = new Handler(thread.getLooper());
+
+                          final CameraManager mgr = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
+                          if (mgr == null) {
+                              thread.quitSafely();
+                              notifyNativePhotoReady(requestId, false, "CameraManager unavailable");
+                              return;
+                          }
+
+                          try {
+                              final boolean usePhysical = physicalId != null && !physicalId.isEmpty() && Build.VERSION.SDK_INT >= 28;
+                              CameraCharacteristics cc = mgr.getCameraCharacteristics(cameraId);
+                              CameraCharacteristics targetCc = usePhysical ? mgr.getCameraCharacteristics(physicalId) : cc;
+                              StreamConfigurationMap map = targetCc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                              if (map == null) {
+                                  map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                              }
+                              Size[] sizes = map != null ? map.getOutputSizes(ImageFormat.JPEG) : null;
+                              Size best = new Size(1920, 1440);
+                              if (sizes != null && sizes.length > 0) {
+                                  best = Collections.max(Arrays.asList(sizes), new Comparator<Size>() {
+                                      @Override
+                                      public int compare(Size a, Size b) {
+                                          return Long.compare((long) a.getWidth() * a.getHeight(), (long) b.getWidth() * b.getHeight());
+                                      }
+                                  });
+                              }
+
+                              final int jpegOrientation = computeJpegOrientation(targetCc);
+                              final ImageReader reader = ImageReader.newInstance(best.getWidth(), best.getHeight(), ImageFormat.JPEG, 2);
+                              final CameraDevice[] deviceHolder = new CameraDevice[1];
+                              final boolean[] done = new boolean[]{ false };
+
+                              final Runnable cleanup = new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      try { if (deviceHolder[0] != null) deviceHolder[0].close(); } catch (Exception ignored) {}
+                                      try { reader.close(); } catch (Exception ignored) {}
+                                      try { thread.quitSafely(); } catch (Exception ignored) {}
+                                  }
+                              };
+
+                              reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
+                                  @Override
+                                  public void onImageAvailable(ImageReader r) {
+                                      if (done[0]) return;
+                                      Image image = null;
+                                      try {
+                                          image = r.acquireLatestImage();
+                                          if (image == null) return;
+                                          done[0] = true;
+                                          ByteBuffer buffer = image.getPlanes()[0].getBuffer();
+                                          byte[] bytes = new byte[buffer.remaining()];
+                                          buffer.get(bytes);
+                                          File out = new File(context.getCacheDir(), "filmsim_" + requestId + ".jpg");
+                                          FileOutputStream fos = new FileOutputStream(out);
+                                          fos.write(bytes);
+                                          fos.flush();
+                                          fos.close();
+                                          synchronized (capturedFiles) {
+                                              capturedFiles.put(requestId, out);
+                                          }
+                                          cleanup.run();
+                                          notifyNativePhotoReady(requestId, true, "");
+                                      } catch (Exception e) {
+                                          done[0] = true;
+                                          cleanup.run();
+                                          notifyNativePhotoReady(requestId, false, e.getMessage());
+                                      } finally {
+                                          if (image != null) image.close();
+                                      }
+                                  }
+                              }, handler);
+
+                              mgr.openCamera(cameraId, new CameraDevice.StateCallback() {
+                                  @Override
+                                  public void onOpened(@NonNull final CameraDevice camera) {
+                                      deviceHolder[0] = camera;
+                                      try {
+                                          final Surface surface = reader.getSurface();
+                                          CameraCaptureSession.StateCallback sessionCb = new CameraCaptureSession.StateCallback() {
+                                              @Override
+                                              public void onConfigured(@NonNull CameraCaptureSession session) {
+                                                  try {
+                                                      CaptureRequest.Builder builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                                                      builder.addTarget(surface);
+                                                      builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
+                                                      builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                                                      builder.set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation);
+                                                      builder.set(CaptureRequest.JPEG_QUALITY, (byte) 95);
+
+                                                      if ("on".equals(flashMode)) {
+                                                          builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH);
+                                                      } else if ("auto".equals(flashMode)) {
+                                                          builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
+                                                      } else {
+                                                          builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                                                          builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+                                                      }
+
+                                                      if (!usePhysical && zoomRatio > 0.01f && Math.abs(zoomRatio - 1.0f) > 0.05f) {
+                                                          if (Build.VERSION.SDK_INT >= 30) {
+                                                              builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoomRatio);
+                                                          } else if (zoomRatio > 1.0f) {
+                                                              Rect active = cc.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+                                                              if (active != null) {
+                                                                  int cw = Math.round(active.width() / zoomRatio);
+                                                                  int ch = Math.round(active.height() / zoomRatio);
+                                                                  int left = active.left + (active.width() - cw) / 2;
+                                                                  int top = active.top + (active.height() - ch) / 2;
+                                                                  builder.set(CaptureRequest.SCALER_CROP_REGION, new Rect(left, top, left + cw, top + ch));
+                                                              }
+                                                          }
+                                                      }
+
+                                                      session.capture(builder.build(), new CameraCaptureSession.CaptureCallback() {
+                                                          @Override
+                                                          public void onCaptureCompleted(
+                                                              @NonNull CameraCaptureSession s,
+                                                              @NonNull CaptureRequest req,
+                                                              @NonNull TotalCaptureResult res
+                                                          ) {}
+                                                      }, handler);
+                                                  } catch (Exception e) {
+                                                      if (!done[0]) {
+                                                          done[0] = true;
+                                                          cleanup.run();
+                                                          notifyNativePhotoReady(requestId, false, e.getMessage());
+                                                      }
+                                                  }
+                                              }
+
+                                              @Override
+                                              public void onConfigureFailed(@NonNull CameraCaptureSession session) {
+                                                  if (!done[0]) {
+                                                      done[0] = true;
+                                                      cleanup.run();
+                                                      notifyNativePhotoReady(requestId, false, "Camera session configuration failed");
+                                                  }
+                                              }
+                                          };
+
+                                          if (usePhysical && Build.VERSION.SDK_INT >= 28) {
+                                              OutputConfiguration outCfg = new OutputConfiguration(surface);
+                                              outCfg.setPhysicalCameraId(physicalId);
+                                              SessionConfiguration sc = new SessionConfiguration(
+                                                  SessionConfiguration.SESSION_REGULAR,
+                                                  Collections.singletonList(outCfg),
+                                                  Executors.newSingleThreadExecutor(),
+                                                  sessionCb
+                                              );
+                                              camera.createCaptureSession(sc);
+                                          } else {
+                                              camera.createCaptureSession(Collections.singletonList(surface), sessionCb, handler);
+                                          }
+                                      } catch (Exception e) {
+                                          if (!done[0]) {
+                                              done[0] = true;
+                                              cleanup.run();
+                                              notifyNativePhotoReady(requestId, false, e.getMessage());
+                                          }
+                                      }
+                                  }
+
+                                  @Override
+                                  public void onDisconnected(@NonNull CameraDevice camera) {
+                                      if (!done[0]) {
+                                          done[0] = true;
+                                          cleanup.run();
+                                          notifyNativePhotoReady(requestId, false, "Camera disconnected");
+                                      }
+                                  }
+
+                                  @Override
+                                  public void onError(@NonNull CameraDevice camera, int error) {
+                                      if (!done[0]) {
+                                          done[0] = true;
+                                          cleanup.run();
+                                          notifyNativePhotoReady(requestId, false, "Camera error code " + error);
+                                      }
+                                  }
+                              }, handler);
+                          } catch (Exception e) {
+                              thread.quitSafely();
+                              notifyNativePhotoReady(requestId, false, e.getMessage());
+                          }
+                      }
+
+                      private int computeJpegOrientation(CameraCharacteristics cc) {
+                          Integer sensorObj = cc.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                          int sensor = sensorObj == null ? 90 : sensorObj;
+                          Integer facing = cc.get(CameraCharacteristics.LENS_FACING);
+                          int displayRot = 0;
+                          try {
+                              int rot = ((Activity) MainActivity.this).getWindowManager().getDefaultDisplay().getRotation();
+                              if (rot == Surface.ROTATION_90) displayRot = 90;
+                              else if (rot == Surface.ROTATION_180) displayRot = 180;
+                              else if (rot == Surface.ROTATION_270) displayRot = 270;
+                          } catch (Exception ignored) {}
+                          if (facing != null && facing == CameraCharacteristics.LENS_FACING_FRONT) {
+                              return (sensor + displayRot) % 360;
+                          }
+                          return (sensor - displayRot + 360) % 360;
+                      }
+
+                      @JavascriptInterface
+                      public int getCaptureSize(String requestId) {
+                          synchronized (capturedFiles) {
+                              File f = capturedFiles.get(requestId);
+                              return (f != null && f.exists()) ? (int) f.length() : 0;
+                          }
+                      }
+
+                      @JavascriptInterface
+                      public String readCaptureChunk(String requestId, int offset, int length) {
+                          File f;
+                          synchronized (capturedFiles) {
+                              f = capturedFiles.get(requestId);
+                          }
+                          if (f == null || !f.exists() || length <= 0) return "";
+                          try {
+                              FileInputStream fis = new FileInputStream(f);
+                              try {
+                                  long skipped = 0;
+                                  while (skipped < offset) {
+                                      long n = fis.skip(offset - skipped);
+                                      if (n <= 0) break;
+                                      skipped += n;
+                                  }
+                                  byte[] buf = new byte[length];
+                                  int read = fis.read(buf);
+                                  if (read <= 0) return "";
+                                  return Base64.encodeToString(buf, 0, read, Base64.NO_WRAP);
+                              } finally {
+                                  fis.close();
+                              }
+                          } catch (Exception e) {
+                              return "";
+                          }
+                      }
+
+                      @JavascriptInterface
+                      public void deleteCaptureFile(String requestId) {
+                          File f;
+                          synchronized (capturedFiles) {
+                              f = capturedFiles.remove(requestId);
+                          }
+                          if (f != null && f.exists()) {
+                              try { f.delete(); } catch (Exception ignored) {}
+                          }
                       }
 
                       private String sanitizeName(String raw) {
