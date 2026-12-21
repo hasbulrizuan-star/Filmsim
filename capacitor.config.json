@@ -1,0 +1,15 @@
+{
+  "appId": "com.filmsimpocket.app",
+  "appName": "FilmSim Pocket",
+  "webDir": "dist",
+  "backgroundColor": "#0b0b0c",
+  "server": {
+    "androidScheme": "https"
+  },
+  "android": {
+    "allowMixedContent": false,
+    "backgroundColor": "#0b0b0c",
+    "captureInput": true,
+    "webContentsDebuggingEnabled": false
+  }
+}

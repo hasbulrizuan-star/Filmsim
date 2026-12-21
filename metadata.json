@@ -1,0 +1,6 @@
+{
+  "name": "FilmSim Pocket",
+  "description": "Mobile-first client-side film simulation studio with linear-light WebGL shaders, RAW auto-develop, .cube 3D LUT support, live camera, and batch export.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

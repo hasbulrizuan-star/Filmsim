@@ -1,0 +1,995 @@
+import { decodeUncompressedDng } from './dngDecoder';
+import { analyzeSceneAndExposure } from './sceneMeter';
+import {
+  AutoBase,
+  DEFAULT_AUTO_BASE,
+  getMaxEdgePx,
+  PREVIEW_MAX_EDGE_PX,
+  RawSourceKind,
+  SceneAnalysis,
+  THUMB_MAX_EDGE_PX,
+} from './types';
+
+export const RAW_EXTENSIONS = [
+  '.arw',
+  '.dng',
+  '.cr2',
+  '.cr3',
+  '.nef',
+  '.raf',
+  '.rw2',
+  '.orf',
+  '.pef',
+];
+
+export const RAW_MIME_TYPES = [
+  'image/x-sony-arw',
+  'image/x-adobe-dng',
+  'image/dng',
+  'image/x-canon-cr2',
+  'image/x-canon-cr3',
+  'image/x-nikon-nef',
+  'image/x-olympus-orf',
+  'image/x-panasonic-rw2',
+  'image/x-fuji-raf',
+  'image/x-pentax-pef',
+  'image/x-dcraw',
+  'image/x-raw',
+  'image/raw',
+];
+
+const STANDARD_BROWSER_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'image/bmp',
+  'image/heic',
+  'image/heif',
+]);
+
+export const ACCEPTED_FILE_TYPES =
+  'image/*,.arw,.dng,.cr2,.cr3,.nef,.orf,.rw2,.raf,.pef';
+
+/**
+ * Android Chrome hides or greys out RAW files (.arw, .cr2, .cr3, .nef, .raf, etc.)
+ * whenever an <input type="file"> sets accept="image/*,..." because Android's
+ * Intent MIME filter ignores unknown file extensions and launches the Photo Picker.
+ */
+export function isAndroidBrowser(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /Android/i.test(navigator.userAgent);
+}
+
+export function isRawFile(fileName: string, mimeType = ''): boolean {
+  const lower = fileName.toLowerCase();
+  if (RAW_EXTENSIONS.some((ext) => lower.endsWith(ext))) return true;
+  const mime = mimeType.toLowerCase().trim();
+  if (mime && RAW_MIME_TYPES.includes(mime)) return true;
+  return false;
+}
+
+function looksLikeRawContainer(bytes: Uint8Array, mimeType = ''): boolean {
+  if (bytes.length < 16) return false;
+  const mime = mimeType.toLowerCase().trim();
+  if (mime && STANDARD_BROWSER_MIMES.has(mime)) return false;
+
+  // Fujifilm RAF: "FUJIFILMCCD-RAW"
+  if (
+    bytes[0] === 0x46 &&
+    bytes[1] === 0x55 &&
+    bytes[2] === 0x4a &&
+    bytes[3] === 0x49 &&
+    bytes[4] === 0x46 &&
+    bytes[5] === 0x49 &&
+    bytes[6] === 0x4c &&
+    bytes[7] === 0x4d
+  ) {
+    return true;
+  }
+
+  // Panasonic RW2: "IIU\0"
+  if (bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x55 && bytes[3] === 0x00) {
+    return true;
+  }
+
+  // Olympus ORF: "IIRO" or "IIRS"
+  if (
+    bytes[0] === 0x49 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x52 &&
+    (bytes[3] === 0x4f || bytes[3] === 0x53)
+  ) {
+    return true;
+  }
+
+  // Canon CR3: ISO BMFF "ftypcrx " at offset 4
+  if (
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70 &&
+    bytes[8] === 0x63 &&
+    bytes[9] === 0x72 &&
+    bytes[10] === 0x78
+  ) {
+    return true;
+  }
+
+  // TIFF-based RAWs (ARW, DNG, CR2, NEF, PEF) when filename/MIME was stripped by Android
+  const isTiffLe = bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2a && bytes[3] === 0x00;
+  const isTiffBe = bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0x00 && bytes[3] === 0x2a;
+  if (isTiffLe || isTiffBe) {
+    return true;
+  }
+
+  return false;
+}
+
+function srgbToLinear(c: number): number {
+  return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
+}
+
+export function readExifOrientation(buffer: ArrayBuffer): number {
+  try {
+    const view = new DataView(buffer);
+    if (view.byteLength < 12) return 1;
+
+    const firstTwo = view.getUint16(0, false);
+    if (firstTwo === 0x4949 || firstTwo === 0x4d4d) {
+      return readTiffOrientation(view, 0);
+    }
+
+    if (firstTwo !== 0xffd8) return 1;
+
+    let offset = 2;
+    while (offset + 4 < view.byteLength) {
+      const marker = view.getUint16(offset, false);
+      offset += 2;
+      if (marker === 0xffe1) {
+        if (offset + 8 > view.byteLength) break;
+        const header = view.getUint32(offset + 2, false);
+        if (header === 0x45786966) {
+          return readTiffOrientation(view, offset + 8);
+        }
+      } else if ((marker & 0xff00) !== 0xff00) {
+        break;
+      } else if (marker === 0xffda || marker === 0xffd9) {
+        break;
+      }
+      const size = view.getUint16(offset, false);
+      if (size < 2) break;
+      offset += size;
+    }
+  } catch {
+    // Ignore malformed EXIF
+  }
+  return 1;
+}
+
+function readTiffOrientation(view: DataView, tiffStart: number): number {
+  if (tiffStart + 8 > view.byteLength) return 1;
+  const byteOrder = view.getUint16(tiffStart, false);
+  const little = byteOrder === 0x4949;
+  if (!little && byteOrder !== 0x4d4d) return 1;
+  const firstIfdOffset = view.getUint32(tiffStart + 4, little);
+  const ifdStart = tiffStart + firstIfdOffset;
+  if (ifdStart + 2 > view.byteLength) return 1;
+
+  const entries = view.getUint16(ifdStart, little);
+  for (let i = 0; i < entries; i++) {
+    const entry = ifdStart + 2 + i * 12;
+    if (entry + 12 > view.byteLength) break;
+    const tag = view.getUint16(entry, little);
+    if (tag === 0x0112) {
+      const val = view.getUint16(entry + 8, little);
+      return val >= 1 && val <= 8 ? val : 1;
+    }
+  }
+  return 1;
+}
+
+interface JpegCandidate {
+  offset: number;
+  length: number;
+  pixels: number;
+}
+
+function peekJpegPixels(bytes: Uint8Array, start: number, maxLen: number): number {
+  const end = Math.min(bytes.length, start + maxLen, start + 131072);
+  let i = start + 2;
+  while (i + 9 < end) {
+    if (bytes[i] !== 0xff) {
+      i++;
+      continue;
+    }
+    const marker = bytes[i + 1];
+    // SOF3 (0xC3) is Lossless JPEG used inside RAWs — browsers cannot decode it
+    if (marker === 0xc3 || marker === 0xc7 || marker === 0xcb || marker === 0xcf) {
+      return -1;
+    }
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      const h = (bytes[i + 5] << 8) | bytes[i + 6];
+      const w = (bytes[i + 7] << 8) | bytes[i + 8];
+      return w * h;
+    }
+    if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
+      i += 2;
+      continue;
+    }
+    const segLen = (bytes[i + 2] << 8) | bytes[i + 3];
+    if (segLen < 2) break;
+    i += 2 + segLen;
+  }
+  return 0;
+}
+
+function isJpegAt(bytes: Uint8Array, offset: number): boolean {
+  return (
+    offset >= 0 &&
+    offset + 3 < bytes.length &&
+    bytes[offset] === 0xff &&
+    bytes[offset + 1] === 0xd8 &&
+    bytes[offset + 2] === 0xff
+  );
+}
+
+export function extractBestEmbeddedJpeg(buffer: ArrayBuffer): Blob | null {
+  const bytes = new Uint8Array(buffer);
+  const view = new DataView(buffer);
+  const candidates: JpegCandidate[] = [];
+
+  const addCandidate = (offset: number, length: number) => {
+    if (length < 4096) return;
+    if (offset < 0 || offset + length > bytes.length) return;
+    if (!isJpegAt(bytes, offset)) return;
+    const pixels = peekJpegPixels(bytes, offset, length);
+    // Reject Lossless JPEG streams that browser decoders cannot render
+    if (pixels < 0) return;
+    candidates.push({ offset, length, pixels });
+  };
+
+  if (
+    bytes.length > 0x60 &&
+    bytes[0] === 0x46 &&
+    bytes[1] === 0x55 &&
+    bytes[2] === 0x4a &&
+    bytes[3] === 0x49
+  ) {
+    const jpgOffset = view.getUint32(0x54, false);
+    const jpgLength = view.getUint32(0x58, false);
+    addCandidate(jpgOffset, jpgLength);
+  }
+
+  const visitedIfds = new Set<number>();
+  const walkIfd = (tiffStart: number, ifdRelOffset: number, little: boolean) => {
+    const ifdStart = tiffStart + ifdRelOffset;
+    if (ifdRelOffset <= 0 || ifdStart + 2 > view.byteLength || visitedIfds.has(ifdStart)) {
+      return;
+    }
+    visitedIfds.add(ifdStart);
+
+    const count = view.getUint16(ifdStart, little);
+    let jpgOffset = -1;
+    let jpgLength = -1;
+    let stripOffset = -1;
+    let stripBytes = -1;
+    let tileOffset = -1;
+    let tileBytes = -1;
+    let compression = 0;
+    const subIfds: number[] = [];
+
+    for (let i = 0; i < count; i++) {
+      const entry = ifdStart + 2 + i * 12;
+      if (entry + 12 > view.byteLength) break;
+      const tag = view.getUint16(entry, little);
+      const type = view.getUint16(entry + 2, little);
+      const num = view.getUint32(entry + 4, little);
+
+      const readVal = (): number => {
+        if (type === 3 && num === 1) return view.getUint16(entry + 8, little);
+        return view.getUint32(entry + 8, little);
+      };
+
+      if (tag === 0x0103) compression = readVal();
+      else if (tag === 0x0201) jpgOffset = readVal();
+      else if (tag === 0x0202) jpgLength = readVal();
+      else if (tag === 0x0111 && num === 1) stripOffset = readVal();
+      else if (tag === 0x0117 && num === 1) stripBytes = readVal();
+      else if (tag === 0x0144 && num === 1) tileOffset = readVal();
+      else if (tag === 0x0145 && num === 1) tileBytes = readVal();
+      else if (tag === 0x002e && num > 4096) {
+        const off = view.getUint32(entry + 8, little);
+        addCandidate(tiffStart + off, num);
+      } else if (tag === 0x014a) {
+        if (num === 1) {
+          subIfds.push(readVal());
+        } else if (num > 1 && num < 32) {
+          const listOff = tiffStart + view.getUint32(entry + 8, little);
+          for (let s = 0; s < num; s++) {
+            if (listOff + (s + 1) * 4 <= view.byteLength) {
+              subIfds.push(view.getUint32(listOff + s * 4, little));
+            }
+          }
+        }
+      } else if (tag === 0x8769) {
+        subIfds.push(readVal());
+      }
+    }
+
+    if (jpgOffset >= 0 && jpgLength > 0) {
+      addCandidate(tiffStart + jpgOffset, jpgLength);
+    }
+    if ((compression === 6 || compression === 7 || compression === 34892) && stripOffset >= 0 && stripBytes > 0) {
+      addCandidate(tiffStart + stripOffset, stripBytes);
+    }
+    if ((compression === 6 || compression === 7 || compression === 34892) && tileOffset >= 0 && tileBytes > 0) {
+      addCandidate(tiffStart + tileOffset, tileBytes);
+    }
+
+    for (const sub of subIfds) {
+      walkIfd(tiffStart, sub, little);
+    }
+
+    const nextOffPos = ifdStart + 2 + count * 12;
+    if (nextOffPos + 4 <= view.byteLength) {
+      const nextIfd = view.getUint32(nextOffPos, little);
+      if (nextIfd > 0) {
+        walkIfd(tiffStart, nextIfd, little);
+      }
+    }
+  };
+
+  if (bytes.length > 16) {
+    const bo = view.getUint16(0, false);
+    if (bo === 0x4949 || bo === 0x4d4d) {
+      const little = bo === 0x4949;
+      const firstIfd = view.getUint32(4, little);
+      walkIfd(0, firstIfd, little);
+    }
+  }
+
+  if (candidates.length === 0 || candidates.every((c) => c.pixels < 3000 * 2000)) {
+    const maxScan = Math.min(bytes.length, 120 * 1024 * 1024);
+    let i = 0;
+    while (i + 4 < maxScan) {
+      if (bytes[i] === 0xff && bytes[i + 1] === 0xd8 && bytes[i + 2] === 0xff) {
+        const marker4 = bytes[i + 3];
+        if (
+          marker4 === 0xe0 ||
+          marker4 === 0xe1 ||
+          marker4 === 0xe2 ||
+          marker4 === 0xdb ||
+          marker4 === 0xc4 ||
+          marker4 === 0xee ||
+          marker4 === 0xfe ||
+          marker4 === 0xc0 ||
+          marker4 === 0xc1 ||
+          marker4 === 0xc2
+        ) {
+          let j = i + 4;
+          let foundEnd = -1;
+          let depth = 0;
+          while (j + 1 < maxScan) {
+            if (bytes[j] === 0xff) {
+              const m = bytes[j + 1];
+              if (m === 0xd8 && j + 2 < maxScan && bytes[j + 2] === 0xff) {
+                depth++;
+                j += 2;
+                continue;
+              }
+              if (m === 0xd9) {
+                if (depth === 0) {
+                  foundEnd = j + 2;
+                  break;
+                }
+                depth--;
+              }
+            }
+            j++;
+          }
+          if (foundEnd > i) {
+            const len = foundEnd - i;
+            addCandidate(i, len);
+            i = foundEnd;
+            continue;
+          }
+        }
+      }
+      i++;
+    }
+  }
+
+  if (candidates.length === 0) return null;
+
+  candidates.sort((a, b) => {
+    if (b.pixels !== a.pixels) return b.pixels - a.pixels;
+    return b.length - a.length;
+  });
+
+  const best = candidates[0];
+  return new Blob([bytes.subarray(best.offset, best.offset + best.length)], {
+    type: 'image/jpeg',
+  });
+}
+
+function drawOriented(
+  source: CanvasImageSource,
+  srcW: number,
+  srcH: number,
+  maxEdge: number,
+  orientation: number,
+): HTMLCanvasElement {
+  const swapped = orientation >= 5 && orientation <= 8;
+  const orientedW = swapped ? srcH : srcW;
+  const orientedH = swapped ? srcW : srcH;
+
+  const scale = Math.min(1, maxEdge / Math.max(orientedW, orientedH));
+  const outW = Math.max(1, Math.round(orientedW * scale));
+  const outH = Math.max(1, Math.round(orientedH * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return canvas;
+
+  ctx.save();
+  switch (orientation) {
+    case 2:
+      ctx.transform(-1, 0, 0, 1, outW, 0);
+      break;
+    case 3:
+      ctx.transform(-1, 0, 0, -1, outW, outH);
+      break;
+    case 4:
+      ctx.transform(1, 0, 0, -1, 0, outH);
+      break;
+    case 5:
+      ctx.transform(0, 1, 1, 0, 0, 0);
+      break;
+    case 6:
+      ctx.transform(0, 1, -1, 0, outW, 0);
+      break;
+    case 7:
+      ctx.transform(0, -1, -1, 0, outW, outH);
+      break;
+    case 8:
+      ctx.transform(0, -1, 1, 0, 0, outH);
+      break;
+    default:
+      break;
+  }
+
+  const drawW = swapped ? outH : outW;
+  const drawH = swapped ? outW : outH;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(source, 0, 0, drawW, drawH);
+  ctx.restore();
+
+  return canvas;
+}
+
+async function decodeBlobToSource(
+  blob: Blob,
+): Promise<{
+  source: CanvasImageSource;
+  width: number;
+  height: number;
+  orientationHandled: boolean;
+  cleanup: () => void;
+}> {
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bmp = await createImageBitmap(blob, { imageOrientation: 'from-image' });
+      return {
+        source: bmp,
+        width: bmp.width,
+        height: bmp.height,
+        orientationHandled: true,
+        cleanup: () => bmp.close(),
+      };
+    } catch {
+      // Fallback to HTMLImageElement below
+    }
+  }
+
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(blob);
+    const img = new Image();
+    img.onload = () => {
+      resolve({
+        source: img,
+        width: img.naturalWidth,
+        height: img.naturalHeight,
+        orientationHandled: false,
+        cleanup: () => URL.revokeObjectURL(url),
+      });
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error('Unsupported or corrupted image file.'));
+    };
+    img.src = url;
+  });
+}
+
+export function computeAutoBase(previewCanvas: HTMLCanvasElement): AutoBase {
+  const sampleEdge = 256;
+  const scale = Math.min(1, sampleEdge / Math.max(previewCanvas.width, previewCanvas.height));
+  const w = Math.max(8, Math.round(previewCanvas.width * scale));
+  const h = Math.max(8, Math.round(previewCanvas.height * scale));
+
+  const tmp = document.createElement('canvas');
+  tmp.width = w;
+  tmp.height = h;
+  const ctx = tmp.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return { ...DEFAULT_AUTO_BASE, wbGain: [1, 1, 1] };
+
+  ctx.drawImage(previewCanvas, 0, 0, w, h);
+  const { data } = ctx.getImageData(0, 0, w, h);
+
+  const bins = 1024;
+  const hist = new Uint32Array(bins);
+  let total = 0;
+
+  let sumR = 0;
+  let sumG = 0;
+  let sumB = 0;
+  let neutralWeightSum = 0;
+
+  for (let i = 0; i < data.length; i += 4) {
+    const r = srgbToLinear(data[i] / 255);
+    const g = srgbToLinear(data[i + 1] / 255);
+    const b = srgbToLinear(data[i + 2] / 255);
+
+    const luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    const bin = Math.min(bins - 1, Math.max(0, Math.floor(luma * (bins - 1))));
+    hist[bin]++;
+    total++;
+
+    if (luma > 0.03 && luma < 0.88) {
+      const maxC = Math.max(r, g, b);
+      const minC = Math.min(r, g, b);
+      const chroma = maxC > 0 ? (maxC - minC) / maxC : 0;
+      const weight = 1 / (1 + chroma * 6);
+      sumR += r * weight;
+      sumG += g * weight;
+      sumB += b * weight;
+      neutralWeightSum += weight;
+    }
+  }
+
+  tmp.width = 0;
+  tmp.height = 0;
+
+  if (total === 0) return { ...DEFAULT_AUTO_BASE, wbGain: [1, 1, 1] };
+
+  const percentile = (p: number): number => {
+    const target = total * p;
+    let acc = 0;
+    for (let i = 0; i < bins; i++) {
+      acc += hist[i];
+      if (acc >= target) return i / (bins - 1);
+    }
+    return 1;
+  };
+
+  const p05 = percentile(0.05);
+  const p50 = Math.max(0.015, percentile(0.5));
+  const p98 = Math.max(0.05, percentile(0.98));
+
+  const idealEv = Math.log2(0.18 / p50) * 0.6;
+  const maxSafeEv = Math.log2(0.94 / p98);
+  const ev = Math.max(-0.85, Math.min(1.6, Math.min(idealEv, maxSafeEv + 0.15)));
+
+  let wbGain: [number, number, number] = [1, 1, 1];
+  if (neutralWeightSum > 10) {
+    const avgR = sumR / neutralWeightSum;
+    const avgG = sumG / neutralWeightSum;
+    const avgB = sumB / neutralWeightSum;
+    const avgL = (avgR + avgG + avgB) / 3;
+    const rawGainR = Math.max(0.75, Math.min(1.3, avgL / Math.max(0.005, avgR)));
+    const rawGainG = Math.max(0.85, Math.min(1.15, avgL / Math.max(0.005, avgG)));
+    const rawGainB = Math.max(0.75, Math.min(1.3, avgL / Math.max(0.005, avgB)));
+    wbGain = [
+      1 + (rawGainR - 1) * 0.45,
+      1 + (rawGainG - 1) * 0.45,
+      1 + (rawGainB - 1) * 0.45,
+    ];
+  }
+
+  const shadowLift = p05 < 0.018 ? 0.22 : p05 < 0.04 ? 0.12 : 0.06;
+  const projectedP98 = p98 * Math.pow(2, ev);
+  const highlightRecovery = projectedP98 > 0.86 ? Math.min(0.38, (projectedP98 - 0.78) * 1.0) : 0.08;
+
+  return {
+    ev: Number(ev.toFixed(2)),
+    wbGain,
+    warmth: 0,
+    shadowLift: Number(shadowLift.toFixed(2)),
+    highlightRecovery: Number(highlightRecovery.toFixed(2)),
+  };
+}
+
+export interface DecodedPhotoResult {
+  isRaw: boolean;
+  rawSource: RawSourceKind;
+  exportBlob?: Blob;
+  originalWidth: number;
+  originalHeight: number;
+  width: number;
+  height: number;
+  wasClamped: boolean;
+  isBelowHd: boolean;
+  thumbUrl: string;
+  previewCanvas: HTMLCanvasElement;
+  autoBase: AutoBase;
+  sceneAnalysis: SceneAnalysis;
+}
+
+async function tryLibRawDecode(buffer: ArrayBuffer): Promise<HTMLCanvasElement | null> {
+  try {
+    let mod: { default?: new () => { open: (data: Uint8Array, opts: Record<string, unknown>) => Promise<void>; imageData: () => Promise<{ width?: number; height?: number; data?: Uint8Array } | null> } } | null = null;
+
+    // 1. Prefer locally bundled offline WASM (inside native APK / EXE when copied to public/libraw-wasm/)
+    try {
+      const localUrl = './libraw-wasm/index.mjs';
+      mod = await import(/* @vite-ignore */ localUrl);
+    } catch {
+      mod = null;
+    }
+
+    // 2. Fallback to online CDN on web when internet is available
+    if (!mod?.default && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
+      const cdnUrl = 'https://cdn.jsdelivr.net/npm/libraw-wasm/dist/index.mjs';
+      mod = await Promise.race([
+        import(/* @vite-ignore */ cdnUrl),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 20000)),
+      ]);
+    }
+
+    if (!mod || !mod.default) return null;
+    const LibRaw = mod.default;
+    const raw = new LibRaw();
+    await raw.open(new Uint8Array(buffer), { useCameraWb: true, outputBps: 8, noAutoBright: true });
+    const img = await raw.imageData();
+    if (!img || !img.width || !img.height || !img.data) return null;
+
+    // Scale directly into adaptive cap (4K mobile web, 6K-12K native) while copying
+    const maxEdge = getMaxEdgePx();
+    const srcW = img.width as number;
+    const srcH = img.height as number;
+    const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
+    const outW = Math.max(1, Math.round(srcW * scale));
+    const outH = Math.max(1, Math.round(srcH * scale));
+
+    const canvas = document.createElement('canvas');
+    canvas.width = outW;
+    canvas.height = outH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    const rgba = ctx.createImageData(outW, outH);
+    const src = img.data as Uint8Array;
+    const dst = rgba.data;
+    const channels = src.length >= srcW * srcH * 4 ? 4 : 3;
+
+    for (let oy = 0; oy < outH; oy++) {
+      const sy = Math.min(srcH - 1, Math.floor(oy / scale));
+      const sRow = sy * srcW;
+      const dRow = oy * outW;
+      for (let ox = 0; ox < outW; ox++) {
+        const sx = Math.min(srcW - 1, Math.floor(ox / scale));
+        const si = (sRow + sx) * channels;
+        const di = (dRow + ox) * 4;
+        dst[di] = src[si];
+        dst[di + 1] = src[si + 1];
+        dst[di + 2] = src[si + 2];
+        dst[di + 3] = 255;
+      }
+    }
+    ctx.putImageData(rgba, 0, 0);
+    return canvas;
+  } catch {
+    return null;
+  }
+}
+
+export interface FullResUpgradeResult {
+  exportBlob: Blob;
+  previewCanvas: HTMLCanvasElement;
+  width: number;
+  height: number;
+  wasClamped: boolean;
+  isBelowHd: boolean;
+  thumbUrl: string;
+  autoBase: AutoBase;
+  sceneAnalysis: SceneAnalysis;
+}
+
+/**
+ * Attempts true full-resolution sensor decoding (up to 4096px) for compressed RAW files
+ * (.ARW, .CR2, .CR3, .NEF, .RAF, .RW2, .ORF, compressed .DNG) via LibRaw WASM.
+ * Returns null if offline, blocked, or the format is unsupported.
+ */
+export async function upgradeRawToFullRes(file: File): Promise<FullResUpgradeResult | null> {
+  const buffer = await file.arrayBuffer();
+  const decodedCanvas = await tryLibRawDecode(buffer);
+  if (!decodedCanvas) return null;
+
+  const width = decodedCanvas.width;
+  const height = decodedCanvas.height;
+  const longest = Math.max(width, height);
+  const wasClamped = longest >= getMaxEdgePx();
+  const isBelowHd = Math.min(width, height) < 720 || longest < 1280;
+
+  const exportBlob = await new Promise<Blob | null>((res) =>
+    decodedCanvas.toBlob((b) => res(b), 'image/jpeg', 0.96),
+  );
+  if (!exportBlob) {
+    decodedCanvas.width = 0;
+    decodedCanvas.height = 0;
+    return null;
+  }
+
+  const previewCanvas = drawOriented(decodedCanvas, width, height, PREVIEW_MAX_EDGE_PX, 1);
+  decodedCanvas.width = 0;
+  decodedCanvas.height = 0;
+
+  const thumbCanvas = drawOriented(previewCanvas, previewCanvas.width, previewCanvas.height, THUMB_MAX_EDGE_PX, 1);
+  const thumbUrl = thumbCanvas.toDataURL('image/jpeg', 0.72);
+  thumbCanvas.width = 0;
+  thumbCanvas.height = 0;
+
+  const metered = analyzeSceneAndExposure(previewCanvas);
+  return {
+    exportBlob,
+    previewCanvas,
+    width,
+    height,
+    wasClamped,
+    isBelowHd,
+    thumbUrl,
+    autoBase: metered.autoBase,
+    sceneAnalysis: metered.sceneAnalysis,
+  };
+}
+
+export async function decodeImageFile(file: File): Promise<DecodedPhotoResult> {
+  let rawFlag = isRawFile(file.name, file.type);
+  if (!rawFlag) {
+    try {
+      const magicBuf = await file.slice(0, 32).arrayBuffer();
+      if (looksLikeRawContainer(new Uint8Array(magicBuf), file.type)) {
+        rawFlag = true;
+      }
+    } catch {
+      // Ignore peek errors and fall through to standard decode
+    }
+  }
+  let rawSource: RawSourceKind = 'none';
+  let exportBlob: Blob | undefined;
+  let sourceCanvasForFull: HTMLCanvasElement | null = null;
+  let orientation = 1;
+
+  let decoded: {
+    source: CanvasImageSource;
+    width: number;
+    height: number;
+    orientationHandled: boolean;
+    cleanup: () => void;
+  } | null = null;
+
+  if (rawFlag) {
+    const buffer = await file.arrayBuffer();
+    orientation = readExifOrientation(buffer);
+    let dngDiagnostic: string | null = null;
+
+    // 1. Native browser RAW decode (Safari / Edge with Raw Image Extension)
+    try {
+      const nativeAttempt = await decodeBlobToSource(file);
+      if (Math.max(nativeAttempt.width, nativeAttempt.height) >= 640) {
+        decoded = nativeAttempt;
+        rawSource = 'decoded';
+      } else {
+        nativeAttempt.cleanup();
+      }
+    } catch {
+      // Expected on Chrome/Firefox/Android
+    }
+
+    // 2. Built-in offline TIFF/DNG decoder (uncompressed 8/10/12/14/16-bit Bayer CFA, LinearRaw, RGB)
+    if (!decoded) {
+      try {
+        const dngAttempt = decodeUncompressedDng(buffer);
+        dngDiagnostic = dngAttempt.diagnostic;
+        if (dngAttempt.result) {
+          const r = dngAttempt.result;
+          // If the DNG only yielded a thumbnail (< 2000px), check for a larger embedded JPEG first
+          const longestDng = Math.max(r.width, r.height);
+          let replacedByPreview = false;
+          if (longestDng < 2000) {
+            const embeddedCheck = extractBestEmbeddedJpeg(buffer);
+            if (embeddedCheck) {
+              try {
+                const embDecoded = await decodeBlobToSource(embeddedCheck);
+                if (Math.max(embDecoded.width, embDecoded.height) > longestDng) {
+                  r.canvas.width = 0;
+                  r.canvas.height = 0;
+                  exportBlob = embeddedCheck;
+                  rawSource = 'embedded';
+                  decoded = embDecoded;
+                  replacedByPreview = true;
+                } else {
+                  embDecoded.cleanup();
+                }
+              } catch {
+                // Keep DNG decoded canvas
+              }
+            }
+          }
+          if (!replacedByPreview) {
+            const effOri = r.orientation || orientation;
+            const oriented =
+              effOri > 1
+                ? drawOriented(r.canvas, r.width, r.height, getMaxEdgePx(), effOri)
+                : r.canvas;
+            if (oriented !== r.canvas) {
+              r.canvas.width = 0;
+              r.canvas.height = 0;
+            }
+            sourceCanvasForFull = oriented;
+            orientation = 1;
+            rawSource = 'decoded';
+            const c = oriented;
+            decoded = {
+              source: c,
+              width: c.width,
+              height: c.height,
+              orientationHandled: true,
+              cleanup: () => {
+                c.width = 0;
+                c.height = 0;
+              },
+            };
+            exportBlob = await new Promise<Blob | undefined>((res) =>
+              c.toBlob((b) => res(b ?? undefined), 'image/jpeg', 0.96),
+            );
+          }
+        }
+      } catch {
+        // Fall through to embedded JPEG & LibRaw
+      }
+    }
+
+    // 3. Fast embedded JPEG preview extraction (instant offline for CR2/CR3/NEF/ARW/RAF/RW2/ORF/compressed DNG)
+    if (!decoded) {
+      const embedded = extractBestEmbeddedJpeg(buffer);
+      if (embedded) {
+        try {
+          decoded = await decodeBlobToSource(embedded);
+          exportBlob = embedded;
+          rawSource = 'embedded';
+        } catch {
+          // Candidate JPEG couldn't be decoded; fall through to LibRaw
+        }
+      }
+    }
+
+    // 4. Optional CDN LibRaw WASM decoder for compressed RAWs without an embedded preview
+    if (!decoded) {
+      sourceCanvasForFull = await tryLibRawDecode(buffer);
+      if (sourceCanvasForFull) {
+        rawSource = 'decoded';
+        const c = sourceCanvasForFull;
+        decoded = {
+          source: c,
+          width: c.width,
+          height: c.height,
+          orientationHandled: true,
+          cleanup: () => {
+            c.width = 0;
+            c.height = 0;
+          },
+        };
+        exportBlob = await new Promise<Blob | undefined>((res) =>
+          c.toBlob((b) => res(b ?? undefined), 'image/jpeg', 0.96),
+        );
+      }
+    }
+
+    if (!decoded) {
+      const detail = dngDiagnostic ? ` (${dngDiagnostic})` : '';
+      throw new Error(
+        `Could not decode ${file.name}${detail}. Try saving a JPEG or uncompressed DNG.`,
+      );
+    }
+  } else {
+    const headBuf = await file.slice(0, 131072).arrayBuffer();
+    orientation = readExifOrientation(headBuf);
+    decoded = await decodeBlobToSource(file);
+  }
+
+  try {
+    const effectiveOrientation = decoded.orientationHandled ? 1 : orientation;
+    const swapped = effectiveOrientation >= 5 && effectiveOrientation <= 8;
+    const originalWidth = swapped ? decoded.height : decoded.width;
+    const originalHeight = swapped ? decoded.width : decoded.height;
+
+    const longest = Math.max(originalWidth, originalHeight);
+    const maxEdge = getMaxEdgePx();
+    const wasClamped = longest > maxEdge;
+    const clampScale = wasClamped ? maxEdge / longest : 1;
+    const width = Math.max(1, Math.round(originalWidth * clampScale));
+    const height = Math.max(1, Math.round(originalHeight * clampScale));
+
+    const isBelowHd = Math.min(originalWidth, originalHeight) < 720 || longest < 1280;
+
+    const previewCanvas = drawOriented(
+      decoded.source,
+      decoded.width,
+      decoded.height,
+      PREVIEW_MAX_EDGE_PX,
+      effectiveOrientation,
+    );
+
+    const thumbCanvas = drawOriented(
+      previewCanvas,
+      previewCanvas.width,
+      previewCanvas.height,
+      THUMB_MAX_EDGE_PX,
+      1,
+    );
+    const thumbUrl = thumbCanvas.toDataURL('image/jpeg', 0.72);
+    thumbCanvas.width = 0;
+    thumbCanvas.height = 0;
+
+    // Scene & subject-aware metering (runs offline on a tiny 128px buffer for both RAW and JPEG)
+    const metered = analyzeSceneAndExposure(previewCanvas);
+    const autoBase: AutoBase = metered.autoBase;
+    const sceneAnalysis: SceneAnalysis = metered.sceneAnalysis;
+
+    return {
+      isRaw: rawFlag,
+      rawSource,
+      exportBlob,
+      originalWidth,
+      originalHeight,
+      width,
+      height,
+      wasClamped,
+      isBelowHd,
+      thumbUrl,
+      previewCanvas,
+      autoBase,
+      sceneAnalysis,
+    };
+  } finally {
+    decoded.cleanup();
+  }
+}
+
+export async function loadFullResolutionCanvas(
+  file: File,
+  exportBlob?: Blob,
+): Promise<HTMLCanvasElement> {
+  const blob = exportBlob ?? file;
+  const headBuf = await blob.slice(0, 131072).arrayBuffer();
+  const orientation = readExifOrientation(headBuf);
+  const decoded = await decodeBlobToSource(blob);
+  try {
+    const effectiveOrientation = decoded.orientationHandled ? 1 : orientation;
+    return drawOriented(
+      decoded.source,
+      decoded.width,
+      decoded.height,
+      getMaxEdgePx(),
+      effectiveOrientation,
+    );
+  } finally {
+    decoded.cleanup();
+  }
+}
