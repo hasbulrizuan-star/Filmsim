@@ -275,7 +275,8 @@ export interface ExportProgress {
   current: number;
   total: number;
   currentName: string;
-  stage: 'rendering' | 'zipping' | 'done';
+  stage: 'rendering' | 'zipping' | 'saving' | 'done';
+  percent?: number;
   cancelled: boolean;
 }
 

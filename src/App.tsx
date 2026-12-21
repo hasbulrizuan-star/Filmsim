@@ -17,6 +17,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
+import { ActivityOverlay, ActivityProgress } from './components/ActivityOverlay';
 import { CameraModal } from './components/CameraModal';
 import { ExportModal } from './components/ExportModal';
 import { Filmstrip } from './components/Filmstrip';
@@ -28,6 +29,7 @@ import {
 import { MeteringOverlay } from './components/MeteringOverlay';
 import { ToastStack } from './components/ToastStack';
 import { parseCubeLut } from './engine/cubeLut';
+import { hasAndroidNativeSave, saveBlobWithProgress } from './engine/nativeSave';
 import { PROFILE_MAP } from './engine/profiles';
 import {
   ACCEPTED_FILE_TYPES,
@@ -180,35 +182,12 @@ const MAX_HISTORY = 35;
 
 type MobileTab = 'film' | 'adjust' | 'export';
 
-function triggerDownload(blob: Blob, filename: string): void {
-  const nativeSave = typeof window !== 'undefined' ? window.filmsimNative?.saveFile : undefined;
-  if (nativeSave) {
-    blob
-      .arrayBuffer()
-      .then((buf) => nativeSave(filename, new Uint8Array(buf), blob.type))
-      .catch(() => {
-        // Fallback if native save dialog fails unexpectedly
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        setTimeout(() => URL.revokeObjectURL(url), 4000);
-      });
-    return;
-  }
-
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  document.body.removeChild(a);
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
-}
+const IDLE_ACTIVITY: ActivityProgress = {
+  active: false,
+  title: '',
+  detail: '',
+  percent: null,
+};
 
 function formatEdgeCapLabel(px: number): string {
   return px >= 1024 ? `${Math.round(px / 1024)}K max` : `${px}px max`;
@@ -260,6 +239,7 @@ export function App() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [dismissedHdIds, setDismissedHdIds] = useState<Set<string>>(() => new Set());
   const [isLoadingFiles, setIsLoadingFiles] = useState(false);
+  const [activity, setActivity] = useState<ActivityProgress>(IDLE_ACTIVITY);
   const [decodingRawId, setDecodingRawId] = useState<string | null>(null);
   const [isSavingSingle, setIsSavingSingle] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
@@ -271,6 +251,7 @@ export function App() {
     total: 0,
     currentName: '',
     stage: 'rendering',
+    percent: 0,
     cancelled: false,
   });
 
@@ -413,6 +394,7 @@ export function App() {
     async (fileList: File[]) => {
       if (fileList.length === 0) return;
       setIsLoadingFiles(true);
+      const totalFiles = fileList.length;
       const added: PhotoItem[] = [];
       let rawCount = 0;
       let embeddedCount = 0;
@@ -425,7 +407,20 @@ export function App() {
         ? cloneRecipe(current.recipe)
         : createDefaultRecipe('portra-400', PROFILE_MAP['portra-400'].defaultGrain, 0);
 
-      for (const file of fileList) {
+      for (let i = 0; i < totalFiles; i++) {
+        const file = fileList[i];
+        setActivity({
+          active: true,
+          title:
+            totalFiles > 1
+              ? `Importing ${i + 1} / ${totalFiles}…`
+              : 'Importing photo…',
+          detail: file.name,
+          percent: totalFiles > 1 ? Math.round((i / totalFiles) * 100) : null,
+        });
+        // Yield so mobile browsers & Android WebView paint the progress overlay immediately
+        await new Promise((r) => setTimeout(r, 16));
+
         try {
           const decoded = await decodeImageFile(file);
           const initialRecipe = cloneRecipe(baseRecipe);
@@ -463,9 +458,20 @@ export function App() {
           const msg = err instanceof Error ? err.message : `Failed to load ${file.name}`;
           pushToast(msg, 'error', 4000);
         }
+
+        if (totalFiles > 1) {
+          setActivity({
+            active: true,
+            title: `Importing ${i + 1} / ${totalFiles}…`,
+            detail: file.name,
+            percent: Math.round(((i + 1) / totalFiles) * 100),
+          });
+        }
         // Yield briefly to keep UI smooth on large batches
         await new Promise((r) => setTimeout(r, 8));
       }
+
+      setActivity(IDLE_ACTIVITY);
 
       if (added.length > 0) {
         setPhotos((prev) => [...prev, ...added]);
@@ -527,11 +533,19 @@ export function App() {
 
   const handleLoadSamples = async () => {
     setIsLoadingFiles(true);
+    setActivity({
+      active: true,
+      title: 'Loading sample frames…',
+      detail: 'Generating preview images',
+      percent: null,
+    });
+    await new Promise((r) => setTimeout(r, 16));
     try {
       const files = await buildProceduralSampleFiles();
       await ingestFiles(files);
     } catch {
       pushToast('Sample frames could not be generated.', 'error');
+      setActivity(IDLE_ACTIVITY);
       setIsLoadingFiles(false);
     }
   };
@@ -548,6 +562,13 @@ export function App() {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    setActivity({
+      active: true,
+      title: 'Loading .cube LUT…',
+      detail: file.name,
+      percent: null,
+    });
+    await new Promise((r) => setTimeout(r, 16));
     try {
       const text = await file.text();
       const parsed = parseCubeLut(text, file.name);
@@ -563,6 +584,8 @@ export function App() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Invalid .cube LUT file.';
       pushToast(msg, 'error', 4200);
+    } finally {
+      setActivity(IDLE_ACTIVITY);
     }
   };
 
@@ -940,6 +963,13 @@ export function App() {
     async (item: PhotoItem) => {
       if (decodingRawId || !item.isRaw || item.rawSource === 'decoded') return;
       setDecodingRawId(item.id);
+      setActivity({
+        active: true,
+        title: 'Decoding full RAW…',
+        detail: item.name,
+        percent: null,
+      });
+      await new Promise((r) => setTimeout(r, 16));
       try {
         const upgraded = await upgradeRawToFullRes(item.file);
         if (!upgraded) {
@@ -962,18 +992,24 @@ export function App() {
           'warning',
         );
       } finally {
+        setActivity(IDLE_ACTIVITY);
         setDecodingRawId(null);
       }
     },
     [decodingRawId, applyFullRawUpgrade, pushToast],
   );
 
-  const renderSinglePhotoBlob = async (item: PhotoItem): Promise<Blob> => {
+  const renderSinglePhotoBlob = async (
+    item: PhotoItem,
+    onStage?: (stageLabel: string) => void,
+  ): Promise<Blob> => {
     const lut = item.recipe.lutId ? luts.find((l) => l.id === item.recipe.lutId) ?? null : null;
     let effectiveExportBlob = item.exportBlob;
     let effectiveAutoBase = item.autoBase;
 
     if (item.isRaw && item.rawSource === 'embedded') {
+      onStage?.('Upgrading full RAW sensor data…');
+      await new Promise((r) => setTimeout(r, 16));
       try {
         const upgraded = await upgradeRawToFullRes(item.file);
         if (upgraded) {
@@ -986,6 +1022,8 @@ export function App() {
       }
     }
 
+    onStage?.('Rendering full resolution…');
+    await new Promise((r) => setTimeout(r, 16));
     const fullCanvas = await loadFullResolutionCanvas(item.file, effectiveExportBlob);
     try {
       return await renderPhotoToBlob(
@@ -1011,18 +1049,55 @@ export function App() {
   const handleSaveSingle = async () => {
     if (!activePhoto || isSavingSingle) return;
     setIsSavingSingle(true);
+    setActivity({
+      active: true,
+      title: 'Exporting photo…',
+      detail: activePhoto.name,
+      percent: null,
+    });
     try {
-      const blob = await renderSinglePhotoBlob(activePhoto);
+      const blob = await renderSinglePhotoBlob(activePhoto, (stageLabel) => {
+        setActivity({
+          active: true,
+          title: 'Exporting photo…',
+          detail: stageLabel,
+          percent: null,
+        });
+      });
       const filename = buildExportFilename(activePhoto.name, activePhoto.recipe.profileId, exportFormat);
-      triggerDownload(blob, filename);
+      const saveTargetLabel = hasAndroidNativeSave() ? 'Saving to DCIM/FilmSim…' : 'Saving file…';
+      setActivity({
+        active: true,
+        title: saveTargetLabel,
+        detail: filename,
+        percent: 0,
+      });
+      const saveRes = await saveBlobWithProgress(blob, filename, (pct) => {
+        setActivity({
+          active: true,
+          title: saveTargetLabel,
+          detail: filename,
+          percent: pct,
+        });
+      });
+      if (!saveRes.saved) {
+        pushToast(saveRes.error || 'Could not save photo.', 'error');
+        return;
+      }
       setPhotos((prev) =>
         prev.map((p) => (p.id === activePhoto.id ? { ...p, status: 'done' } : p)),
       );
-      pushToast(`Saved ${filename}`, 'success');
+      pushToast(
+        saveRes.folder
+          ? `Saved to ${saveRes.folder}/${saveRes.filename}`
+          : `Saved ${saveRes.filename}`,
+        'success',
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Export failed.';
       pushToast(msg, 'error');
     } finally {
+      setActivity(IDLE_ACTIVITY);
       setIsSavingSingle(false);
     }
   };
@@ -1030,12 +1105,26 @@ export function App() {
   const handleShareSingle = async () => {
     if (!activePhoto || isSavingSingle) return;
     setIsSavingSingle(true);
+    setActivity({
+      active: true,
+      title: 'Preparing image to share…',
+      detail: activePhoto.name,
+      percent: null,
+    });
     try {
-      const blob = await renderSinglePhotoBlob(activePhoto);
+      const blob = await renderSinglePhotoBlob(activePhoto, (stageLabel) => {
+        setActivity({
+          active: true,
+          title: 'Preparing image to share…',
+          detail: stageLabel,
+          percent: null,
+        });
+      });
       const filename = buildExportFilename(activePhoto.name, activePhoto.recipe.profileId, exportFormat);
       const file = new File([blob], filename, { type: exportFormat });
 
       if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+        setActivity(IDLE_ACTIVITY);
         await navigator.share({
           files: [file],
           title: 'FilmSim Pocket',
@@ -1045,11 +1134,33 @@ export function App() {
         );
         pushToast('Shared photo.', 'success');
       } else {
-        triggerDownload(blob, filename);
+        setActivity({
+          active: true,
+          title: hasAndroidNativeSave() ? 'Saving to DCIM/FilmSim…' : 'Saving file…',
+          detail: filename,
+          percent: 0,
+        });
+        const saveRes = await saveBlobWithProgress(blob, filename, (pct) => {
+          setActivity({
+            active: true,
+            title: hasAndroidNativeSave() ? 'Saving to DCIM/FilmSim…' : 'Saving file…',
+            detail: filename,
+            percent: pct,
+          });
+        });
+        if (!saveRes.saved) {
+          pushToast(saveRes.error || 'Could not save photo.', 'error');
+          return;
+        }
         setPhotos((prev) =>
           prev.map((p) => (p.id === activePhoto.id ? { ...p, status: 'done' } : p)),
         );
-        pushToast('Share sheet unavailable here — downloaded instead.', 'info');
+        pushToast(
+          saveRes.folder
+            ? `Saved to ${saveRes.folder}/${saveRes.filename}`
+            : 'Share sheet unavailable here — saved instead.',
+          'info',
+        );
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') {
@@ -1058,6 +1169,7 @@ export function App() {
         pushToast('Could not share photo.', 'error');
       }
     } finally {
+      setActivity(IDLE_ACTIVITY);
       setIsSavingSingle(false);
     }
   };
@@ -1073,6 +1185,7 @@ export function App() {
       total: queue.length,
       currentName: queue[0].name,
       stage: 'rendering',
+      percent: 0,
       cancelled: false,
     });
 
@@ -1090,6 +1203,7 @@ export function App() {
         total: queue.length,
         currentName: item.name,
         stage: 'rendering',
+        percent: Math.round((i / queue.length) * 100),
         cancelled: false,
       });
 
@@ -1107,7 +1221,12 @@ export function App() {
       }
 
       try {
-        const blob = await renderSinglePhotoBlob(item);
+        const blob = await renderSinglePhotoBlob(item, (stageLabel) => {
+          setExportProgress((p) => ({
+            ...p,
+            currentName: `${item.name} · ${stageLabel}`,
+          }));
+        });
         let name = buildExportFilename(item.name, item.recipe.profileId, exportFormat);
         let counter = 2;
         while (usedNames.has(name)) {
@@ -1121,6 +1240,10 @@ export function App() {
         setPhotos((prev) =>
           prev.map((p) => (p.id === item.id ? { ...p, status: 'done' } : p)),
         );
+        setExportProgress((p) => ({
+          ...p,
+          percent: Math.round(((i + 1) / queue.length) * 100),
+        }));
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Export error';
         setPhotos((prev) =>
@@ -1143,12 +1266,49 @@ export function App() {
       return;
     }
 
-    setExportProgress((p) => ({ ...p, stage: 'zipping' }));
+    const stamp = new Date().toISOString().slice(0, 10);
+    const zipName = `FilmSim_${stamp}_${succeeded}photos.zip`;
+    setExportProgress((p) => ({
+      ...p,
+      stage: 'zipping',
+      currentName: zipName,
+      percent: 0,
+    }));
     try {
-      const zipBlob = await zip.generateAsync({ type: 'blob', compression: 'STORE' });
-      const stamp = new Date().toISOString().slice(0, 10);
-      triggerDownload(zipBlob, `FilmSim_${stamp}_${succeeded}photos.zip`);
-      pushToast(`Exported ${succeeded} photo${succeeded > 1 ? 's' : ''} as .ZIP.`, 'success', 3600);
+      const zipBlob = await zip.generateAsync(
+        { type: 'blob', compression: 'STORE' },
+        (meta) => {
+          setExportProgress((p) => ({
+            ...p,
+            stage: 'zipping',
+            percent: Math.round(meta.percent),
+          }));
+        },
+      );
+      setExportProgress((p) => ({
+        ...p,
+        stage: 'saving',
+        currentName: zipName,
+        percent: 0,
+      }));
+      const saveRes = await saveBlobWithProgress(zipBlob, zipName, (pct) => {
+        setExportProgress((p) => ({
+          ...p,
+          stage: 'saving',
+          percent: pct,
+        }));
+      });
+      if (!saveRes.saved) {
+        pushToast(saveRes.error || 'Failed to save .ZIP archive.', 'error');
+        return;
+      }
+      pushToast(
+        saveRes.folder
+          ? `Saved ${succeeded} photo${succeeded > 1 ? 's' : ''} ZIP to ${saveRes.folder}/${saveRes.filename}`
+          : `Exported ${succeeded} photo${succeeded > 1 ? 's' : ''} as .ZIP.`,
+        'success',
+        3600,
+      );
     } catch {
       pushToast('Failed to create .ZIP archive.', 'error');
     } finally {
@@ -1808,6 +1968,8 @@ export function App() {
         onClose={() => setCameraOpen(false)}
         onCapture={handleCameraCapture}
       />
+
+      <ActivityOverlay progress={activity} />
 
       <ExportModal progress={exportProgress} onCancel={handleCancelBatch} />
 

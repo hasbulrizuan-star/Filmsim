@@ -117,6 +117,19 @@ input[type="range"].darkroom-slider:active::-moz-range-thumb {
   transform: scale(1.16);
 }
 
+@keyframes filmsim-indeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(350%);
+  }
+}
+
+.filmsim-indeterminate {
+  animation: filmsim-indeterminate 1.25s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
