@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Camera,
   Contrast,
   Film,
@@ -85,6 +86,20 @@ interface LensOption {
 type GridMode = 'off' | 'thirds' | 'golden';
 type TimerMode = 0 | 3 | 10;
 type ProDrawer = 'none' | 'manual' | 'tone' | 'comp';
+
+interface ConflictDetail {
+  setting: string;
+  action: string;
+  reason: string;
+}
+
+interface PendingOverride {
+  title: string;
+  summary: string;
+  conflicts: ConflictDetail[];
+  confirmLabel?: string;
+  apply: () => void;
+}
 
 const ISO_STOPS = [50, 64, 100, 125, 160, 200, 320, 400, 640, 800, 1250, 1600, 2500, 3200, 6400];
 const SHUTTER_STOPS_NS = [
@@ -362,6 +377,16 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const [activeDrawer, setActiveDrawer] = useState<ProDrawer>('none');
   const [capabilities, setCapabilities] = useState<CameraCapabilities | null>(null);
   const [captureStatus, setCaptureStatus] = useState<string | null>(null);
+  const [pendingOverride, setPendingOverride] = useState<PendingOverride | null>(null);
+
+  useEffect(() => {
+    if (!pendingOverride) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setPendingOverride(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [pendingOverride]);
 
   const captureFormatRef = useRef<CaptureFormat>('jpg');
   useEffect(() => {
@@ -998,6 +1023,35 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'));
   };
 
+  const isManualAe =
+    manualSettings.mode === 'manual' &&
+    (manualSettings.iso !== null || manualSettings.exposureTimeNs !== null);
+
+  const requestOverride = (spec: PendingOverride) => {
+    setPendingOverride((cur) => cur ?? spec);
+  };
+
+  const applyFormatChange = (
+    next: CaptureFormat,
+    nextComp?: CompPhotoOptions,
+    toastSuffix?: string,
+  ) => {
+    const prevNeedsRaw = captureFormat !== 'jpg';
+    const nextNeedsRaw = next !== 'jpg';
+    if (nextComp) setCompOptions(nextComp);
+    setCaptureFormat(next);
+    if (selectedNativeSensor && prevNeedsRaw !== nextNeedsRaw) {
+      launchNativeSensor(selectedNativeSensor, nextNeedsRaw);
+    }
+    const baseMsg =
+      next === 'jpg'
+        ? 'Capture format: JPEG'
+        : next === 'raw'
+          ? 'Capture format: DNG RAW (saved to DCIM/FilmSim)'
+          : 'Capture format: RAW + JPEG (DNG archived to DCIM/FilmSim)';
+    onToast(toastSuffix ? `${baseMsg} · ${toastSuffix}` : baseMsg, 'info');
+  };
+
   const cycleFlash = () => {
     const order: FlashMode[] =
       facingMode === 'environment'
@@ -1007,6 +1061,53 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         : ['off', 'auto', 'on'];
     const idx = order.indexOf(flashMode);
     const next = order[(idx + 1) % order.length];
+
+    const isRearStrobe = facingMode === 'environment' && (next === 'auto' || next === 'on');
+    if (isRearStrobe) {
+      const conflicts: ConflictDetail[] = [];
+      if (isManualAe) {
+        conflicts.push({
+          setting: 'Manual ISO / Shutter',
+          action: 'Switch back to Auto exposure',
+          reason: 'Rear strobe flash requires auto-exposure metering to fire.',
+        });
+      }
+      if (compOptions.hdr) {
+        conflicts.push({
+          setting: 'HDR',
+          action: 'Turn OFF',
+          reason: 'Strobe flash upsets the 3-frame HDR exposure bracket.',
+        });
+      }
+      if (conflicts.length > 0) {
+        requestOverride({
+          title: `Enable Flash (${next === 'auto' ? 'Auto' : 'On'})?`,
+          summary: 'Flash conflicts with your current exposure settings. Turn them off automatically to continue:',
+          conflicts,
+          apply: () => {
+            if (isManualAe) {
+              setManualSettings((prev) => ({
+                ...prev,
+                mode: 'auto',
+                iso: null,
+                exposureTimeNs: null,
+              }));
+            }
+            if (compOptions.hdr) {
+              setCompOptions((prev) => ({ ...prev, hdr: false }));
+            }
+            setFlashMode(next);
+            const turnedOff = [
+              isManualAe ? 'Manual AE → Auto' : null,
+              compOptions.hdr ? 'HDR OFF' : null,
+            ].filter(Boolean);
+            onToast(`Flash ${next === 'auto' ? 'Auto' : 'On'} · ${turnedOff.join(', ')}`, 'info');
+          },
+        });
+        return;
+      }
+    }
+
     setFlashMode(next);
   };
 
@@ -1034,20 +1135,60 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     }
     const order: CaptureFormat[] = ['jpg', 'raw', 'raw+jpg'];
     const next = order[(order.indexOf(captureFormat) + 1) % order.length];
-    const prevNeedsRaw = captureFormat !== 'jpg';
-    const nextNeedsRaw = next !== 'jpg';
-    setCaptureFormat(next);
-    if (selectedNativeSensor && prevNeedsRaw !== nextNeedsRaw) {
-      launchNativeSensor(selectedNativeSensor, nextNeedsRaw);
+
+    if (next === 'raw' || next === 'raw+jpg') {
+      const conflicts: ConflictDetail[] = [];
+      if (compOptions.hdr) {
+        conflicts.push({
+          setting: 'HDR',
+          action: 'Turn OFF',
+          reason: 'RAW captures a single sensor frame, not a multi-exposure bracket.',
+        });
+      }
+      if (compOptions.denoise) {
+        conflicts.push({
+          setting: 'Denoise',
+          action: 'Turn OFF',
+          reason: 'RAW skips multi-frame noise merging to keep sensor data authentic.',
+        });
+      }
+      if (compOptions.antiBlur) {
+        conflicts.push({
+          setting: 'Anti-Blur',
+          action: 'Turn OFF',
+          reason: 'RAW captures a single frame instead of a 3-shot burst.',
+        });
+      }
+      if (next === 'raw' && compOptions.detail) {
+        conflicts.push({
+          setting: 'Detail',
+          action: 'Turn OFF',
+          reason: 'DNG RAW is not sharpened (use R+J to sharpen the companion JPEG).',
+        });
+      }
+
+      if (conflicts.length > 0) {
+        requestOverride({
+          title: `Switch to ${next === 'raw' ? 'RAW' : 'RAW + JPG'}?`,
+          summary: 'Single-frame RAW conflicts with active computational processing. Turn these off automatically to continue:',
+          conflicts,
+          apply: () => {
+            const nextComp: CompPhotoOptions = {
+              ...compOptions,
+              hdr: false,
+              denoise: false,
+              antiBlur: false,
+              detail: next === 'raw' ? false : compOptions.detail,
+            };
+            const turnedOff = conflicts.map((c) => `${c.setting} OFF`).join(', ');
+            applyFormatChange(next, nextComp, turnedOff);
+          },
+        });
+        return;
+      }
     }
-    onToast(
-      next === 'jpg'
-        ? 'Capture format: JPEG'
-        : next === 'raw'
-          ? 'Capture format: DNG RAW (saved to DCIM/FilmSim)'
-          : 'Capture format: RAW + JPEG (DNG archived to DCIM/FilmSim)',
-      'info',
-    );
+
+    applyFormatChange(next);
   };
 
   const toggleDrawer = (drawer: ProDrawer) => {
@@ -1056,6 +1197,95 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   };
 
   const updateManual = (patch: Partial<ManualCameraSettings>) => {
+    const nextIso = 'iso' in patch ? patch.iso ?? null : manualSettings.iso;
+    const nextExp =
+      'exposureTimeNs' in patch ? patch.exposureTimeNs ?? null : manualSettings.exposureTimeNs;
+    const willBeManualAe =
+      ('mode' in patch ? patch.mode : manualSettings.mode) === 'manual' &&
+      (nextIso !== null || nextExp !== null);
+
+    // Case 1: Entering Manual ISO/Shutter while EV Comp or rear Flash is active
+    if (!isManualAe && willBeManualAe) {
+      const conflicts: ConflictDetail[] = [];
+      if (manualSettings.evComp !== 0) {
+        conflicts.push({
+          setting: `EV Comp (${manualSettings.evComp > 0 ? `+${manualSettings.evComp.toFixed(1)}` : manualSettings.evComp.toFixed(1)})`,
+          action: 'Reset to 0.0',
+          reason: 'EV compensation only applies in Auto exposure mode.',
+        });
+      }
+      if (facingMode === 'environment' && (flashMode === 'on' || flashMode === 'auto')) {
+        conflicts.push({
+          setting: `Flash (${flashMode === 'auto' ? 'Auto' : 'On'})`,
+          action: 'Turn OFF',
+          reason: 'Rear strobe flash requires Auto exposure metering.',
+        });
+      }
+      if (conflicts.length > 0) {
+        requestOverride({
+          title: 'Switch to Manual Exposure?',
+          summary: 'Manual ISO/Shutter overrides auto-exposure controls. Turn off conflicting settings to continue:',
+          conflicts,
+          apply: () => {
+            setManualSettings((prev) => ({
+              ...prev,
+              ...patch,
+              mode: 'manual',
+              evComp: 0,
+            }));
+            if (facingMode === 'environment' && (flashMode === 'on' || flashMode === 'auto')) {
+              setFlashMode('off');
+            }
+            onToast(`Manual exposure enabled · ${conflicts.map((c) => c.setting.split(' (')[0] + ' OFF').join(', ')}`, 'info');
+          },
+        });
+        return;
+      }
+    }
+
+    // Case 2: Adjusting EV Comp to non-zero while Manual ISO/Shutter is active
+    if ('evComp' in patch && patch.evComp !== 0 && isManualAe) {
+      const activeParts = [
+        manualSettings.iso !== null ? `ISO ${manualSettings.iso}` : null,
+        manualSettings.exposureTimeNs !== null ? formatShutterNs(manualSettings.exposureTimeNs) : null,
+      ]
+        .filter(Boolean)
+        .join(' / ');
+      requestOverride({
+        title: 'Use EV Compensation?',
+        summary: 'EV Comp only works in Auto exposure mode. Reset manual exposure settings to continue:',
+        conflicts: [
+          {
+            setting: `Manual Exposure (${activeParts})`,
+            action: 'Switch back to Auto',
+            reason: 'Locked ISO/Shutter ignores EV compensation.',
+          },
+        ],
+        apply: () => {
+          setManualSettings((prev) => ({
+            ...prev,
+            mode: 'auto',
+            iso: null,
+            exposureTimeNs: null,
+            evComp: patch.evComp ?? 0,
+          }));
+          onToast('Switched to Auto exposure for EV Comp', 'info');
+        },
+      });
+      return;
+    }
+
+    // Case 3: Automatically exit manual mode label when both ISO and Shutter are returned to Auto
+    if (
+      ('iso' in patch || 'exposureTimeNs' in patch) &&
+      nextIso === null &&
+      nextExp === null &&
+      !('mode' in patch)
+    ) {
+      setManualSettings((prev) => ({ ...prev, ...patch, mode: 'auto' }));
+      return;
+    }
+
     setManualSettings((prev) => ({ ...prev, ...patch }));
   };
 
@@ -1068,7 +1298,134 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   };
 
   const toggleComp = (key: keyof CompPhotoOptions) => {
-    setCompOptions((prev) => ({ ...prev, [key]: !prev[key] }));
+    const turningOn = !compOptions[key];
+    if (!turningOn) {
+      setCompOptions((prev) => ({ ...prev, [key]: false }));
+      return;
+    }
+
+    const conflicts: ConflictDetail[] = [];
+    const labelMap: Record<keyof CompPhotoOptions, string> = {
+      stabilize: 'Stabilize',
+      antiBlur: 'Anti-Blur',
+      denoise: 'Denoise',
+      hdr: 'HDR',
+      detail: 'Detail',
+    };
+
+    if (key === 'hdr') {
+      if (captureFormat !== 'jpg') {
+        conflicts.push({
+          setting: `Format (${captureFormat === 'raw+jpg' ? 'R+J' : 'RAW'})`,
+          action: 'Switch to JPG',
+          reason: 'HDR merges a 3-exposure JPEG bracket.',
+        });
+      }
+      if (compOptions.denoise) {
+        conflicts.push({
+          setting: 'Denoise',
+          action: 'Turn OFF',
+          reason: 'Only one multi-frame burst runs per shot.',
+        });
+      }
+      if (compOptions.antiBlur) {
+        conflicts.push({
+          setting: 'Anti-Blur',
+          action: 'Turn OFF',
+          reason: 'Only one multi-frame burst runs per shot.',
+        });
+      }
+      if (facingMode === 'environment' && (flashMode === 'on' || flashMode === 'auto')) {
+        conflicts.push({
+          setting: `Flash (${flashMode === 'auto' ? 'Auto' : 'On'})`,
+          action: 'Turn OFF',
+          reason: 'Rear flash disrupts bracketed HDR exposures.',
+        });
+      }
+    } else if (key === 'denoise') {
+      if (captureFormat !== 'jpg') {
+        conflicts.push({
+          setting: `Format (${captureFormat === 'raw+jpg' ? 'R+J' : 'RAW'})`,
+          action: 'Switch to JPG',
+          reason: 'Multi-frame Denoise merges JPEG frames.',
+        });
+      }
+      if (compOptions.hdr) {
+        conflicts.push({
+          setting: 'HDR',
+          action: 'Turn OFF',
+          reason: 'Only one multi-frame burst runs per shot.',
+        });
+      }
+      if (compOptions.antiBlur) {
+        conflicts.push({
+          setting: 'Anti-Blur',
+          action: 'Turn OFF',
+          reason: 'Only one multi-frame burst runs per shot.',
+        });
+      }
+    } else if (key === 'antiBlur') {
+      if (captureFormat !== 'jpg') {
+        conflicts.push({
+          setting: `Format (${captureFormat === 'raw+jpg' ? 'R+J' : 'RAW'})`,
+          action: 'Switch to JPG',
+          reason: 'Anti-Blur selects the sharpest frame from a JPEG burst.',
+        });
+      }
+      if (compOptions.hdr) {
+        conflicts.push({
+          setting: 'HDR',
+          action: 'Turn OFF',
+          reason: 'Only one multi-frame burst runs per shot.',
+        });
+      }
+      if (compOptions.denoise) {
+        conflicts.push({
+          setting: 'Denoise',
+          action: 'Turn OFF',
+          reason: 'Only one multi-frame burst runs per shot.',
+        });
+      }
+    } else if (key === 'detail' && captureFormat === 'raw') {
+      conflicts.push({
+        setting: 'Format (RAW)',
+        action: 'Switch to R+J (RAW + JPG)',
+        reason: 'Detail sharpening cannot modify a pure DNG; R+J applies it to the JPEG copy.',
+      });
+    }
+
+    if (conflicts.length > 0) {
+      requestOverride({
+        title: `Turn on ${labelMap[key]}?`,
+        summary: `${labelMap[key]} conflicts with active settings. Automatically turn them off / switch to continue:`,
+        conflicts,
+        apply: () => {
+          const nextComp: CompPhotoOptions = {
+            ...compOptions,
+            [key]: true,
+            ...(key === 'hdr' ? { denoise: false, antiBlur: false } : {}),
+            ...(key === 'denoise' ? { hdr: false, antiBlur: false } : {}),
+            ...(key === 'antiBlur' ? { hdr: false, denoise: false } : {}),
+          };
+          setCompOptions(nextComp);
+
+          if ((key === 'hdr' || key === 'denoise' || key === 'antiBlur') && captureFormat !== 'jpg') {
+            applyFormatChange('jpg', nextComp);
+          } else if (key === 'detail' && captureFormat === 'raw') {
+            applyFormatChange('raw+jpg', nextComp);
+          }
+
+          if (key === 'hdr' && facingMode === 'environment' && (flashMode === 'on' || flashMode === 'auto')) {
+            setFlashMode('off');
+          }
+
+          onToast(`${labelMap[key]} ON · ${conflicts.map((c) => c.setting.split(' (')[0] + ' updated').join(', ')}`, 'info');
+        },
+      });
+      return;
+    }
+
+    setCompOptions((prev) => ({ ...prev, [key]: true }));
   };
 
   const measureIsDark = (): boolean => {
@@ -1092,31 +1449,60 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   };
 
   const handleTapFocus = async (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!ready || error) return;
+    if (!ready || error || pendingOverride) return;
     const rect = e.currentTarget.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const y = e.clientY - rect.top;
-    setFocusRing({ x, y, key: Date.now() });
-    window.setTimeout(() => setFocusRing((cur) => (cur && Date.now() - cur.key >= 900 ? null : cur)), 950);
+    const normX = x / Math.max(1, rect.width);
+    const normY = y / Math.max(1, rect.height);
 
-    if (useNativeLive && hasNativeLivePreviewBridge()) {
-      focusNativePreviewAt(x / Math.max(1, rect.width), y / Math.max(1, rect.height));
+    const runFocus = async () => {
+      setFocusRing({ x, y, key: Date.now() });
+      window.setTimeout(() => setFocusRing((cur) => (cur && Date.now() - cur.key >= 900 ? null : cur)), 950);
+
+      if (useNativeLive && hasNativeLivePreviewBridge()) {
+        focusNativePreviewAt(normX, normY);
+        return;
+      }
+
+      const track = activeTrackRef.current;
+      if (track && typeof track.applyConstraints === 'function') {
+        try {
+          await track.applyConstraints({
+            advanced: [{
+              focusMode: 'single-shot',
+              pointsOfInterest: [{ x: normX, y: normY }],
+            } as unknown as MediaTrackConstraintSet],
+          });
+        } catch {
+          // Unsupported on some browsers/WebViews
+        }
+      }
+    };
+
+    if (manualSettings.focusDistance !== null) {
+      requestOverride({
+        title: 'Switch back to Autofocus?',
+        summary: 'Tap-to-focus conflicts with Manual Focus. Turn off Manual Focus to focus here:',
+        conflicts: [
+          {
+            setting: `Manual Focus (${manualSettings.focusDistance <= 0.1 ? '∞' : `${manualSettings.focusDistance.toFixed(1)}D`})`,
+            action: 'Switch to AF',
+            reason: 'Manual focus locks lens distance and ignores tap-to-focus.',
+          },
+        ],
+        apply: () => {
+          setManualSettings((prev) => ({ ...prev, focusDistance: null }));
+          onToast('Autofocus (AF) re-enabled', 'info');
+          window.setTimeout(() => {
+            runFocus();
+          }, 60);
+        },
+      });
       return;
     }
 
-    const track = activeTrackRef.current;
-    if (track && typeof track.applyConstraints === 'function') {
-      try {
-        await track.applyConstraints({
-          advanced: [{
-            focusMode: 'single-shot',
-            pointsOfInterest: [{ x: x / rect.width, y: y / rect.height }],
-          } as unknown as MediaTrackConstraintSet],
-        });
-      } catch {
-        // Unsupported on some browsers/WebViews
-      }
-    }
+    await runFocus();
   };
 
   const executeCapture = useCallback(async () => {
@@ -1976,9 +2362,15 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                       {/* EV Compensation */}
                       <div className="space-y-1">
                         <div className="flex justify-between font-mono text-[11px]">
-                          <span className="text-[#a1a1aa]">EV Comp</span>
+                          <span className="text-[#a1a1aa]">
+                            EV Comp{isManualAe ? ' (Auto AE)' : ''}
+                          </span>
                           <span className="text-white tabular-nums">
-                            {manualSettings.evComp > 0 ? `+${manualSettings.evComp.toFixed(1)}` : manualSettings.evComp.toFixed(1)}
+                            {isManualAe
+                              ? 'Off'
+                              : manualSettings.evComp > 0
+                                ? `+${manualSettings.evComp.toFixed(1)}`
+                                : manualSettings.evComp.toFixed(1)}
                           </span>
                         </div>
                         <input
@@ -1988,8 +2380,13 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                           step={0.3}
                           value={manualSettings.evComp}
                           onChange={(e) => updateManual({ evComp: Number(e.target.value) })}
-                          className="w-full accent-[#e85d2a]"
+                          className={`w-full accent-[#e85d2a] ${isManualAe ? 'opacity-50' : ''}`}
                         />
+                        {isManualAe && (
+                          <p className="text-[10px] text-[#f6b73c]/90">
+                            Manual ISO/Shutter turns off EV Comp &amp; rear auto strobe flash.
+                          </p>
+                        )}
                       </div>
 
                       {/* Manual Focus (when lens supports focus distance) */}
@@ -2161,6 +2558,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                     <div className="space-y-1.5">
                       {COMP_ITEMS.map((item) => {
                         const on = compOptions[item.key];
+                        const isBurst = item.key === 'hdr' || item.key === 'denoise' || item.key === 'antiBlur';
                         return (
                           <button
                             key={item.key}
@@ -2174,7 +2572,14 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                             }`}
                           >
                             <div className="min-w-0">
-                              <span className="font-medium block">{item.label}</span>
+                              <span className="font-medium block">
+                                {item.label}
+                                {isBurst && (
+                                  <span className="ml-1.5 text-[9px] font-mono text-[#a1a1aa] uppercase">
+                                    Burst
+                                  </span>
+                                )}
+                              </span>
                               <span className="text-[10px] text-[#a1a1aa] block truncate">
                                 {item.desc}
                               </span>
@@ -2190,6 +2595,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                         );
                       })}
                     </div>
+                    <p className="text-[10px] text-[#8a8a93]">
+                      Only one burst mode (HDR, Denoise, or Anti-Blur) runs per shot, and bursts require JPG mode.
+                    </p>
                   </div>
                 )}
 
@@ -2291,6 +2699,74 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           className="fixed inset-0 z-50 bg-[#fff8eb] pointer-events-none"
           aria-hidden="true"
         />
+      )}
+
+      {/* Conflicting Settings Confirmation Prompt */}
+      {pendingOverride && (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            if (e.target === e.currentTarget) setPendingOverride(null);
+          }}
+        >
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="filmsim-conflict-title"
+            className="w-full max-w-sm rounded-2xl bg-[#141417] border border-white/15 shadow-2xl p-4 space-y-3.5 text-[#f4f4f5]"
+            onPointerDown={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-2.5">
+              <div className="w-9 h-9 rounded-xl bg-[#f6b73c]/15 border border-[#f6b73c]/35 flex items-center justify-center shrink-0 text-[#f6b73c]">
+                <AlertTriangle className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <h2 id="filmsim-conflict-title" className="text-sm font-semibold tracking-tight">
+                  {pendingOverride.title}
+                </h2>
+                <p className="text-xs text-[#a1a1aa] leading-relaxed mt-0.5">
+                  {pendingOverride.summary}
+                </p>
+              </div>
+            </div>
+
+            <div className="space-y-1.5 rounded-xl bg-black/45 border border-white/[0.08] p-2.5">
+              {pendingOverride.conflicts.map((c, idx) => (
+                <div key={`${c.setting}-${idx}`} className="text-xs space-y-0.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium text-white truncate">{c.setting}</span>
+                    <span className="shrink-0 font-mono text-[10px] font-semibold text-[#f6b73c]">
+                      {c.action}
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-[#8a8a93] leading-snug">{c.reason}</p>
+                </div>
+              ))}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-0.5">
+              <button
+                type="button"
+                onClick={() => setPendingOverride(null)}
+                className="min-h-[42px] px-3 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-xs font-medium text-[#e4e4e7] transition-colors"
+              >
+                Keep current
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const action = pendingOverride.apply;
+                  setPendingOverride(null);
+                  action();
+                }}
+                className="min-h-[42px] px-3 rounded-xl bg-[#e85d2a] hover:bg-[#f06d3d] text-xs font-semibold text-white transition-colors"
+              >
+                {pendingOverride.confirmLabel || 'Override & turn off'}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Bottom Shutter Dock */}
