@@ -13,16 +13,24 @@ import {
   ZapOff,
 } from 'lucide-react';
 import {
+  captureNativeLiveStill,
   captureNativeSensorPhoto,
   FlashMode,
+  focusNativePreviewAt,
   getNativeCameraSensors,
   hasNativeCameraBridge,
   hasNativeCameraPermission,
+  hasNativeLivePreviewBridge,
+  isNativeSceneDark,
   NativeCameraSensor,
+  NativeCameraStateEvent,
   openNativeAppSettings,
   requestNativeCameraPermission,
+  setNativePreviewTorch,
   setNativeScreenFlashBrightness,
   setNativeTorch,
+  startNativeCameraPreview,
+  stopNativeCameraPreview,
 } from '../engine/nativeCamera';
 import { FILM_PROFILES } from '../engine/profiles';
 import { FilmProfileId, PhotoItem } from '../engine/types';
@@ -236,7 +244,10 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const [switchingLabel, setSwitchingLabel] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [needsPermission, setNeedsPermission] = useState(false);
+  const [useNativeLive, setUseNativeLive] = useState(false);
+  const [activeNativeInfo, setActiveNativeInfo] = useState<NativeCameraStateEvent | null>(null);
   const attemptIdRef = useRef(0);
+  const nativeTimeoutRef = useRef<number | null>(null);
 
   const [flashMode, setFlashMode] = useState<FlashMode>('off');
   const [screenFlashBurst, setScreenFlashBurst] = useState(false);
@@ -261,9 +272,19 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     setCountdown(null);
   }, []);
 
+  const clearNativeTimeout = useCallback(() => {
+    if (nativeTimeoutRef.current !== null) {
+      window.clearTimeout(nativeTimeoutRef.current);
+      nativeTimeoutRef.current = null;
+    }
+  }, []);
+
   const disableTorch = useCallback(async () => {
     if (!rearTorchActiveRef.current) return;
     rearTorchActiveRef.current = false;
+    if (hasNativeLivePreviewBridge()) {
+      setNativePreviewTorch(false);
+    }
     if (hasNativeCameraBridge()) {
       setNativeTorch(torchCameraIdRef.current, false);
     }
@@ -285,6 +306,13 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       const targetId = camId || torchCameraIdRef.current || '0';
       torchCameraIdRef.current = targetId;
 
+      if (hasNativeLivePreviewBridge() && useNativeLive) {
+        const ok = setNativePreviewTorch(true);
+        if (ok) {
+          rearTorchActiveRef.current = true;
+          return true;
+        }
+      }
       if (hasNativeCameraBridge()) {
         const ok = setNativeTorch(targetId, true);
         if (ok) {
@@ -306,18 +334,24 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       }
       return false;
     },
-    [facingMode],
+    [facingMode, useNativeLive],
   );
+
+  const setHtmlNativeClass = useCallback((on: boolean) => {
+    if (typeof document === 'undefined') return;
+    document.documentElement.classList.toggle('filmsim-native-cam-active', on);
+  }, []);
 
   const stopStream = useCallback(() => {
     clearCountdown();
+    clearNativeTimeout();
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
     }
     activeTrackRef.current = null;
     setReady(false);
-  }, [clearCountdown]);
+  }, [clearCountdown, clearNativeTimeout]);
 
   const inspectTrackCapabilities = useCallback(
     (stream: MediaStream, facing: 'environment' | 'user', deviceId: string) => {
@@ -410,6 +444,42 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     return true;
   }, []);
 
+  const launchNativeSensor = useCallback(
+    (sensor: NativeCameraSensor) => {
+      clearNativeTimeout();
+      setError(null);
+      setNeedsPermission(false);
+      setReady(false);
+      setUseNativeLive(true);
+      setHtmlNativeClass(true);
+      setSelectedNativeSensor(sensor);
+      const lensId = `native-${sensor.cameraId}-${sensor.physicalId ?? 'log'}-${sensor.equiv35mm}`;
+      setActiveLensId(lensId);
+      setActiveMmLabel(`${sensor.equiv35mm}mm`);
+      setSwitchingLabel(`Opening ${sensor.equiv35mm}mm…`);
+
+      const started = startNativeCameraPreview(sensor);
+      if (!started) {
+        setUseNativeLive(false);
+        setHtmlNativeClass(false);
+        setError('Could not start native Camera2 preview.');
+        setSwitchingLabel(null);
+        return;
+      }
+
+      nativeTimeoutRef.current = window.setTimeout(() => {
+        setReady((cur) => {
+          if (!cur) {
+            setError(`Camera ${sensor.equiv35mm}mm took too long to open. Tap Retry or try another lens.`);
+            setSwitchingLabel(null);
+          }
+          return cur;
+        });
+      }, 10000);
+    },
+    [clearNativeTimeout, setHtmlNativeClass],
+  );
+
   const startCamera = useCallback(
     async (mode: 'environment' | 'user', preferredDeviceId?: string, mmHint?: string) => {
       const attemptId = ++attemptIdRef.current;
@@ -420,10 +490,11 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       setSwitchingLabel(mmHint ? `Switching to ${mmHint}…` : 'Opening camera…');
       setPreviewCropScale(1);
 
-      // Inside Android APK: verify runtime CAMERA permission BEFORE calling getUserMedia()
-      // so WebView never deadlocks waiting on a racing Android permission dialog.
+      // Inside Android APK: verify runtime CAMERA permission BEFORE starting camera
       const nativePerm = hasNativeCameraPermission();
       if (nativePerm === false) {
+        setUseNativeLive(false);
+        setHtmlNativeClass(false);
         setNeedsPermission(true);
         setError('Allow camera permission to start the live viewfinder, or open photos from your gallery.');
         setSwitchingLabel(null);
@@ -438,6 +509,21 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           ?? native.find((s) => s.facing === 'environment');
         if (rearMain) torchCameraIdRef.current = rearMain.cameraId;
       }
+
+      // ANDROID APK PRIMARY PATH: Real native Camera2 live TextureView preview!
+      // Directly opens ultrawide, wide, telephoto, periscope & front hardware sensors with ZERO digital crop.
+      if (hasNativeLivePreviewBridge() && !preferredDeviceId) {
+        const sideNative = native.filter((s) => s.facing === mode);
+        const targetSensor =
+          sideNative.find((s) => s.role === 'wide') ?? sideNative[0] ?? null;
+        if (targetSensor) {
+          launchNativeSensor(targetSensor);
+          return;
+        }
+      }
+
+      setUseNativeLive(false);
+      setHtmlNativeClass(false);
 
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         setError('Live camera preview is unavailable in this browser. Open your gallery or system camera below.');
@@ -578,8 +664,40 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         }
       }
     },
-    [stopStream, disableTorch, inspectTrackCapabilities, attachAndPlayStream],
+    [stopStream, disableTorch, inspectTrackCapabilities, attachAndPlayStream, launchNativeSensor, setHtmlNativeClass],
   );
+
+  // Listen for native Camera2 live preview state events
+  useEffect(() => {
+    if (!active) return;
+    window.__filmsimNativeCameraState = (ev: NativeCameraStateEvent) => {
+      setActiveNativeInfo(ev);
+      if (ev.state === 'opening') {
+        setReady(false);
+        setError(null);
+        if (ev.equiv35mm) {
+          setSwitchingLabel(`Opening ${ev.equiv35mm}mm…`);
+        }
+      } else if (ev.state === 'streaming') {
+        clearNativeTimeout();
+        setError(null);
+        setNeedsPermission(false);
+        setReady(true);
+        setSwitchingLabel(null);
+        if (ev.equiv35mm) setActiveMmLabel(`${ev.equiv35mm}mm`);
+      } else if (ev.state === 'error') {
+        clearNativeTimeout();
+        setReady(false);
+        setSwitchingLabel(null);
+        setError(ev.error || 'Could not open camera lens. Try another lens or tap Retry.');
+      }
+    };
+    return () => {
+      if (window.__filmsimNativeCameraState) {
+        delete window.__filmsimNativeCameraState;
+      }
+    };
+  }, [active, clearNativeTimeout]);
 
   // Listen for native Android permission dialog results & app-settings returns
   useEffect(() => {
@@ -611,14 +729,24 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       disableTorch();
       setNativeScreenFlashBrightness(false);
       stopStream();
+      if (hasNativeLivePreviewBridge()) {
+        stopNativeCameraPreview();
+      }
+      setUseNativeLive(false);
+      setHtmlNativeClass(false);
     }
     return () => {
       attemptIdRef.current += 1;
       disableTorch();
       setNativeScreenFlashBrightness(false);
       stopStream();
+      if (hasNativeLivePreviewBridge()) {
+        stopNativeCameraPreview();
+      }
+      setUseNativeLive(false);
+      setHtmlNativeClass(false);
     };
-  }, [active, facingMode, startCamera, stopStream, disableTorch]);
+  }, [active, facingMode, startCamera, stopStream, disableTorch, setHtmlNativeClass]);
 
   // Keep torch synced when user selects Torch mode on rear camera
   useEffect(() => {
@@ -634,15 +762,26 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const visibleLenses = useMemo((): LensOption[] => {
     const sideNative = nativeSensors.filter((s) => s.facing === facingMode);
     if (sideNative.length >= 2) {
-      return sideNative.map((s) => ({
-        id: `native-${s.cameraId}-${s.physicalId ?? 'log'}-${s.equiv35mm}`,
-        deviceId: activeDeviceId,
-        facing: s.facing,
-        focalMm: s.equiv35mm,
-        mmLabel: `${s.equiv35mm}mm`,
-        rawLabel: `${s.role} · ${s.equiv35mm}mm (${s.focalMm.toFixed(2)}mm actual)`,
-        nativeSensor: s,
-      }));
+      return sideNative.map((s) => {
+        const modeTag =
+          s.mode === 'direct'
+            ? 'Direct sensor'
+            : s.mode === 'physical'
+              ? 'Physical sensor'
+              : s.mode === 'zoom'
+                ? 'Optical zoom'
+                : 'Logical sensor';
+        const mpTag = s.maxMp ? ` · ${s.maxMp}MP` : '';
+        return {
+          id: `native-${s.cameraId}-${s.physicalId ?? 'log'}-${s.equiv35mm}`,
+          deviceId: activeDeviceId,
+          facing: s.facing,
+          focalMm: s.equiv35mm,
+          mmLabel: `${s.equiv35mm}mm`,
+          rawLabel: `${s.role} · ${s.equiv35mm}mm (${modeTag}${mpTag})`,
+          nativeSensor: s,
+        };
+      });
     }
     const physicalWeb = webLenses.filter((l) => l.facing === facingMode);
     if (physicalWeb.length >= 2) return physicalWeb;
@@ -667,9 +806,15 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     setActiveLensId(lens.id);
     setActiveMmLabel(lens.mmLabel);
 
-    // 1. Native Android Camera2 physical sensor (ultrawide / main / tele / periscope!)
+    // 1. Native Android Camera2 physical sensor (REAL live ultrawide / main / tele / periscope feed!)
     if (lens.nativeSensor) {
       const sensor = lens.nativeSensor;
+      if (hasNativeLivePreviewBridge() && useNativeLive) {
+        setPreviewCropScale(1);
+        launchNativeSensor(sensor);
+        return;
+      }
+
       setSelectedNativeSensor(sensor);
       const sideNative = nativeSensors.filter((s) => s.facing === facingMode);
       const base = sideNative.find((s) => s.role === 'wide') ?? sideNative[0];
@@ -785,6 +930,11 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     setFocusRing({ x, y, key: Date.now() });
     window.setTimeout(() => setFocusRing((cur) => (cur && Date.now() - cur.key >= 900 ? null : cur)), 950);
 
+    if (useNativeLive && hasNativeLivePreviewBridge()) {
+      focusNativePreviewAt(x / Math.max(1, rect.width), y / Math.max(1, rect.height));
+      return;
+    }
+
     const track = activeTrackRef.current;
     if (track && typeof track.applyConstraints === 'function') {
       try {
@@ -805,10 +955,50 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     setIsCapturing(true);
 
     try {
+      const isDark = useNativeLive ? isNativeSceneDark() : measureIsDark();
       const shouldFireFlash =
-        flashMode === 'on' || (flashMode === 'auto' && measureIsDark());
+        flashMode === 'on' || (flashMode === 'auto' && isDark);
 
-      // Case A: Android APK capturing a specific physical Camera2 sensor (ultrawide / tele / periscope!)
+      // Case 0: Real native Camera2 live preview still capture (instant, full sensor resolution, true lens!)
+      if (useNativeLive && hasNativeLivePreviewBridge()) {
+        let usedScreenFlash = false;
+        if (facingMode === 'user' && shouldFireFlash) {
+          usedScreenFlash = true;
+          setNativeScreenFlashBrightness(true);
+          setScreenFlashBurst(true);
+          await new Promise((r) => setTimeout(r, 220));
+        }
+
+        setShutterBlink(true);
+        window.setTimeout(() => setShutterBlink(false), 140);
+
+        try {
+          const nativeFlash: 'off' | 'auto' | 'on' =
+            facingMode === 'user' || flashMode === 'torch'
+              ? 'off'
+              : flashMode === 'on'
+                ? 'on'
+                : flashMode === 'auto'
+                  ? 'auto'
+                  : 'off';
+          const file = await captureNativeLiveStill(nativeFlash, activeMmLabel);
+          onCapture(file, selectedProfileId);
+          onToast(`Captured ${activeMmLabel}`, 'success');
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'Capture failed';
+          onToast(msg, 'error');
+        } finally {
+          if (usedScreenFlash) {
+            window.setTimeout(() => {
+              setScreenFlashBurst(false);
+              setNativeScreenFlashBrightness(false);
+            }, 120);
+          }
+        }
+        return;
+      }
+
+      // Case A: Android APK capturing a specific physical Camera2 sensor (legacy WebView fallback)
       const sideNative = nativeSensors.filter((s) => s.facing === facingMode);
       const needsNativeSensor =
         hasNativeCameraBridge() &&
@@ -925,6 +1115,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     activeMmLabel,
     selectedProfileId,
     previewCropScale,
+    useNativeLive,
     disableTorch,
     enableTorch,
     stopStream,
@@ -983,12 +1174,24 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           : 'On';
 
   const isUltrawideHint =
+    !useNativeLive &&
     Boolean(selectedNativeSensor) &&
     selectedNativeSensor!.role === 'ultrawide' &&
     (!webZoomRange || webZoomRange.min > 0.85);
 
+  const activeModeLabel =
+    useNativeLive && activeNativeInfo?.state === 'streaming'
+      ? activeNativeInfo.mode === 'zoom'
+        ? `${activeMmLabel} · HAL`
+        : activeMmLabel
+      : activeMmLabel;
+
   return (
-    <div className="h-[100dvh] w-full bg-[#050506] flex flex-col relative overflow-hidden select-none">
+    <div
+      className={`h-[100dvh] w-full flex flex-col relative overflow-hidden select-none ${
+        useNativeLive ? 'bg-transparent' : 'bg-[#050506]'
+      }`}
+    >
       {/* Top Camera HUD Bar */}
       <header className="relative z-30 shrink-0 pt-safe px-3 sm:px-5 h-14 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/45 to-transparent">
         <div className="flex items-center gap-1">
@@ -1038,7 +1241,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         </div>
 
         <span className="font-mono text-xs text-white/90 tabular-nums tracking-tight whitespace-nowrap">
-          {activeMmLabel}
+          {activeModeLabel}
         </span>
 
         <div className="flex items-center gap-1">
@@ -1083,7 +1286,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
 
       {/* Main Live Viewfinder Canvas */}
       <div
-        className="flex-1 min-h-0 relative flex items-center justify-center bg-[#050506] overflow-hidden"
+        className={`flex-1 min-h-0 relative flex items-center justify-center overflow-hidden ${
+          useNativeLive ? 'bg-transparent' : 'bg-[#050506]'
+        }`}
         onPointerDown={handleTapFocus}
       >
         {error ? (
@@ -1176,24 +1381,26 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           </div>
         ) : (
           <>
-            <video
-              ref={videoRef}
-              playsInline
-              muted
-              autoPlay
-              onLoadedMetadata={() => {
-                videoRef.current?.play().catch(() => {});
-              }}
-              onPlaying={() => {
-                setReady(true);
-                setSwitchingLabel(null);
-              }}
-              className="w-full h-full object-cover transition-transform duration-200"
-              style={{
-                filter: LIVE_PROFILE_FILTERS[selectedProfileId],
-                transform: `${facingMode === 'user' ? 'scaleX(-1) ' : ''}scale(${previewCropScale})`,
-              }}
-            />
+            {!useNativeLive && (
+              <video
+                ref={videoRef}
+                playsInline
+                muted
+                autoPlay
+                onLoadedMetadata={() => {
+                  videoRef.current?.play().catch(() => {});
+                }}
+                onPlaying={() => {
+                  setReady(true);
+                  setSwitchingLabel(null);
+                }}
+                className="w-full h-full object-cover transition-transform duration-200"
+                style={{
+                  filter: LIVE_PROFILE_FILTERS[selectedProfileId],
+                  transform: `${facingMode === 'user' ? 'scaleX(-1) ' : ''}scale(${previewCropScale})`,
+                }}
+              />
+            )}
 
             {!ready && (
               <ApertureLoader

@@ -181,6 +181,12 @@ input[type="range"].darkroom-slider:active::-moz-range-thumb {
   animation: filmsim-focus-pop 0.95s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+html.filmsim-native-cam-active,
+html.filmsim-native-cam-active body,
+html.filmsim-native-cam-active #root {
+  background-color: transparent !important;
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
