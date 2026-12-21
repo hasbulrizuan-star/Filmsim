@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import JSZip from 'jszip';
 import {
   AlertTriangle,
   Camera,
@@ -1189,13 +1188,15 @@ export function App() {
       cancelled: false,
     });
 
-    const zip = new JSZip();
     const usedNames = new Set<string>();
     let succeeded = 0;
+    let savedFolder: string | undefined;
 
     for (let i = 0; i < queue.length; i++) {
       if (cancelBatchRef.current) break;
       const item = queue[i];
+      const basePct = (i / queue.length) * 100;
+      const slicePct = 100 / queue.length;
 
       setExportProgress({
         active: true,
@@ -1203,7 +1204,7 @@ export function App() {
         total: queue.length,
         currentName: item.name,
         stage: 'rendering',
-        percent: Math.round((i / queue.length) * 100),
+        percent: Math.round(basePct),
         cancelled: false,
       });
 
@@ -1224,6 +1225,7 @@ export function App() {
         const blob = await renderSinglePhotoBlob(item, (stageLabel) => {
           setExportProgress((p) => ({
             ...p,
+            stage: 'rendering',
             currentName: `${item.name} · ${stageLabel}`,
           }));
         });
@@ -1235,7 +1237,27 @@ export function App() {
           counter++;
         }
         usedNames.add(name);
-        zip.file(name, blob);
+
+        setExportProgress((p) => ({
+          ...p,
+          stage: 'saving',
+          currentName: name,
+          percent: Math.round(basePct + slicePct * 0.5),
+        }));
+
+        const saveRes = await saveBlobWithProgress(blob, name, (pct) => {
+          setExportProgress((p) => ({
+            ...p,
+            stage: 'saving',
+            currentName: name,
+            percent: Math.round(basePct + slicePct * (0.5 + (pct / 100) * 0.5)),
+          }));
+        });
+        if (!saveRes.saved) {
+          throw new Error(saveRes.error || 'Could not save image.');
+        }
+        if (saveRes.folder) savedFolder = saveRes.folder;
+
         succeeded++;
         setPhotos((prev) =>
           prev.map((p) => (p.id === item.id ? { ...p, status: 'done' } : p)),
@@ -1244,6 +1266,11 @@ export function App() {
           ...p,
           percent: Math.round(((i + 1) / queue.length) * 100),
         }));
+
+        // Small yield on web browsers so rapid sequential downloads don't get dropped
+        if (!hasAndroidNativeSave() && i < queue.length - 1) {
+          await new Promise((r) => setTimeout(r, 120));
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : 'Export error';
         setPhotos((prev) =>
@@ -1254,66 +1281,25 @@ export function App() {
       }
     }
 
+    setExportProgress((p) => ({ ...p, active: false, cancelled: cancelBatchRef.current }));
+
     if (cancelBatchRef.current) {
-      setExportProgress((p) => ({ ...p, active: false, cancelled: true }));
-      pushToast(`Batch export cancelled (${succeeded} processed).`, 'warning');
+      pushToast(`Batch export cancelled (${succeeded} saved).`, 'warning');
       return;
     }
 
     if (succeeded === 0) {
-      setExportProgress((p) => ({ ...p, active: false }));
       pushToast('No photos could be exported.', 'error');
       return;
     }
 
-    const stamp = new Date().toISOString().slice(0, 10);
-    const zipName = `FilmSim_${stamp}_${succeeded}photos.zip`;
-    setExportProgress((p) => ({
-      ...p,
-      stage: 'zipping',
-      currentName: zipName,
-      percent: 0,
-    }));
-    try {
-      const zipBlob = await zip.generateAsync(
-        { type: 'blob', compression: 'STORE' },
-        (meta) => {
-          setExportProgress((p) => ({
-            ...p,
-            stage: 'zipping',
-            percent: Math.round(meta.percent),
-          }));
-        },
-      );
-      setExportProgress((p) => ({
-        ...p,
-        stage: 'saving',
-        currentName: zipName,
-        percent: 0,
-      }));
-      const saveRes = await saveBlobWithProgress(zipBlob, zipName, (pct) => {
-        setExportProgress((p) => ({
-          ...p,
-          stage: 'saving',
-          percent: pct,
-        }));
-      });
-      if (!saveRes.saved) {
-        pushToast(saveRes.error || 'Failed to save .ZIP archive.', 'error');
-        return;
-      }
-      pushToast(
-        saveRes.folder
-          ? `Saved ${succeeded} photo${succeeded > 1 ? 's' : ''} ZIP to ${saveRes.folder}/${saveRes.filename}`
-          : `Exported ${succeeded} photo${succeeded > 1 ? 's' : ''} as .ZIP.`,
-        'success',
-        3600,
-      );
-    } catch {
-      pushToast('Failed to create .ZIP archive.', 'error');
-    } finally {
-      setExportProgress((p) => ({ ...p, active: false }));
-    }
+    pushToast(
+      savedFolder
+        ? `Saved ${succeeded} photo${succeeded > 1 ? 's' : ''} to ${savedFolder}.`
+        : `Exported ${succeeded} photo${succeeded > 1 ? 's' : ''}.`,
+      'success',
+      3600,
+    );
   };
 
   const handleCancelBatch = () => {

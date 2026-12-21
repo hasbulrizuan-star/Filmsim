@@ -4,7 +4,7 @@ import {
   Crosshair,
   Download,
   FilePlus2,
-  FolderArchive,
+  Images,
   Pipette,
   Redo2,
   RotateCcw,
@@ -657,8 +657,8 @@ export const ExportSection: React.FC<ExportSectionProps> = ({
             disabled={busy}
             className="w-full min-h-[46px] px-4 rounded-xl bg-[#e85d2a] hover:bg-[#f06d3d] text-white text-sm font-medium flex items-center justify-center gap-2 transition-colors disabled:opacity-45 whitespace-nowrap"
           >
-            <FolderArchive className="w-4 h-4" />
-            Export batch (.ZIP · {photoCount})
+            <Images className="w-4 h-4" />
+            Export all ({photoCount})
           </button>
         </div>
       )}

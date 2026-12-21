@@ -19,25 +19,21 @@ export const ExportModal: React.FC<ExportModalProps> = ({ progress, onCancel }) 
       : fallbackPct;
 
   const heading =
-    progress.stage === 'zipping'
-      ? 'Packaging ZIP archive…'
-      : progress.stage === 'saving'
-        ? 'Saving ZIP archive…'
-        : `Processing ${progress.current} / ${progress.total}…`;
+    progress.stage === 'saving'
+      ? `Saving ${progress.current} / ${progress.total}…`
+      : `Processing ${progress.current} / ${progress.total}…`;
 
   const stageLabel =
-    progress.stage === 'zipping'
-      ? `Compressing · ${pct}%`
-      : progress.stage === 'saving'
-        ? `Saving · ${pct}%`
-        : `${pct}%`;
+    progress.stage === 'saving'
+      ? `Saving image · ${pct}%`
+      : `Rendering · ${pct}%`;
 
   return (
     <div
       className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="Exporting batch"
+      aria-label="Exporting photos"
     >
       <div className="w-full max-w-sm bg-[#141416] border border-white/10 rounded-2xl p-6 space-y-4 shadow-2xl">
         <div className="space-y-1">
