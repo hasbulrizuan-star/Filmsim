@@ -1,0 +1,199 @@
+import {
+  BurstCount,
+  CaptureFormat,
+  CompPhotoOptions,
+  DEFAULT_COMP_OPTIONS,
+  DEFAULT_MANUAL_SETTINGS,
+  FlashMode,
+  ManualCameraSettings,
+} from './nativeCamera';
+import { FILM_PROFILES } from './profiles';
+import { ExportOptions, FilmProfileId } from './types';
+
+const CAMERA_SETTINGS_KEY = 'filmsim_camera_settings_v1';
+const APP_SETTINGS_KEY = 'filmsim_app_settings_v1';
+
+const VALID_FLASH: FlashMode[] = ['off', 'auto', 'on', 'torch'];
+const VALID_FORMAT: CaptureFormat[] = ['jpg', 'raw', 'raw+jpg'];
+const VALID_GRID = ['off', 'thirds', 'golden'] as const;
+const VALID_TIMER = [0, 3, 10] as const;
+const VALID_BURST: BurstCount[] = [2, 3, 5, 7];
+const VALID_WB = ['auto', 'daylight', 'cloudy', 'shade', 'incandescent', 'fluorescent'] as const;
+const VALID_PROFILES = new Set<string>(FILM_PROFILES.map((p) => p.id));
+
+export type SavedGridMode = (typeof VALID_GRID)[number];
+export type SavedTimerMode = (typeof VALID_TIMER)[number];
+
+export interface PersistedCameraSettings {
+  flashMode: FlashMode;
+  gridMode: SavedGridMode;
+  timerMode: SavedTimerMode;
+  captureFormat: CaptureFormat;
+  manualSettings: ManualCameraSettings;
+  compOptions: CompPhotoOptions;
+}
+
+export interface PersistedAppSettings {
+  cameraProfileId: FilmProfileId;
+  exportOptions: ExportOptions;
+  showHistogram: boolean;
+  showClipping: boolean;
+}
+
+export const DEFAULT_CAMERA_SETTINGS: PersistedCameraSettings = {
+  flashMode: 'off',
+  gridMode: 'thirds',
+  timerMode: 0,
+  captureFormat: 'jpg',
+  manualSettings: { ...DEFAULT_MANUAL_SETTINGS },
+  compOptions: { ...DEFAULT_COMP_OPTIONS },
+};
+
+export const DEFAULT_APP_SETTINGS: PersistedAppSettings = {
+  cameraProfileId: 'natural',
+  exportOptions: {
+    format: 'image/jpeg',
+    quality: 94,
+    resize: 'original',
+  },
+  showHistogram: false,
+  showClipping: false,
+};
+
+export function loadCameraSettings(): PersistedCameraSettings {
+  if (typeof window === 'undefined') return DEFAULT_CAMERA_SETTINGS;
+  try {
+    const raw = window.localStorage.getItem(CAMERA_SETTINGS_KEY);
+    if (!raw) return DEFAULT_CAMERA_SETTINGS;
+    const p = JSON.parse(raw) as Partial<PersistedCameraSettings>;
+    const flashMode = VALID_FLASH.includes(p.flashMode as FlashMode)
+      ? (p.flashMode as FlashMode)
+      : 'off';
+    const gridMode = VALID_GRID.includes(p.gridMode as SavedGridMode)
+      ? (p.gridMode as SavedGridMode)
+      : 'thirds';
+    const timerMode = VALID_TIMER.includes(p.timerMode as SavedTimerMode)
+      ? (p.timerMode as SavedTimerMode)
+      : 0;
+    const captureFormat = VALID_FORMAT.includes(p.captureFormat as CaptureFormat)
+      ? (p.captureFormat as CaptureFormat)
+      : 'jpg';
+
+    const ms = p.manualSettings;
+    const iso = typeof ms?.iso === 'number' && Number.isFinite(ms.iso) && ms.iso > 0 ? ms.iso : null;
+    const exposureTimeNs =
+      typeof ms?.exposureTimeNs === 'number' &&
+      Number.isFinite(ms.exposureTimeNs) &&
+      ms.exposureTimeNs > 0
+        ? ms.exposureTimeNs
+        : null;
+    const focusDistance =
+      typeof ms?.focusDistance === 'number' &&
+      Number.isFinite(ms.focusDistance) &&
+      ms.focusDistance >= 0
+        ? ms.focusDistance
+        : null;
+    const wbMode = VALID_WB.includes(ms?.wbMode as (typeof VALID_WB)[number])
+      ? (ms!.wbMode as ManualCameraSettings['wbMode'])
+      : 'auto';
+    const evComp =
+      typeof ms?.evComp === 'number' && Number.isFinite(ms.evComp)
+        ? Math.max(-2, Math.min(2, ms.evComp))
+        : 0;
+    const highlights =
+      typeof ms?.highlights === 'number' && Number.isFinite(ms.highlights)
+        ? Math.max(-100, Math.min(100, ms.highlights))
+        : 0;
+    const shadows =
+      typeof ms?.shadows === 'number' && Number.isFinite(ms.shadows)
+        ? Math.max(-100, Math.min(100, ms.shadows))
+        : 0;
+    const mode = ms?.mode === 'manual' && (iso !== null || exposureTimeNs !== null) ? 'manual' : 'auto';
+
+    const co = p.compOptions;
+    const burstCount = VALID_BURST.includes(co?.burstCount as BurstCount)
+      ? (co!.burstCount as BurstCount)
+      : DEFAULT_COMP_OPTIONS.burstCount;
+
+    return {
+      flashMode,
+      gridMode,
+      timerMode,
+      captureFormat,
+      manualSettings: {
+        mode,
+        iso,
+        exposureTimeNs,
+        focusDistance,
+        wbMode,
+        evComp,
+        highlights,
+        shadows,
+      },
+      compOptions: {
+        stabilize: Boolean(co?.stabilize),
+        antiBlur: Boolean(co?.antiBlur),
+        denoise: Boolean(co?.denoise),
+        hdr: Boolean(co?.hdr),
+        detail: Boolean(co?.detail),
+        burstCount,
+      },
+    };
+  } catch {
+    return DEFAULT_CAMERA_SETTINGS;
+  }
+}
+
+export function saveCameraSettings(settings: PersistedCameraSettings): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(CAMERA_SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore quota / privacy mode errors
+  }
+}
+
+export function loadAppSettings(): PersistedAppSettings {
+  if (typeof window === 'undefined') return DEFAULT_APP_SETTINGS;
+  try {
+    const raw = window.localStorage.getItem(APP_SETTINGS_KEY);
+    if (!raw) return DEFAULT_APP_SETTINGS;
+    const p = JSON.parse(raw) as Partial<PersistedAppSettings>;
+    const cameraProfileId =
+      typeof p.cameraProfileId === 'string' && VALID_PROFILES.has(p.cameraProfileId)
+        ? (p.cameraProfileId as FilmProfileId)
+        : 'natural';
+    const ex = p.exportOptions;
+    const format =
+      ex?.format === 'image/png' || ex?.format === 'image/jpeg' ? ex.format : 'image/jpeg';
+    const quality =
+      typeof ex?.quality === 'number' && Number.isFinite(ex.quality)
+        ? Math.max(50, Math.min(100, Math.round(ex.quality)))
+        : 94;
+    const resize =
+      ex?.resize === 'original' ||
+      ex?.resize === '4096' ||
+      ex?.resize === '2048' ||
+      ex?.resize === '1080'
+        ? ex.resize
+        : 'original';
+
+    return {
+      cameraProfileId,
+      exportOptions: { format, quality, resize },
+      showHistogram: Boolean(p.showHistogram),
+      showClipping: Boolean(p.showClipping),
+    };
+  } catch {
+    return DEFAULT_APP_SETTINGS;
+  }
+}
+
+export function saveAppSettings(settings: PersistedAppSettings): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(APP_SETTINGS_KEY, JSON.stringify(settings));
+  } catch {
+    // Ignore quota / privacy mode errors
+  }
+}

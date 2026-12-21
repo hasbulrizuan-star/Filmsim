@@ -53,6 +53,7 @@ import {
   saveUserPresets,
 } from './engine/presets';
 import { PROFILE_MAP } from './engine/profiles';
+import { loadAppSettings, saveAppSettings } from './engine/settings';
 import {
   ACCEPTED_FILE_TYPES,
   decodeImageFile,
@@ -243,9 +244,13 @@ function buildExportFilename(
 }
 
 export function App() {
+  const initialAppSettings = useMemo(() => loadAppSettings(), []);
   // Photo-first launch: opens directly into the live Camera Viewfinder!
   const [appMode, setAppMode] = useState<AppMode>('camera');
-  const [cameraProfileId, setCameraProfileId] = useState<FilmProfileId>('portra-400');
+  // Default filter is 'natural' (no filter) on first launch and remembers user choice
+  const [cameraProfileId, setCameraProfileId] = useState<FilmProfileId>(
+    initialAppSettings.cameraProfileId,
+  );
 
   const [photos, setPhotos] = useState<PhotoItem[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -254,18 +259,25 @@ export function App() {
   const [copiedRecipe, setCopiedRecipe] = useState<Omit<Recipe, 'crop'> | null>(null);
 
   const [activeTool, setActiveTool] = useState<EditorTool>('light');
-  const [exportOptions, setExportOptions] = useState<ExportOptions>({
-    format: 'image/jpeg',
-    quality: 94,
-    resize: 'original',
-  });
+  const [exportOptions, setExportOptions] = useState<ExportOptions>(
+    initialAppSettings.exportOptions,
+  );
 
   const [compareHeld, setCompareHeld] = useState(false);
   const [compareLocked, setCompareLocked] = useState(false);
   const [wbPickMode, setWbPickMode] = useState(false);
   const [showMeteringOverlay, setShowMeteringOverlay] = useState(false);
-  const [showHistogram, setShowHistogram] = useState(false);
-  const [showClipping, setShowClipping] = useState(false);
+  const [showHistogram, setShowHistogram] = useState(initialAppSettings.showHistogram);
+  const [showClipping, setShowClipping] = useState(initialAppSettings.showClipping);
+
+  useEffect(() => {
+    saveAppSettings({
+      cameraProfileId,
+      exportOptions,
+      showHistogram,
+      showClipping,
+    });
+  }, [cameraProfileId, exportOptions, showHistogram, showClipping]);
   const [zoomed, setZoomed] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [dismissedHdIds, setDismissedHdIds] = useState<Set<string>>(() => new Set());

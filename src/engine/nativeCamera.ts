@@ -36,12 +36,16 @@ export interface ManualCameraSettings {
   shadows: number; // -100..+100 pre-capture
 }
 
+export type BurstCount = 2 | 3 | 5 | 7;
+export const BURST_COUNT_OPTIONS: BurstCount[] = [2, 3, 5, 7];
+
 export interface CompPhotoOptions {
   stabilize: boolean;
   antiBlur: boolean;
   denoise: boolean;
   hdr: boolean;
   detail: boolean;
+  burstCount: BurstCount;
 }
 
 export const DEFAULT_MANUAL_SETTINGS: ManualCameraSettings = {
@@ -61,6 +65,7 @@ export const DEFAULT_COMP_OPTIONS: CompPhotoOptions = {
   denoise: false,
   hdr: false,
   detail: false,
+  burstCount: 3,
 };
 
 export function hasAnyCompEnabled(comp: CompPhotoOptions): boolean {

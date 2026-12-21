@@ -25,6 +25,8 @@ import {
 } from '../engine/computationalPhoto';
 import {
   applyNativeControls,
+  BURST_COUNT_OPTIONS,
+  BurstCount,
   CameraCapabilities,
   CameraWbMode,
   CaptureFormat,
@@ -54,6 +56,7 @@ import {
   stopNativeCameraPreview,
 } from '../engine/nativeCamera';
 import { FILM_PROFILES } from '../engine/profiles';
+import { loadCameraSettings, saveCameraSettings } from '../engine/settings';
 import { FilmProfileId, PhotoItem } from '../engine/types';
 
 interface CameraViewfinderProps {
@@ -136,15 +139,17 @@ const WB_PREVIEW_FILTERS: Record<CameraWbMode, string> = {
   fluorescent: 'hue-rotate(10deg) saturate(0.92)',
 };
 
+type CompToggleKey = Exclude<keyof CompPhotoOptions, 'burstCount'>;
+
 const COMP_ITEMS: Array<{
-  key: keyof CompPhotoOptions;
+  key: CompToggleKey;
   label: string;
   desc: string;
 }> = [
   { key: 'stabilize', label: 'Stabilize', desc: 'Waits for steady hand + OIS/EIS' },
-  { key: 'antiBlur', label: 'Anti-Blur', desc: '3-frame burst, keeps sharpest shot' },
+  { key: 'antiBlur', label: 'Anti-Blur', desc: 'Multi-frame burst, keeps sharpest shot' },
   { key: 'denoise', label: 'Denoise', desc: 'Multi-frame noise reduction + HQ NR' },
-  { key: 'hdr', label: 'HDR', desc: '3-exposure dynamic range fusion' },
+  { key: 'hdr', label: 'HDR', desc: 'Multi-exposure dynamic range fusion' },
   { key: 'detail', label: 'Detail', desc: 'Crisp micro-contrast + HQ edge' },
 ];
 
@@ -338,6 +343,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const fallbackInputRef = useRef<HTMLInputElement | null>(null);
   const timerRef = useRef<number | null>(null);
 
+  const initialCamSettings = useMemo(() => loadCameraSettings(), []);
+
   const [facingMode, setFacingMode] = useState<'environment' | 'user'>('environment');
   const [webLenses, setWebLenses] = useState<LensOption[]>([]);
   const [nativeSensors, setNativeSensors] = useState<NativeCameraSensor[]>([]);
@@ -348,6 +355,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const [previewCropScale, setPreviewCropScale] = useState<number>(1);
   const [webZoomRange, setWebZoomRange] = useState<{ min: number; max: number } | null>(null);
   const [supportsWebTorch, setSupportsWebTorch] = useState(false);
+  const [webRes, setWebRes] = useState<{ width: number; height: number } | null>(null);
 
   const [ready, setReady] = useState(false);
   const [switchingLabel, setSwitchingLabel] = useState<string | null>(null);
@@ -358,26 +366,41 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const attemptIdRef = useRef(0);
   const nativeTimeoutRef = useRef<number | null>(null);
 
-  const [flashMode, setFlashMode] = useState<FlashMode>('off');
+  const [flashMode, setFlashMode] = useState<FlashMode>(initialCamSettings.flashMode);
   const [screenFlashBurst, setScreenFlashBurst] = useState(false);
   const [shutterBlink, setShutterBlink] = useState(false);
   const [isCapturing, setIsCapturing] = useState(false);
 
-  const [gridMode, setGridMode] = useState<GridMode>('thirds');
-  const [timerMode, setTimerMode] = useState<TimerMode>(0);
+  const [gridMode, setGridMode] = useState<GridMode>(initialCamSettings.gridMode);
+  const [timerMode, setTimerMode] = useState<TimerMode>(initialCamSettings.timerMode);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [showFilmTray, setShowFilmTray] = useState(false);
   const [focusRing, setFocusRing] = useState<{ x: number; y: number; key: number } | null>(null);
   const [activeDeviceId, setActiveDeviceId] = useState<string>('');
 
   // Manual controls, pre-capture Highlights/Shadows, Computational Photo (ALL OFF by default), RAW format
-  const [manualSettings, setManualSettings] = useState<ManualCameraSettings>(DEFAULT_MANUAL_SETTINGS);
-  const [compOptions, setCompOptions] = useState<CompPhotoOptions>(DEFAULT_COMP_OPTIONS);
-  const [captureFormat, setCaptureFormat] = useState<CaptureFormat>('jpg');
+  const [manualSettings, setManualSettings] = useState<ManualCameraSettings>(
+    initialCamSettings.manualSettings,
+  );
+  const [compOptions, setCompOptions] = useState<CompPhotoOptions>(initialCamSettings.compOptions);
+  const [captureFormat, setCaptureFormat] = useState<CaptureFormat>(
+    initialCamSettings.captureFormat,
+  );
   const [activeDrawer, setActiveDrawer] = useState<ProDrawer>('none');
   const [capabilities, setCapabilities] = useState<CameraCapabilities | null>(null);
   const [captureStatus, setCaptureStatus] = useState<string | null>(null);
   const [pendingOverride, setPendingOverride] = useState<PendingOverride | null>(null);
+
+  useEffect(() => {
+    saveCameraSettings({
+      flashMode,
+      gridMode,
+      timerMode,
+      captureFormat,
+      manualSettings,
+      compOptions,
+    });
+  }, [flashMode, gridMode, timerMode, captureFormat, manualSettings, compOptions]);
 
   useEffect(() => {
     if (!pendingOverride) return;
@@ -388,7 +411,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     return () => window.removeEventListener('keydown', onKey);
   }, [pendingOverride]);
 
-  const captureFormatRef = useRef<CaptureFormat>('jpg');
+  const captureFormatRef = useRef<CaptureFormat>(initialCamSettings.captureFormat);
   useEffect(() => {
     captureFormatRef.current = captureFormat;
   }, [captureFormat]);
@@ -670,12 +693,28 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         candidates.push({
           video: {
             deviceId: { exact: preferredDeviceId },
+            width: { ideal: 4096 },
+            height: { ideal: 3072 },
+          },
+          audio: false,
+        });
+        candidates.push({
+          video: {
+            deviceId: { exact: preferredDeviceId },
             width: { ideal: 1920 },
             height: { ideal: 1440 },
           },
           audio: false,
         });
       }
+      candidates.push({
+        video: {
+          facingMode: { ideal: mode },
+          width: { ideal: 4096 },
+          height: { ideal: 3072 },
+        },
+        audio: false,
+      });
       candidates.push({
         video: {
           facingMode: { ideal: mode },
@@ -753,6 +792,11 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           return;
         }
         setReady(true);
+
+        const videoEl = videoRef.current;
+        if (videoEl && videoEl.videoWidth > 0 && videoEl.videoHeight > 0) {
+          setWebRes({ width: videoEl.videoWidth, height: videoEl.videoHeight });
+        }
 
         const track = acquiredStream.getVideoTracks()[0];
         const devId = track?.getSettings?.().deviceId || preferredDeviceId || '';
@@ -1076,7 +1120,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         conflicts.push({
           setting: 'HDR',
           action: 'Turn OFF',
-          reason: 'Strobe flash upsets the 3-frame HDR exposure bracket.',
+          reason: `Strobe flash upsets the ${compOptions.burstCount}-frame HDR exposure bracket.`,
         });
       }
       if (conflicts.length > 0) {
@@ -1156,7 +1200,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         conflicts.push({
           setting: 'Anti-Blur',
           action: 'Turn OFF',
-          reason: 'RAW captures a single frame instead of a 3-shot burst.',
+          reason: `RAW captures a single frame instead of a ${compOptions.burstCount}-shot burst.`,
         });
       }
       if (next === 'raw' && compOptions.detail) {
@@ -1297,7 +1341,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     }));
   };
 
-  const toggleComp = (key: keyof CompPhotoOptions) => {
+  const toggleComp = (key: CompToggleKey) => {
     const turningOn = !compOptions[key];
     if (!turningOn) {
       setCompOptions((prev) => ({ ...prev, [key]: false }));
@@ -1305,7 +1349,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     }
 
     const conflicts: ConflictDetail[] = [];
-    const labelMap: Record<keyof CompPhotoOptions, string> = {
+    const labelMap: Record<CompToggleKey, string> = {
       stabilize: 'Stabilize',
       antiBlur: 'Anti-Blur',
       denoise: 'Denoise',
@@ -1318,7 +1362,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         conflicts.push({
           setting: `Format (${captureFormat === 'raw+jpg' ? 'R+J' : 'RAW'})`,
           action: 'Switch to JPG',
-          reason: 'HDR merges a 3-exposure JPEG bracket.',
+          reason: `HDR merges a ${compOptions.burstCount}-exposure JPEG bracket.`,
         });
       }
       if (compOptions.denoise) {
@@ -1678,33 +1722,84 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         return c;
       };
 
+      // Fast full-resolution Web ImageCapture path when no computational burst or crop is active
+      const track = activeTrackRef.current;
+      const canTryImageCapture =
+        !compOptions.hdr &&
+        !compOptions.denoise &&
+        !compOptions.antiBlur &&
+        !compOptions.detail &&
+        manualSettings.highlights === 0 &&
+        manualSettings.shadows === 0 &&
+        previewCropScale <= 1.01 &&
+        facingMode === 'environment' &&
+        Boolean(track) &&
+        typeof (window as unknown as { ImageCapture?: unknown }).ImageCapture === 'function';
+
+      if (canTryImageCapture && track) {
+        try {
+          const IC = (
+            window as unknown as {
+              ImageCapture: new (t: MediaStreamTrack) => {
+                takePhoto: () => Promise<Blob>;
+              };
+            }
+          ).ImageCapture;
+          const ic = new IC(track);
+          const photoBlob = await ic.takePhoto();
+          if (photoBlob && photoBlob.size > 0) {
+            setShutterBlink(true);
+            window.setTimeout(() => setShutterBlink(false), 140);
+            const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+            const safeMm = activeMmLabel.replace(/\s+/g, '');
+            const file = new File([photoBlob], `IMG_${stamp}_${safeMm}.jpg`, {
+              type: photoBlob.type || 'image/jpeg',
+            });
+            onCapture(file, selectedProfileId);
+            onToast(`Captured ${activeMmLabel}`, 'success');
+            if (usedScreenFlash) {
+              window.setTimeout(() => {
+                setScreenFlashBurst(false);
+                setNativeScreenFlashBrightness(false);
+              }, 120);
+            } else if (flashMode !== 'torch') {
+              await disableTorch();
+            }
+            return;
+          }
+        } catch {
+          // Fall back to full video-frame canvas capture
+        }
+      }
+
+      const burstCount = Math.max(2, Math.min(7, compOptions.burstCount || 3));
       let finalCanvas: HTMLCanvasElement | null = null;
       const tempCanvases: HTMLCanvasElement[] = [];
 
       if (compOptions.hdr) {
-        setCaptureStatus('Capturing HDR burst…');
-        const offsets = [-0.65, 0, 0.65];
-        for (let i = 0; i < offsets.length; i++) {
-          const f = grabFrame(offsets[i]);
+        setCaptureStatus(`Capturing ${burstCount} HDR frames…`);
+        for (let i = 0; i < burstCount; i++) {
+          const evOffset = -0.9 + (1.8 * i) / (burstCount - 1);
+          const f = grabFrame(evOffset);
           if (f) tempCanvases.push(f);
-          if (i < offsets.length - 1) await new Promise((r) => setTimeout(r, 65));
+          if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 65));
         }
-        setCaptureStatus('Merging HDR…');
+        setCaptureStatus(`Merging ${tempCanvases.length} HDR frames…`);
         finalCanvas = tempCanvases.length > 0 ? blendHdrFrames(tempCanvases) : null;
       } else if (compOptions.denoise) {
-        setCaptureStatus('Capturing denoise burst…');
-        for (let i = 0; i < 3; i++) {
+        setCaptureStatus(`Capturing ${burstCount} denoise frames…`);
+        for (let i = 0; i < burstCount; i++) {
           const f = grabFrame(0);
           if (f) tempCanvases.push(f);
-          if (i < 2) await new Promise((r) => setTimeout(r, 55));
+          if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 55));
         }
-        setCaptureStatus('Reducing noise…');
+        setCaptureStatus(`Reducing noise (${tempCanvases.length} frames)…`);
         finalCanvas = tempCanvases.length > 0 ? blendDenoiseFrames(tempCanvases) : null;
       } else if (compOptions.antiBlur) {
-        setCaptureStatus('Bursting for sharpest frame…');
+        setCaptureStatus(`Bursting ${burstCount} frames…`);
         let bestCanvas: HTMLCanvasElement | null = null;
         let bestScore = -1;
-        for (let i = 0; i < 3; i++) {
+        for (let i = 0; i < burstCount; i++) {
           const f = grabFrame(0);
           if (!f) continue;
           const sc = scoreSharpness(f);
@@ -1719,7 +1814,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             f.width = 0;
             f.height = 0;
           }
-          if (i < 2) await new Promise((r) => setTimeout(r, 55));
+          if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 55));
         }
         finalCanvas = bestCanvas;
       } else {
@@ -1768,7 +1863,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             resolve();
           },
           'image/jpeg',
-          0.95,
+          0.98,
         );
       });
 
@@ -1863,12 +1958,30 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     selectedNativeSensor!.role === 'ultrawide' &&
     (!webZoomRange || webZoomRange.min > 0.85);
 
-  const activeModeLabel =
-    useNativeLive && activeNativeInfo?.state === 'streaming'
-      ? activeNativeInfo.mode === 'zoom'
+  const activeMpLabel = useMemo(() => {
+    if (
+      useNativeLive &&
+      activeNativeInfo?.state === 'streaming' &&
+      activeNativeInfo.jpegWidth &&
+      activeNativeInfo.jpegHeight
+    ) {
+      const mp = Math.round((activeNativeInfo.jpegWidth * activeNativeInfo.jpegHeight) / 100_000) / 10;
+      return mp > 0 ? `${mp}MP` : '';
+    }
+    if (!useNativeLive && webRes && webRes.width > 0 && webRes.height > 0) {
+      const mp = Math.round((webRes.width * webRes.height) / 100_000) / 10;
+      return mp > 0 ? `${mp}MP` : '';
+    }
+    return '';
+  }, [useNativeLive, activeNativeInfo, webRes]);
+
+  const activeModeLabel = (() => {
+    const base =
+      useNativeLive && activeNativeInfo?.state === 'streaming' && activeNativeInfo.mode === 'zoom'
         ? `${activeMmLabel} · HAL`
-        : activeMmLabel
-      : activeMmLabel;
+        : activeMmLabel;
+    return activeMpLabel ? `${base} · ${activeMpLabel}` : base;
+  })();
 
   return (
     <div
@@ -2093,9 +2206,19 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 muted
                 autoPlay
                 onLoadedMetadata={() => {
-                  videoRef.current?.play().catch(() => {});
+                  const v = videoRef.current;
+                  if (v) {
+                    v.play().catch(() => {});
+                    if (v.videoWidth > 0 && v.videoHeight > 0) {
+                      setWebRes({ width: v.videoWidth, height: v.videoHeight });
+                    }
+                  }
                 }}
                 onPlaying={() => {
+                  const v = videoRef.current;
+                  if (v && v.videoWidth > 0 && v.videoHeight > 0) {
+                    setWebRes({ width: v.videoWidth, height: v.videoHeight });
+                  }
                   setReady(true);
                   setSwitchingLabel(null);
                 }}
@@ -2538,7 +2661,12 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                         {hasAnyCompEnabled(compOptions) && (
                           <button
                             type="button"
-                            onClick={() => setCompOptions(DEFAULT_COMP_OPTIONS)}
+                            onClick={() =>
+                              setCompOptions((prev) => ({
+                                ...DEFAULT_COMP_OPTIONS,
+                                burstCount: prev.burstCount,
+                              }))
+                            }
                             className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-medium text-[#e4e4e7]"
                           >
                             All off
@@ -2559,6 +2687,14 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                       {COMP_ITEMS.map((item) => {
                         const on = compOptions[item.key];
                         const isBurst = item.key === 'hdr' || item.key === 'denoise' || item.key === 'antiBlur';
+                        const desc =
+                          item.key === 'hdr'
+                            ? `${compOptions.burstCount}-exposure dynamic range fusion`
+                            : item.key === 'antiBlur'
+                              ? `${compOptions.burstCount}-frame burst, keeps sharpest shot`
+                              : item.key === 'denoise'
+                                ? `${compOptions.burstCount}-frame noise reduction + HQ NR`
+                                : item.desc;
                         return (
                           <button
                             key={item.key}
@@ -2576,12 +2712,12 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                                 {item.label}
                                 {isBurst && (
                                   <span className="ml-1.5 text-[9px] font-mono text-[#a1a1aa] uppercase">
-                                    Burst
+                                    {compOptions.burstCount}× Burst
                                   </span>
                                 )}
                               </span>
                               <span className="text-[10px] text-[#a1a1aa] block truncate">
-                                {item.desc}
+                                {desc}
                               </span>
                             </div>
                             <span
@@ -2595,6 +2731,37 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                         );
                       })}
                     </div>
+
+                    {/* Burst Frame Count Selector */}
+                    <div className="pt-1.5 border-t border-white/10 space-y-1.5">
+                      <div className="flex items-center justify-between font-mono text-[11px]">
+                        <span className="text-[#a1a1aa]">Burst Frames (HDR / Denoise / Anti-Blur)</span>
+                        <span className="text-white tabular-nums">{compOptions.burstCount} shots</span>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {BURST_COUNT_OPTIONS.map((count: BurstCount) => {
+                          const selected = compOptions.burstCount === count;
+                          return (
+                            <button
+                              key={count}
+                              type="button"
+                              aria-pressed={selected}
+                              onClick={() =>
+                                setCompOptions((prev) => ({ ...prev, burstCount: count }))
+                              }
+                              className={`py-1.5 rounded-lg font-mono text-xs font-semibold tabular-nums transition-colors ${
+                                selected
+                                  ? 'bg-[#e85d2a] text-white'
+                                  : 'bg-white/[0.08] text-[#d4d4d8] hover:bg-white/[0.15]'
+                              }`}
+                            >
+                              {count}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
                     <p className="text-[10px] text-[#8a8a93]">
                       Only one burst mode (HDR, Denoise, or Anti-Blur) runs per shot, and bursts require JPG mode.
                     </p>
