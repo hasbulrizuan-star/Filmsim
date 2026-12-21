@@ -378,12 +378,27 @@ jobs:
                           @Override
                           public void run() {
                               if (bridge != null && bridge.getWebView() != null) {
-                                  bridge.getWebView().setBackgroundColor(
-                                      transparent ? Color.TRANSPARENT : Color.parseColor("#0b0b0c")
-                                  );
+                                  WebView wv = bridge.getWebView();
+                                  int bg = transparent ? Color.TRANSPARENT : Color.parseColor("#0b0b0c");
+                                  wv.setBackgroundColor(bg);
+                                  if (wv.getBackground() != null) {
+                                      wv.getBackground().setAlpha(transparent ? 0 : 255);
+                                  }
+                                  wv.invalidate();
                               }
                               if (nativePreviewView != null) {
+                                  nativePreviewView.setOpaque(true);
                                   nativePreviewView.setVisibility(transparent ? View.VISIBLE : View.GONE);
+                                  if (transparent && nativePreviewView.getWidth() > 0 && nativePreviewView.getHeight() > 0) {
+                                      configurePreviewTransform(
+                                          nativePreviewView.getWidth(),
+                                          nativePreviewView.getHeight(),
+                                          curPreviewSize.getWidth(),
+                                          curPreviewSize.getHeight(),
+                                          "user".equals(curFacing)
+                                      );
+                                  }
+                                  nativePreviewView.invalidate();
                               }
                           }
                       });

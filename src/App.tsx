@@ -1510,7 +1510,9 @@ export function App() {
 
   return (
     <div
-      className="h-[100dvh] w-full bg-[#0b0b0c] text-[#f4f4f5] overflow-hidden relative"
+      className={`filmsim-app-root h-[100dvh] w-full ${
+        appMode === 'camera' ? 'bg-transparent' : 'bg-[#0b0b0c]'
+      } text-[#f4f4f5] overflow-hidden relative`}
       onDragOver={(e) => {
         e.preventDefault();
         if (!isDragging) setIsDragging(true);

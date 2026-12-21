@@ -183,8 +183,10 @@ input[type="range"].darkroom-slider:active::-moz-range-thumb {
 
 html.filmsim-native-cam-active,
 html.filmsim-native-cam-active body,
-html.filmsim-native-cam-active #root {
+html.filmsim-native-cam-active #root,
+html.filmsim-native-cam-active .filmsim-app-root {
   background-color: transparent !important;
+  background: transparent !important;
 }
 
 @media (prefers-reduced-motion: reduce) {
