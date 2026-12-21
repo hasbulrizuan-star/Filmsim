@@ -1,4 +1,81 @@
 export type SensorOpenMode = 'direct' | 'physical' | 'logical' | 'zoom';
+export type CaptureFormat = 'jpg' | 'raw' | 'raw+jpg';
+export type CameraWbMode =
+  | 'auto'
+  | 'daylight'
+  | 'cloudy'
+  | 'shade'
+  | 'incandescent'
+  | 'fluorescent';
+
+export interface CameraCapabilities {
+  isoMin: number;
+  isoMax: number;
+  expMinNs: number;
+  expMaxNs: number;
+  minFocusDist: number; // 0 if fixed-focus
+  evMin: number;
+  evMax: number;
+  evStep: number;
+  supportsRaw: boolean;
+  supportsOis: boolean;
+  supportsEis: boolean;
+  supportsHdrScene: boolean;
+  supportsTonemap: boolean;
+  hasFlash: boolean;
+}
+
+export interface ManualCameraSettings {
+  mode: 'auto' | 'manual';
+  iso: number | null; // null = Auto
+  exposureTimeNs: number | null; // null = Auto
+  focusDistance: number | null; // null = AF, 0 = infinity, max = macro
+  wbMode: CameraWbMode;
+  evComp: number; // stops, e.g. -2..+2
+  highlights: number; // -100..+100 pre-capture
+  shadows: number; // -100..+100 pre-capture
+}
+
+export interface CompPhotoOptions {
+  stabilize: boolean;
+  antiBlur: boolean;
+  denoise: boolean;
+  hdr: boolean;
+  detail: boolean;
+}
+
+export const DEFAULT_MANUAL_SETTINGS: ManualCameraSettings = {
+  mode: 'auto',
+  iso: null,
+  exposureTimeNs: null,
+  focusDistance: null,
+  wbMode: 'auto',
+  evComp: 0,
+  highlights: 0,
+  shadows: 0,
+};
+
+export const DEFAULT_COMP_OPTIONS: CompPhotoOptions = {
+  stabilize: false,
+  antiBlur: false,
+  denoise: false,
+  hdr: false,
+  detail: false,
+};
+
+export function hasAnyCompEnabled(comp: CompPhotoOptions): boolean {
+  return comp.stabilize || comp.antiBlur || comp.denoise || comp.hdr || comp.detail;
+}
+
+export function countCompEnabled(comp: CompPhotoOptions): number {
+  return (
+    (comp.stabilize ? 1 : 0) +
+    (comp.antiBlur ? 1 : 0) +
+    (comp.denoise ? 1 : 0) +
+    (comp.hdr ? 1 : 0) +
+    (comp.detail ? 1 : 0)
+  );
+}
 
 export interface NativeCameraSensor {
   cameraId: string;
@@ -10,6 +87,7 @@ export interface NativeCameraSensor {
   minZoom: number;
   maxZoom: number;
   maxMp?: number;
+  supportsRaw?: boolean;
   role: 'ultrawide' | 'wide' | 'tele' | 'periscope' | 'front';
   mode?: SensorOpenMode;
   zoomRatio?: number;
@@ -32,6 +110,7 @@ export interface NativeCameraStateEvent {
   jpegWidth?: number;
   jpegHeight?: number;
   error?: string;
+  capabilities?: CameraCapabilities;
 }
 
 export type FlashMode = 'off' | 'auto' | 'on' | 'torch';
@@ -54,12 +133,22 @@ export interface AndroidCameraBridge {
     logicalMainMm: number,
     logicalMinZoom: number,
     logicalMaxZoom: number,
+    enableRaw: boolean,
   ) => void;
   stopNativePreview?: () => void;
   setNativeTorch?: (enabled: boolean) => boolean;
   focusNativeAt?: (normX: number, normY: number) => void;
   isSceneDark?: () => boolean;
+  applyCameraControls?: (controlsJson: string) => void;
   captureNativeStill?: (flashMode: string, requestId: string) => void;
+  captureNativeStillPro?: (
+    flashMode: string,
+    format: string,
+    controlsJson: string,
+    requestId: string,
+  ) => void;
+  getCaptureFilename?: (requestId: string) => string;
+  getCaptureMime?: (requestId: string) => string;
   captureNativePhoto?: (
     cameraId: string,
     physicalId: string,
@@ -79,6 +168,7 @@ declare global {
       ok: boolean,
       errorMsg: string,
     ) => void;
+    __filmsimNativeCaptureStatus?: (requestId: string, label: string) => void;
     __filmsimPermissionsUpdated?: (cameraGranted: boolean) => void;
     __filmsimNativeCameraState?: (state: NativeCameraStateEvent) => void;
   }
@@ -134,6 +224,14 @@ export function hasNativeLivePreviewBridge(): boolean {
   );
 }
 
+export function hasNativeProBridge(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.AndroidFilmSim?.applyCameraControls === 'function' &&
+    typeof window.AndroidFilmSim?.captureNativeStillPro === 'function'
+  );
+}
+
 export function getNativeCameraSensors(): NativeCameraSensor[] {
   if (!hasNativeCameraBridge()) return [];
   try {
@@ -148,7 +246,10 @@ export function getNativeCameraSensors(): NativeCameraSensor[] {
   }
 }
 
-export function startNativeCameraPreview(sensor: NativeCameraSensor): boolean {
+export function startNativeCameraPreview(
+  sensor: NativeCameraSensor,
+  enableRaw = false,
+): boolean {
   const bridge = window.AndroidFilmSim;
   if (!bridge?.startNativePreview) return false;
   try {
@@ -163,6 +264,7 @@ export function startNativeCameraPreview(sensor: NativeCameraSensor): boolean {
       sensor.logicalMainMm ?? 24,
       sensor.logicalMinZoom ?? sensor.minZoom ?? 1,
       sensor.logicalMaxZoom ?? sensor.maxZoom ?? 1,
+      Boolean(enableRaw && sensor.supportsRaw),
     );
     return true;
   } catch {
@@ -175,6 +277,19 @@ export function stopNativeCameraPreview(): void {
     window.AndroidFilmSim?.stopNativePreview?.();
   } catch {
     // Ignore on web browsers
+  }
+}
+
+export function applyNativeControls(
+  settings: ManualCameraSettings,
+  comp: CompPhotoOptions,
+): void {
+  try {
+    window.AndroidFilmSim?.applyCameraControls?.(
+      JSON.stringify({ settings, comp }),
+    );
+  } catch {
+    // Ignore on older bridges / web browsers
   }
 }
 
@@ -245,17 +360,28 @@ async function readCapturedFile(requestId: string, mmLabel: string): Promise<Fil
     const merged = new Uint8Array(totalSize);
     let offset = 0;
     while (offset < totalSize) {
-      const b64 = bridge.readCaptureChunk(requestId, offset, Math.min(chunkLen, totalSize - offset));
+      const b64 = bridge.readCaptureChunk(
+        requestId,
+        offset,
+        Math.min(chunkLen, totalSize - offset),
+      );
       if (!b64) break;
       const bytes = base64ToBytes(b64);
       merged.set(bytes, offset);
       offset += bytes.length;
     }
 
+    const customName = bridge.getCaptureFilename?.(requestId) || '';
+    const customMime = bridge.getCaptureMime?.(requestId) || '';
+    const isDng =
+      customMime.toLowerCase().includes('dng') ||
+      customName.toLowerCase().endsWith('.dng');
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
     const safeMm = mmLabel.replace(/\s+/g, '');
-    const blob = new Blob([merged.subarray(0, offset)], { type: 'image/jpeg' });
-    return new File([blob], `IMG_${stamp}_${safeMm}.jpg`, { type: 'image/jpeg' });
+    const fileName = customName || `IMG_${stamp}_${safeMm}.${isDng ? 'dng' : 'jpg'}`;
+    const mime = customMime || (isDng ? 'image/x-adobe-dng' : 'image/jpeg');
+    const blob = new Blob([merged.subarray(0, offset)], { type: mime });
+    return new File([blob], fileName, { type: mime });
   } finally {
     try {
       bridge.deleteCaptureFile?.(requestId);
@@ -266,33 +392,56 @@ async function readCapturedFile(requestId: string, mmLabel: string): Promise<Fil
 }
 
 /**
- * Captures a full-resolution JPEG directly from the currently running native Camera2 live preview
- * (zero camera close/reopen, true hardware ultrawide/main/telephoto/periscope sensor!).
+ * Captures a full-resolution JPEG or DNG RAW directly from the active native Camera2 session,
+ * with optional manual controls, highlight/shadow ISP curve, and computational photography bursts.
  */
 export async function captureNativeLiveStill(
   flashMode: 'off' | 'auto' | 'on',
   mmLabel: string,
+  format: CaptureFormat = 'jpg',
+  settings: ManualCameraSettings = DEFAULT_MANUAL_SETTINGS,
+  comp: CompPhotoOptions = DEFAULT_COMP_OPTIONS,
+  onStatus?: (label: string) => void,
 ): Promise<File> {
   const bridge = window.AndroidFilmSim;
-  if (!bridge?.captureNativeStill) {
+  if (!bridge?.captureNativeStill && !bridge?.captureNativeStillPro) {
     throw new Error('Native Camera2 still capture unavailable');
   }
   const requestId = `still-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
+  const needsLongTimeout = comp.hdr || comp.denoise || comp.antiBlur || format !== 'jpg';
+  const timeoutMs = needsLongTimeout ? 35000 : 15000;
+
   await new Promise<void>((resolve, reject) => {
     const timer = window.setTimeout(() => {
       reject(new Error('Camera capture timed out'));
-    }, 15000);
+    }, timeoutMs);
+
+    window.__filmsimNativeCaptureStatus = (id: string, label: string) => {
+      if (id === requestId && onStatus) onStatus(label);
+    };
 
     window.__filmsimNativePhotoReady = (id: string, ok: boolean, errorMsg: string) => {
       if (id !== requestId) return;
       window.clearTimeout(timer);
+      if (window.__filmsimNativeCaptureStatus) {
+        delete window.__filmsimNativeCaptureStatus;
+      }
       if (ok) resolve();
       else reject(new Error(errorMsg || 'Native camera capture failed'));
     };
 
     try {
-      bridge.captureNativeStill?.(flashMode, requestId);
+      if (typeof bridge.captureNativeStillPro === 'function') {
+        bridge.captureNativeStillPro(
+          flashMode,
+          format,
+          JSON.stringify({ settings, comp }),
+          requestId,
+        );
+      } else {
+        bridge.captureNativeStill?.(flashMode, requestId);
+      }
     } catch (err) {
       window.clearTimeout(timer);
       reject(err instanceof Error ? err : new Error('Failed to trigger native capture'));
@@ -303,8 +452,7 @@ export async function captureNativeLiveStill(
 }
 
 /**
- * Triggers full-resolution native Android Camera2 capture on a specific physical sensor
- * (used when live preview is not active via native TextureView).
+ * Legacy single-shot native capture (used only if live TextureView preview bridge is unavailable).
  */
 export async function captureNativeSensorPhoto(
   sensor: NativeCameraSensor,

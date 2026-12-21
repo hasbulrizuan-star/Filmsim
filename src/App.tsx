@@ -477,7 +477,11 @@ export function App() {
   const ingestFiles = useCallback(
     async (
       fileList: File[],
-      opts?: { openEditorAfter?: boolean; profileOverride?: FilmProfileId },
+      opts?: {
+        openEditorAfter?: boolean;
+        profileOverride?: FilmProfileId;
+        initialAdjustments?: Partial<Pick<Adjustments, 'highlights' | 'shadows'>>;
+      },
     ) => {
       if (fileList.length === 0) return;
       const totalFiles = fileList.length;
@@ -516,6 +520,14 @@ export function App() {
           const decoded = await decodeImageFile(file);
           const initialRecipe = cloneRecipe(baseRecipe);
           initialRecipe.crop = { ...DEFAULT_CROP };
+          if (opts?.initialAdjustments) {
+            if (typeof opts.initialAdjustments.highlights === 'number') {
+              initialRecipe.adjustments.highlights = opts.initialAdjustments.highlights;
+            }
+            if (typeof opts.initialAdjustments.shadows === 'number') {
+              initialRecipe.adjustments.shadows = opts.initialAdjustments.shadows;
+            }
+          }
           const item: PhotoItem = {
             id: `p-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
             name: file.name,
@@ -637,9 +649,17 @@ export function App() {
   };
 
   const handleCameraCapture = useCallback(
-    (file: File, profileId: FilmProfileId) => {
+    (
+      file: File,
+      profileId: FilmProfileId,
+      initialAdjustments?: { highlights?: number; shadows?: number },
+    ) => {
       // Keep user in the viewfinder so they can shoot rapidly, updating thumbnail live!
-      ingestFiles([file], { openEditorAfter: false, profileOverride: profileId });
+      ingestFiles([file], {
+        openEditorAfter: false,
+        profileOverride: profileId,
+        initialAdjustments,
+      });
     },
     [ingestFiles],
   );

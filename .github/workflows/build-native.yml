@@ -95,12 +95,18 @@ jobs:
               import android.content.Context;
               import android.content.Intent;
               import android.content.pm.PackageManager;
+              import android.graphics.Bitmap;
+              import android.graphics.BitmapFactory;
               import android.graphics.Color;
               import android.graphics.ImageFormat;
               import android.graphics.Matrix;
               import android.graphics.Rect;
               import android.graphics.RectF;
               import android.graphics.SurfaceTexture;
+              import android.hardware.Sensor;
+              import android.hardware.SensorEvent;
+              import android.hardware.SensorEventListener;
+              import android.hardware.SensorManager;
               import android.hardware.camera2.CameraCaptureSession;
               import android.hardware.camera2.CameraCharacteristics;
               import android.hardware.camera2.CameraDevice;
@@ -108,11 +114,14 @@ jobs:
               import android.hardware.camera2.CameraMetadata;
               import android.hardware.camera2.CaptureRequest;
               import android.hardware.camera2.CaptureResult;
+              import android.hardware.camera2.DngCreator;
               import android.hardware.camera2.TotalCaptureResult;
               import android.hardware.camera2.params.MeteringRectangle;
               import android.hardware.camera2.params.OutputConfiguration;
               import android.hardware.camera2.params.SessionConfiguration;
               import android.hardware.camera2.params.StreamConfigurationMap;
+              import android.hardware.camera2.params.TonemapCurve;
+              import android.media.ExifInterface;
               import android.media.Image;
               import android.media.ImageReader;
               import android.media.MediaScannerConnection;
@@ -126,6 +135,7 @@ jobs:
               import android.provider.Settings;
               import android.util.Base64;
               import android.util.Range;
+              import android.util.Rational;
               import android.util.Size;
               import android.util.SizeF;
               import android.view.Surface;
@@ -143,19 +153,24 @@ jobs:
               import androidx.core.content.ContextCompat;
               import com.getcapacitor.BridgeActivity;
               import com.getcapacitor.BridgeWebChromeClient;
+              import java.io.ByteArrayInputStream;
+              import java.io.ByteArrayOutputStream;
               import java.io.File;
               import java.io.FileInputStream;
               import java.io.FileOutputStream;
               import java.io.OutputStream;
               import java.nio.ByteBuffer;
+              import java.text.SimpleDateFormat;
               import java.util.ArrayList;
               import java.util.Arrays;
               import java.util.Collections;
               import java.util.Comparator;
+              import java.util.Date;
               import java.util.HashMap;
               import java.util.HashSet;
               import java.util.LinkedHashMap;
               import java.util.List;
+              import java.util.Locale;
               import java.util.Map;
               import java.util.Set;
               import java.util.UUID;
@@ -180,12 +195,16 @@ jobs:
                   private CameraCaptureSession activeSession;
                   private CaptureRequest.Builder activePreviewBuilder;
                   private ImageReader activeImageReader;
+                  private ImageReader activeRawReader;
                   private ExecutorService activeSessionExec;
+                  private final ExecutorService procExec = Executors.newSingleThreadExecutor();
                   private Surface activePreviewSurface;
 
                   private boolean nativeCameraWanted = false;
                   private boolean nativeTorchEnabled = false;
                   private boolean nativeSceneDark = false;
+                  private boolean curEnableRaw = false;
+                  private boolean curSessionHasRaw = false;
                   private int openGeneration = 0;
 
                   // Active lens parameters
@@ -203,9 +222,57 @@ jobs:
                   private CameraCharacteristics curOpenChars = null;
                   private Size curPreviewSize = new Size(1920, 1440);
                   private Size curJpegSize = new Size(4000, 3000);
+                  private Size curRawSize = null;
+
+                  // Live metering & manual/computational settings
+                  private volatile int lastAutoIso = 100;
+                  private volatile long lastAutoExpNs = 16_666_667L;
+                  private TotalCaptureResult latestPreviewResult = null;
+                  private JSONObject curSettingsJson = new JSONObject();
+                  private JSONObject curCompJson = new JSONObject();
+                  private final CameraCaptureSession.CaptureCallback previewCaptureCallback =
+                      new CameraCaptureSession.CaptureCallback() {
+                          @Override
+                          public void onCaptureCompleted(
+                              @NonNull CameraCaptureSession s,
+                              @NonNull CaptureRequest req,
+                              @NonNull TotalCaptureResult result
+                          ) {
+                              latestPreviewResult = result;
+                              Integer aeState = result.get(CaptureResult.CONTROL_AE_STATE);
+                              Integer iso = result.get(CaptureResult.SENSOR_SENSITIVITY);
+                              Long expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+                              if (iso != null && iso > 0) lastAutoIso = iso;
+                              if (expNs != null && expNs > 0L) lastAutoExpNs = expNs;
+                              if (aeState != null && aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED) {
+                                  nativeSceneDark = true;
+                              } else if (iso != null && expNs != null) {
+                                  nativeSceneDark = (iso >= 800 && expNs >= 16_000_000L) || iso >= 1600;
+                              }
+                          }
+                      };
+
+                  // Gyroscope steady-hand monitor (only active when comp.stabilize == true)
+                  private SensorManager gyroManager;
+                  private SensorEventListener gyroListener;
+                  private volatile float lastGyroMag = 0f;
+
+                  // Still / burst / RAW capture coordination (guarded by camLock)
                   private String pendingStillRequestId = null;
+                  private String activeBurstMode = null; // null | "hdr" | "denoise" | "antiblur" | "raw"
+                  private int activeBurstExpected = 0;
+                  private boolean activeBurstDetail = false;
+                  private final List<byte[]> activeBurstFrames = new ArrayList<>();
+                  private TotalCaptureResult pendingRawResult = null;
+                  private Image pendingRawImage = null;
+                  private byte[] pendingRawJpegBytes = null;
+                  private String pendingRawFormat = "raw";
+                  private int pendingRawOrientation = 90;
+                  private boolean pendingRawWantDetail = false;
 
                   private final Map<String, File> capturedFiles = new HashMap<>();
+                  private final Map<String, String> captureFilenames = new HashMap<>();
+                  private final Map<String, String> captureMimes = new HashMap<>();
 
                   @Override
                   public void onCreate(Bundle savedInstanceState) {
@@ -310,13 +377,16 @@ jobs:
 
                   @Override
                   public void onPause() {
+                      updateGyroRegistration(false);
                       closeCameraAsync();
                       super.onPause();
                   }
 
                   @Override
                   public void onDestroy() {
+                      updateGyroRegistration(false);
                       closeCameraAsync();
+                      try { procExec.shutdownNow(); } catch (Exception ignored) {}
                       if (camThread != null) {
                           try { camThread.quitSafely(); } catch (Exception ignored) {}
                       }
@@ -464,6 +534,701 @@ jobs:
                       });
                   }
 
+                  private void notifyCaptureStatus(final String requestId, final String label) {
+                      runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              if (bridge != null && bridge.getWebView() != null) {
+                                  WebView wv = bridge.getWebView();
+                                  String safeId = JSONObject.quote(requestId == null ? "" : requestId);
+                                  String safeLabel = JSONObject.quote(label == null ? "" : label);
+                                  wv.evaluateJavascript(
+                                      "if(window.__filmsimNativeCaptureStatus){window.__filmsimNativeCaptureStatus(" +
+                                      safeId + "," + safeLabel + ");}",
+                                      null
+                                  );
+                              }
+                          }
+                      });
+                  }
+
+                  private synchronized void updateGyroRegistration(boolean enable) {
+                      if (enable) {
+                          if (gyroListener != null) return;
+                          try {
+                              if (gyroManager == null) {
+                                  gyroManager = (SensorManager) getSystemService(Context.SENSOR_SERVICE);
+                              }
+                              if (gyroManager == null) return;
+                              Sensor gyro = gyroManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE);
+                              if (gyro == null) return;
+                              gyroListener = new SensorEventListener() {
+                                  @Override
+                                  public void onSensorChanged(SensorEvent event) {
+                                      if (event.values != null && event.values.length >= 3) {
+                                          float x = event.values[0];
+                                          float y = event.values[1];
+                                          float z = event.values[2];
+                                          lastGyroMag = (float) Math.sqrt(x * x + y * y + z * z);
+                                      }
+                                  }
+                                  @Override
+                                  public void onAccuracyChanged(Sensor sensor, int accuracy) {}
+                              };
+                              gyroManager.registerListener(gyroListener, gyro, SensorManager.SENSOR_DELAY_UI);
+                          } catch (Exception ignored) {}
+                      } else {
+                          if (gyroManager != null && gyroListener != null) {
+                              try { gyroManager.unregisterListener(gyroListener); } catch (Exception ignored) {}
+                          }
+                          gyroListener = null;
+                          lastGyroMag = 0f;
+                      }
+                  }
+
+                  private boolean supportsRawCamera(CameraCharacteristics cc) {
+                      if (cc == null) return false;
+                      try {
+                          int[] caps = cc.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+                          boolean hasRawCap = false;
+                          if (caps != null) {
+                              for (int c : caps) {
+                                  if (c == CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW) {
+                                      hasRawCap = true;
+                                      break;
+                                  }
+                              }
+                          }
+                          if (!hasRawCap) return false;
+                          StreamConfigurationMap map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                          if (map == null) return false;
+                          Size[] rawSizes = map.getOutputSizes(ImageFormat.RAW_SENSOR);
+                          return rawSizes != null && rawSizes.length > 0;
+                      } catch (Exception e) {
+                          return false;
+                      }
+                  }
+
+                  private Size chooseLargestRawSize(StreamConfigurationMap map) {
+                      if (map == null) return null;
+                      Size[] sizes = map.getOutputSizes(ImageFormat.RAW_SENSOR);
+                      if (sizes == null || sizes.length == 0) return null;
+                      Size best = sizes[0];
+                      long bestPx = (long) best.getWidth() * best.getHeight();
+                      for (Size s : sizes) {
+                          long px = (long) s.getWidth() * s.getHeight();
+                          if (px > bestPx) {
+                              bestPx = px;
+                              best = s;
+                          }
+                      }
+                      return best;
+                  }
+
+                  private boolean intArrayContains(int[] arr, int target) {
+                      if (arr == null) return false;
+                      for (int v : arr) {
+                          if (v == target) return true;
+                      }
+                      return false;
+                  }
+
+                  private JSONObject buildCapabilitiesJson(CameraCharacteristics targetCc, CameraCharacteristics openCc) {
+                      JSONObject c = new JSONObject();
+                      try {
+                          CameraCharacteristics cc = targetCc != null ? targetCc : openCc;
+                          Range<Integer> isoRange = cc.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+                          if (isoRange == null && openCc != null) isoRange = openCc.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+                          c.put("isoMin", isoRange != null ? isoRange.getLower() : 50);
+                          c.put("isoMax", isoRange != null ? isoRange.getUpper() : 3200);
+
+                          Range<Long> expRange = cc.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+                          if (expRange == null && openCc != null) expRange = openCc.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+                          long expMin = expRange != null ? expRange.getLower() : 100_000L;
+                          long expMax = expRange != null ? Math.min(expRange.getUpper(), 30_000_000_000L) : 1_000_000_000L;
+                          c.put("expMinNs", expMin);
+                          c.put("expMaxNs", expMax);
+
+                          Float minFocus = cc.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+                          if (minFocus == null && openCc != null) minFocus = openCc.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+                          c.put("minFocusDist", minFocus != null ? (double) minFocus : 0.0);
+
+                          Range<Integer> evRange = cc.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+                          Rational evStepRat = cc.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+                          if (evRange == null && openCc != null) evRange = openCc.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+                          if (evStepRat == null && openCc != null) evStepRat = openCc.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+                          float evStep = evStepRat != null && evStepRat.floatValue() > 0f ? evStepRat.floatValue() : (1f / 3f);
+                          c.put("evMin", evRange != null ? evRange.getLower() : -6);
+                          c.put("evMax", evRange != null ? evRange.getUpper() : 6);
+                          c.put("evStep", (double) evStep);
+
+                          c.put("supportsRaw", supportsRawCamera(targetCc) || supportsRawCamera(openCc));
+                          int[] ois = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION);
+                          c.put("supportsOis", intArrayContains(ois, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON));
+                          int[] eis = cc.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES);
+                          c.put("supportsEis", intArrayContains(eis, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON));
+                          int[] scenes = cc.get(CameraCharacteristics.CONTROL_AVAILABLE_SCENE_MODES);
+                          c.put("supportsHdrScene", intArrayContains(scenes, CameraMetadata.CONTROL_SCENE_MODE_HDR));
+                          int[] tonemaps = cc.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES);
+                          c.put("supportsTonemap", intArrayContains(tonemaps, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE));
+                          c.put("hasFlash", Boolean.TRUE.equals(cc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE))
+                              || (openCc != null && Boolean.TRUE.equals(openCc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE))));
+                      } catch (Exception ignored) {}
+                      return c;
+                  }
+
+                  private TonemapCurve buildHighlightShadowCurve(int highlights, int shadows) {
+                      final int n = 32;
+                      float[] pts = new float[n * 2];
+                      float h = Math.max(-1f, Math.min(1f, highlights / 100f));
+                      float s = Math.max(-1f, Math.min(1f, shadows / 100f));
+                      float prevY = 0f;
+                      for (int i = 0; i < n; i++) {
+                          float x = (float) i / (n - 1);
+                          // Smooth shadow bell peaking around x = 0.22
+                          float sw = (float) (Math.pow(1.0 - x, 2.2) * Math.min(1.0, x * 5.0));
+                          // Smooth highlight bell peaking around x = 0.78
+                          float hw = (float) (Math.pow(x, 2.2) * Math.min(1.0, (1.0 - x) * 5.0));
+                          float y = x + s * 0.28f * sw + h * 0.26f * hw;
+                          if (i == 0) y = Math.max(0f, s > 0f ? s * 0.02f : 0f);
+                          if (i == n - 1) y = 1f;
+                          y = Math.max(prevY, Math.min(1f, y));
+                          prevY = y;
+                          pts[i * 2] = x;
+                          pts[i * 2 + 1] = y;
+                      }
+                      return new TonemapCurve(pts, pts, pts);
+                  }
+
+                  private void applyControlsToBuilder(
+                      CaptureRequest.Builder builder,
+                      CameraCharacteristics openCc,
+                      CameraCharacteristics targetCc,
+                      String facing,
+                      JSONObject settings,
+                      JSONObject comp,
+                      boolean forStill,
+                      String flashMode,
+                      Integer evOverrideSteps,
+                      Float expMultiplier
+                  ) {
+                      if (builder == null) return;
+                      CameraCharacteristics cc = targetCc != null ? targetCc : openCc;
+                      if (cc == null) return;
+                      if (settings == null) settings = new JSONObject();
+                      if (comp == null) comp = new JSONObject();
+
+                      String mode = settings.optString("mode", "auto");
+                      boolean hasManualIso = !settings.isNull("iso") && settings.optInt("iso", -1) > 0;
+                      boolean hasManualExp = !settings.isNull("exposureTimeNs") && settings.optLong("exposureTimeNs", -1L) > 0L;
+                      boolean manualAe = "manual".equals(mode) && (hasManualIso || hasManualExp);
+
+                      Range<Integer> isoRange = cc.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE);
+                      Range<Long> expRange = cc.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE);
+                      Range<Integer> evRange = cc.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE);
+                      Rational evStepRat = cc.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP);
+                      float evStep = (evStepRat != null && evStepRat.floatValue() > 0f) ? evStepRat.floatValue() : (1f / 3f);
+
+                      try {
+                          if (manualAe && isoRange != null && expRange != null) {
+                              builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
+                              builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF);
+                              int isoVal = hasManualIso ? settings.optInt("iso", lastAutoIso) : lastAutoIso;
+                              isoVal = Math.max(isoRange.getLower(), Math.min(isoRange.getUpper(), isoVal));
+                              long expVal = hasManualExp ? settings.optLong("exposureTimeNs", lastAutoExpNs) : lastAutoExpNs;
+                              if (expMultiplier != null && expMultiplier > 0.05f) {
+                                  expVal = Math.round(expVal * expMultiplier);
+                              }
+                              expVal = Math.max(expRange.getLower(), Math.min(Math.min(expRange.getUpper(), 30_000_000_000L), expVal));
+                              builder.set(CaptureRequest.SENSOR_SENSITIVITY, isoVal);
+                              builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expVal);
+                              if (forStill) {
+                                  builder.set(CaptureRequest.FLASH_MODE,
+                                      ("on".equals(flashMode) && "environment".equals(facing))
+                                          ? CaptureRequest.FLASH_MODE_TORCH
+                                          : CaptureRequest.FLASH_MODE_OFF);
+                              } else {
+                                  builder.set(CaptureRequest.FLASH_MODE,
+                                      (nativeTorchEnabled && "environment".equals(facing))
+                                          ? CaptureRequest.FLASH_MODE_TORCH
+                                          : CaptureRequest.FLASH_MODE_OFF);
+                              }
+                          } else {
+                              builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
+                              if (forStill) {
+                                  if ("on".equals(flashMode) && "environment".equals(facing)) {
+                                      builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH);
+                                  } else if ("auto".equals(flashMode) && "environment".equals(facing)) {
+                                      builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
+                                  } else if (nativeTorchEnabled && "environment".equals(facing)) {
+                                      builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                                      builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH);
+                                  } else {
+                                      builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                                      builder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+                                  }
+                              } else {
+                                  builder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                                  builder.set(CaptureRequest.FLASH_MODE,
+                                      (nativeTorchEnabled && "environment".equals(facing))
+                                          ? CaptureRequest.FLASH_MODE_TORCH
+                                          : CaptureRequest.FLASH_MODE_OFF);
+                              }
+                              if (evRange != null) {
+                                  int evSteps = evOverrideSteps != null
+                                      ? evOverrideSteps
+                                      : Math.round((float) settings.optDouble("evComp", 0.0) / evStep);
+                                  evSteps = Math.max(evRange.getLower(), Math.min(evRange.getUpper(), evSteps));
+                                  builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, evSteps);
+                              }
+                          }
+                      } catch (Exception ignored) {}
+
+                      // Focus: manual focus distance if set and supported, else continuous AF
+                      try {
+                          Float minFocus = cc.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE);
+                          boolean hasManualFocus = !settings.isNull("focusDistance") && minFocus != null && minFocus > 0f;
+                          if (hasManualFocus) {
+                              float dist = (float) Math.max(0.0, Math.min(minFocus, settings.optDouble("focusDistance", 0.0)));
+                              builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF);
+                              builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, dist);
+                          } else {
+                              builder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                          }
+                      } catch (Exception ignored) {}
+
+                      // White Balance preset
+                      try {
+                          int[] wbModes = cc.get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES);
+                          String wbStr = settings.optString("wbMode", "auto");
+                          int desiredWb = CaptureRequest.CONTROL_AWB_MODE_AUTO;
+                          if ("daylight".equals(wbStr)) desiredWb = CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT;
+                          else if ("cloudy".equals(wbStr)) desiredWb = CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT;
+                          else if ("shade".equals(wbStr)) desiredWb = CaptureRequest.CONTROL_AWB_MODE_SHADE;
+                          else if ("incandescent".equals(wbStr)) desiredWb = CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT;
+                          else if ("fluorescent".equals(wbStr)) desiredWb = CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT;
+                          if (intArrayContains(wbModes, desiredWb)) {
+                              builder.set(CaptureRequest.CONTROL_AWB_MODE, desiredWb);
+                          } else {
+                              builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO);
+                          }
+                      } catch (Exception ignored) {}
+
+                      // Pre-capture Highlights & Shadows ISP curve
+                      try {
+                          int hl = settings.optInt("highlights", 0);
+                          int sh = settings.optInt("shadows", 0);
+                          int[] tmModes = cc.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES);
+                          if ((hl != 0 || sh != 0) && intArrayContains(tmModes, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)) {
+                              builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE);
+                              builder.set(CaptureRequest.TONEMAP_CURVE, buildHighlightShadowCurve(hl, sh));
+                          }
+                      } catch (Exception ignored) {}
+
+                      // Computational photography ISP toggles (all OFF by default)
+                      boolean wantStab = comp.optBoolean("stabilize", false);
+                      boolean wantDenoise = comp.optBoolean("denoise", false);
+                      boolean wantDetail = comp.optBoolean("detail", false);
+                      try {
+                          int[] ois = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION);
+                          int[] eis = cc.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES);
+                          if (wantStab) {
+                              if (intArrayContains(ois, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
+                                  builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON);
+                              } else if (intArrayContains(eis, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON)) {
+                                  builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON);
+                              }
+                          }
+                      } catch (Exception ignored) {}
+                      try {
+                          int[] nrModes = cc.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES);
+                          if (wantDenoise && intArrayContains(nrModes, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
+                              builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY);
+                          }
+                      } catch (Exception ignored) {}
+                      try {
+                          int[] edgeModes = cc.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES);
+                          if (wantDetail && intArrayContains(edgeModes, CameraMetadata.EDGE_MODE_HIGH_QUALITY)) {
+                              builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY);
+                          }
+                      } catch (Exception ignored) {}
+                  }
+
+                  private int exifOrientationFromDegrees(int deg) {
+                      int norm = ((deg % 360) + 360) % 360;
+                      if (norm == 90) return ExifInterface.ORIENTATION_ROTATE_90;
+                      if (norm == 180) return ExifInterface.ORIENTATION_ROTATE_180;
+                      if (norm == 270) return ExifInterface.ORIENTATION_ROTATE_270;
+                      return ExifInterface.ORIENTATION_NORMAL;
+                  }
+
+                  private Bitmap decodeAndOrient(byte[] bytes, int maxEdge) {
+                      BitmapFactory.Options bounds = new BitmapFactory.Options();
+                      bounds.inJustDecodeBounds = true;
+                      BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+                      int w = bounds.outWidth;
+                      int h = bounds.outHeight;
+                      int sample = 1;
+                      int longest = Math.max(w, h);
+                      while (longest / sample > maxEdge) {
+                          sample *= 2;
+                      }
+                      BitmapFactory.Options opts = new BitmapFactory.Options();
+                      opts.inSampleSize = sample;
+                      opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                      Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+                      if (bmp == null) return null;
+
+                      int rotDeg = 0;
+                      try {
+                          ExifInterface exif = new ExifInterface(new ByteArrayInputStream(bytes));
+                          int ori = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+                          if (ori == ExifInterface.ORIENTATION_ROTATE_90) rotDeg = 90;
+                          else if (ori == ExifInterface.ORIENTATION_ROTATE_180) rotDeg = 180;
+                          else if (ori == ExifInterface.ORIENTATION_ROTATE_270) rotDeg = 270;
+                      } catch (Exception ignored) {}
+
+                      if (rotDeg != 0) {
+                          Matrix m = new Matrix();
+                          m.postRotate(rotDeg);
+                          Bitmap rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), m, true);
+                          if (rotated != bmp) bmp.recycle();
+                          return rotated;
+                      }
+                      return bmp;
+                  }
+
+                  private double scoreJpegSharpness(byte[] jpegBytes) {
+                      Bitmap bmp = null;
+                      try {
+                          bmp = decodeAndOrient(jpegBytes, 320);
+                          if (bmp == null) return 0.0;
+                          int w = bmp.getWidth();
+                          int h = bmp.getHeight();
+                          if (w < 3 || h < 3) return 0.0;
+                          int[] px = new int[w * h];
+                          bmp.getPixels(px, 0, w, 0, 0, w, h);
+                          double sum = 0.0;
+                          double sumSq = 0.0;
+                          int count = 0;
+                          for (int y = 1; y < h - 1; y++) {
+                              int row = y * w;
+                              for (int x = 1; x < w - 1; x++) {
+                                  int idx = row + x;
+                                  int c = px[idx];
+                                  int l = px[idx - 1];
+                                  int r = px[idx + 1];
+                                  int u = px[idx - w];
+                                  int d = px[idx + w];
+                                  int yc = (77 * ((c >> 16) & 255) + 150 * ((c >> 8) & 255) + 29 * (c & 255)) >> 8;
+                                  int yl = (77 * ((l >> 16) & 255) + 150 * ((l >> 8) & 255) + 29 * (l & 255)) >> 8;
+                                  int yr = (77 * ((r >> 16) & 255) + 150 * ((r >> 8) & 255) + 29 * (r & 255)) >> 8;
+                                  int yu = (77 * ((u >> 16) & 255) + 150 * ((u >> 8) & 255) + 29 * (u & 255)) >> 8;
+                                  int yd = (77 * ((d >> 16) & 255) + 150 * ((d >> 8) & 255) + 29 * (d & 255)) >> 8;
+                                  double lap = (yl + yr + yu + yd) - 4.0 * yc;
+                                  sum += lap;
+                                  sumSq += lap * lap;
+                                  count++;
+                              }
+                          }
+                          if (count == 0) return 0.0;
+                          double mean = sum / count;
+                          return (sumSq / count) - (mean * mean);
+                      } catch (Exception e) {
+                          return 0.0;
+                      } finally {
+                          if (bmp != null) bmp.recycle();
+                      }
+                  }
+
+                  private Bitmap applyUnsharpMask(Bitmap src, float amount) {
+                      int w = src.getWidth();
+                      int h = src.getHeight();
+                      int[] in = new int[w * h];
+                      int[] out = new int[w * h];
+                      src.getPixels(in, 0, w, 0, 0, w, h);
+                      System.arraycopy(in, 0, out, 0, in.length);
+                      for (int y = 1; y < h - 1; y++) {
+                          int row = y * w;
+                          for (int x = 1; x < w - 1; x++) {
+                              int idx = row + x;
+                              int c = in[idx];
+                              int l = in[idx - 1];
+                              int r = in[idx + 1];
+                              int u = in[idx - w];
+                              int d = in[idx + w];
+                              int cr = (c >> 16) & 255, cg = (c >> 8) & 255, cb = c & 255;
+                              int ar = (((l >> 16) & 255) + ((r >> 16) & 255) + ((u >> 16) & 255) + ((d >> 16) & 255)) >> 2;
+                              int ag = (((l >> 8) & 255) + ((r >> 8) & 255) + ((u >> 8) & 255) + ((d >> 8) & 255)) >> 2;
+                              int ab = ((l & 255) + (r & 255) + (u & 255) + (d & 255)) >> 2;
+                              int nr = Math.max(0, Math.min(255, Math.round(cr + amount * (cr - ar))));
+                              int ng = Math.max(0, Math.min(255, Math.round(cg + amount * (cg - ag))));
+                              int nb = Math.max(0, Math.min(255, Math.round(cb + amount * (cb - ab))));
+                              out[idx] = 0xFF000000 | (nr << 16) | (ng << 8) | nb;
+                          }
+                      }
+                      Bitmap res = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                      res.setPixels(out, 0, w, 0, 0, w, h);
+                      return res;
+                  }
+
+                  private byte[] mergeHdrFrames(List<byte[]> frames, boolean applyDetail) throws Exception {
+                      List<Bitmap> bitmaps = new ArrayList<>();
+                      Bitmap out = null;
+                      try {
+                          for (byte[] b : frames) {
+                              Bitmap bmp = decodeAndOrient(b, 3200);
+                              if (bmp != null) bitmaps.add(bmp);
+                          }
+                          if (bitmaps.isEmpty()) throw new Exception("No valid HDR frames");
+                          int w = bitmaps.get(0).getWidth();
+                          int h = bitmaps.get(0).getHeight();
+                          for (Bitmap bmp : bitmaps) {
+                              w = Math.min(w, bmp.getWidth());
+                              h = Math.min(h, bmp.getHeight());
+                          }
+                          int n = bitmaps.size();
+                          int[][] rows = new int[n][w];
+                          int[] outRow = new int[w];
+                          out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                          final float invTwoSigmaSq = 1f / (2f * 0.22f * 0.22f);
+                          for (int y = 0; y < h; y++) {
+                              for (int i = 0; i < n; i++) {
+                                  bitmaps.get(i).getPixels(rows[i], 0, w, 0, y, w, 1);
+                              }
+                              for (int x = 0; x < w; x++) {
+                                  float wSum = 0f, rSum = 0f, gSum = 0f, bSum = 0f;
+                                  for (int i = 0; i < n; i++) {
+                                      int p = rows[i][x];
+                                      float r = ((p >> 16) & 255) / 255f;
+                                      float g = ((p >> 8) & 255) / 255f;
+                                      float b = (p & 255) / 255f;
+                                      float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                                      float d = lum - 0.5f;
+                                      float wt = (float) Math.exp(-(d * d) * invTwoSigmaSq) + 0.02f;
+                                      wSum += wt;
+                                      rSum += r * wt;
+                                      gSum += g * wt;
+                                      bSum += b * wt;
+                                  }
+                                  int nr = Math.max(0, Math.min(255, Math.round((rSum / wSum) * 255f)));
+                                  int ng = Math.max(0, Math.min(255, Math.round((gSum / wSum) * 255f)));
+                                  int nb = Math.max(0, Math.min(255, Math.round((bSum / wSum) * 255f)));
+                                  outRow[x] = 0xFF000000 | (nr << 16) | (ng << 8) | nb;
+                              }
+                              out.setPixels(outRow, 0, w, 0, y, w, 1);
+                          }
+                          if (applyDetail) {
+                              Bitmap sharp = applyUnsharpMask(out, 0.35f);
+                              out.recycle();
+                              out = sharp;
+                          }
+                          ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                          out.compress(Bitmap.CompressFormat.JPEG, 95, baos);
+                          return baos.toByteArray();
+                      } finally {
+                          for (Bitmap b : bitmaps) {
+                              if (b != null && !b.isRecycled()) b.recycle();
+                          }
+                          if (out != null && !out.isRecycled()) out.recycle();
+                      }
+                  }
+
+                  private byte[] mergeDenoiseFrames(List<byte[]> frames, boolean applyDetail) throws Exception {
+                      List<Bitmap> bitmaps = new ArrayList<>();
+                      Bitmap out = null;
+                      try {
+                          for (byte[] b : frames) {
+                              Bitmap bmp = decodeAndOrient(b, 3200);
+                              if (bmp != null) bitmaps.add(bmp);
+                          }
+                          if (bitmaps.isEmpty()) throw new Exception("No valid denoise frames");
+                          int refIdx = bitmaps.size() / 2;
+                          int w = bitmaps.get(0).getWidth();
+                          int h = bitmaps.get(0).getHeight();
+                          for (Bitmap bmp : bitmaps) {
+                              w = Math.min(w, bmp.getWidth());
+                              h = Math.min(h, bmp.getHeight());
+                          }
+                          int n = bitmaps.size();
+                          int[][] rows = new int[n][w];
+                          int[] outRow = new int[w];
+                          out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                          for (int y = 0; y < h; y++) {
+                              for (int i = 0; i < n; i++) {
+                                  bitmaps.get(i).getPixels(rows[i], 0, w, 0, y, w, 1);
+                              }
+                              for (int x = 0; x < w; x++) {
+                                  int rp = rows[refIdx][x];
+                                  int rr = (rp >> 16) & 255, rg = (rp >> 8) & 255, rb = rp & 255;
+                                  float wSum = 1f, rSum = rr, gSum = rg, bSum = rb;
+                                  for (int i = 0; i < n; i++) {
+                                      if (i == refIdx) continue;
+                                      int p = rows[i][x];
+                                      int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
+                                      int diff = Math.abs(r - rr) + Math.abs(g - rg) + Math.abs(b - rb);
+                                      if (diff <= 96) {
+                                          float wt = diff <= 32 ? 1f : (1f - (diff - 32f) / 64f);
+                                          wSum += wt;
+                                          rSum += r * wt;
+                                          gSum += g * wt;
+                                          bSum += b * wt;
+                                      }
+                                  }
+                                  int nr = Math.max(0, Math.min(255, Math.round(rSum / wSum)));
+                                  int ng = Math.max(0, Math.min(255, Math.round(gSum / wSum)));
+                                  int nb = Math.max(0, Math.min(255, Math.round(bSum / wSum)));
+                                  outRow[x] = 0xFF000000 | (nr << 16) | (ng << 8) | nb;
+                              }
+                              out.setPixels(outRow, 0, w, 0, y, w, 1);
+                          }
+                          if (applyDetail) {
+                              Bitmap sharp = applyUnsharpMask(out, 0.35f);
+                              out.recycle();
+                              out = sharp;
+                          }
+                          ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                          out.compress(Bitmap.CompressFormat.JPEG, 95, baos);
+                          return baos.toByteArray();
+                      } finally {
+                          for (Bitmap b : bitmaps) {
+                              if (b != null && !b.isRecycled()) b.recycle();
+                          }
+                          if (out != null && !out.isRecycled()) out.recycle();
+                      }
+                  }
+
+                  private byte[] sharpenJpegBytes(byte[] bytes) {
+                      Bitmap bmp = null;
+                      Bitmap sharp = null;
+                      try {
+                          bmp = decodeAndOrient(bytes, 3600);
+                          if (bmp == null) return bytes;
+                          sharp = applyUnsharpMask(bmp, 0.38f);
+                          ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                          sharp.compress(Bitmap.CompressFormat.JPEG, 95, baos);
+                          return baos.toByteArray();
+                      } catch (Exception e) {
+                          return bytes;
+                      } finally {
+                          if (bmp != null && !bmp.isRecycled()) bmp.recycle();
+                          if (sharp != null && !sharp.isRecycled()) sharp.recycle();
+                      }
+                  }
+
+                  private void saveCopyToDcim(byte[] bytes, String filename, String mime) {
+                      try {
+                          if (Build.VERSION.SDK_INT >= 29) {
+                              ContentResolver resolver = getContentResolver();
+                              ContentValues values = new ContentValues();
+                              values.put(MediaStore.MediaColumns.DISPLAY_NAME, filename);
+                              values.put(MediaStore.MediaColumns.MIME_TYPE, mime);
+                              values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DCIM + "/FilmSim");
+                              values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                              Uri uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                              if (uri != null) {
+                                  OutputStream os = resolver.openOutputStream(uri);
+                                  if (os != null) {
+                                      os.write(bytes);
+                                      os.flush();
+                                      os.close();
+                                  }
+                                  values.clear();
+                                  values.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                                  resolver.update(uri, values, null, null);
+                              }
+                          } else {
+                              File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM), "FilmSim");
+                              if (!dir.exists()) dir.mkdirs();
+                              File out = new File(dir, filename);
+                              FileOutputStream fos = new FileOutputStream(out);
+                              fos.write(bytes);
+                              fos.flush();
+                              fos.close();
+                              MediaScannerConnection.scanFile(this, new String[]{ out.getAbsolutePath() }, null, null);
+                          }
+                      } catch (Exception ignored) {}
+                  }
+
+                  private void writeCaptureResult(String reqId, byte[] bytes, String filename, String mime) throws Exception {
+                      File out = new File(getCacheDir(), "filmsim_" + reqId + (mime.contains("dng") ? ".dng" : ".jpg"));
+                      FileOutputStream fos = new FileOutputStream(out);
+                      fos.write(bytes);
+                      fos.flush();
+                      fos.close();
+                      synchronized (capturedFiles) {
+                          capturedFiles.put(reqId, out);
+                          captureFilenames.put(reqId, filename);
+                          captureMimes.put(reqId, mime);
+                      }
+                  }
+
+                  private void tryFinalizeRawCapture() {
+                      final String reqId;
+                      final String format;
+                      final TotalCaptureResult rawRes;
+                      final Image rawImg;
+                      final byte[] jpgBytes;
+                      final CameraCharacteristics cc;
+                      final int orientation;
+                      final boolean wantDetail;
+
+                      synchronized (camLock) {
+                          if (!"raw".equals(activeBurstMode) || pendingStillRequestId == null) return;
+                          if (pendingRawResult == null || pendingRawImage == null) return;
+                          if ("raw+jpg".equals(pendingRawFormat) && pendingRawJpegBytes == null) return;
+                          reqId = pendingStillRequestId;
+                          format = pendingRawFormat;
+                          rawRes = pendingRawResult;
+                          rawImg = pendingRawImage;
+                          jpgBytes = pendingRawJpegBytes;
+                          cc = curTargetChars != null ? curTargetChars : curOpenChars;
+                          orientation = pendingRawOrientation;
+                          wantDetail = pendingRawWantDetail;
+                          pendingStillRequestId = null;
+                          activeBurstMode = null;
+                          pendingRawResult = null;
+                          pendingRawImage = null;
+                          pendingRawJpegBytes = null;
+                      }
+
+                      notifyCaptureStatus(reqId, "Writing DNG RAW…");
+                      procExec.execute(new Runnable() {
+                          @Override
+                          public void run() {
+                              DngCreator dng = null;
+                              try {
+                                  String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+                                  String dngName = "RAW_" + stamp + "_" + curEquiv35mm + "mm.dng";
+                                  String jpgName = "IMG_" + stamp + "_" + curEquiv35mm + "mm.jpg";
+                                  ByteArrayOutputStream dngOut = new ByteArrayOutputStream();
+                                  dng = new DngCreator(cc, rawRes);
+                                  dng.setOrientation(exifOrientationFromDegrees(orientation));
+                                  dng.writeImage(dngOut, rawImg);
+                                  byte[] dngBytes = dngOut.toByteArray();
+
+                                  // Always archive RAW .dng to DCIM/FilmSim on device
+                                  saveCopyToDcim(dngBytes, dngName, "image/x-adobe-dng");
+
+                                  if ("raw+jpg".equals(format) && jpgBytes != null) {
+                                      byte[] finalJpg = wantDetail ? sharpenJpegBytes(jpgBytes) : jpgBytes;
+                                      writeCaptureResult(reqId, finalJpg, jpgName, "image/jpeg");
+                                  } else {
+                                      writeCaptureResult(reqId, dngBytes, dngName, "image/x-adobe-dng");
+                                  }
+                                  notifyNativePhotoReady(reqId, true, "");
+                              } catch (Exception e) {
+                                  notifyNativePhotoReady(reqId, false, e.getMessage());
+                              } finally {
+                                  if (dng != null) {
+                                      try { dng.close(); } catch (Exception ignored) {}
+                                  }
+                                  try { rawImg.close(); } catch (Exception ignored) {}
+                              }
+                          }
+                      });
+                  }
+
                   private void configurePreviewTransform(final int viewW, final int viewH, final int previewW, final int previewH, final boolean isFront) {
                       runOnUiThread(new Runnable() {
                           @Override
@@ -561,6 +1326,16 @@ jobs:
 
                   private void closeCameraLocked() {
                       pendingStillRequestId = null;
+                      activeBurstMode = null;
+                      activeBurstExpected = 0;
+                      activeBurstFrames.clear();
+                      pendingRawResult = null;
+                      if (pendingRawImage != null) {
+                          try { pendingRawImage.close(); } catch (Exception ignored) {}
+                          pendingRawImage = null;
+                      }
+                      pendingRawJpegBytes = null;
+                      curSessionHasRaw = false;
                       if (activeSession != null) {
                           try { activeSession.stopRepeating(); } catch (Exception ignored) {}
                           try { activeSession.close(); } catch (Exception ignored) {}
@@ -573,6 +1348,10 @@ jobs:
                       if (activeImageReader != null) {
                           try { activeImageReader.close(); } catch (Exception ignored) {}
                           activeImageReader = null;
+                      }
+                      if (activeRawReader != null) {
+                          try { activeRawReader.close(); } catch (Exception ignored) {}
+                          activeRawReader = null;
                       }
                       if (activePreviewSurface != null) {
                           try { activePreviewSurface.release(); } catch (Exception ignored) {}
@@ -724,52 +1503,178 @@ jobs:
                           }
                           final Size jpegSize = chooseBestJpegSize(map);
                           final Size previewSize = chooseBestPreviewSize(map, jpegSize);
+                          final boolean wantRawSession;
+                          synchronized (camLock) {
+                              wantRawSession = curEnableRaw && (supportsRawCamera(targetCc) || supportsRawCamera(openCc));
+                          }
+                          final Size rawSize = wantRawSession ? chooseLargestRawSize(map) : null;
+                          final boolean sessionHasRaw = rawSize != null;
 
                           final ImageReader reader = ImageReader.newInstance(
-                              jpegSize.getWidth(), jpegSize.getHeight(), ImageFormat.JPEG, 2
+                              jpegSize.getWidth(), jpegSize.getHeight(), ImageFormat.JPEG, 4
                           );
                           reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
                               @Override
                               public void onImageAvailable(ImageReader r) {
                                   Image image = null;
-                                  String reqId;
-                                  synchronized (camLock) {
-                                      reqId = pendingStillRequestId;
-                                      pendingStillRequestId = null;
-                                  }
                                   try {
-                                      image = r.acquireLatestImage();
-                                      if (image == null) {
-                                          if (reqId != null) notifyNativePhotoReady(reqId, false, "Empty camera frame");
-                                          return;
-                                      }
-                                      if (reqId == null) return;
+                                      image = r.acquireNextImage();
+                                      if (image == null) return;
                                       ByteBuffer buffer = image.getPlanes()[0].getBuffer();
-                                      byte[] bytes = new byte[buffer.remaining()];
+                                      final byte[] bytes = new byte[buffer.remaining()];
                                       buffer.get(bytes);
-                                      File out = new File(getCacheDir(), "filmsim_" + reqId + ".jpg");
-                                      FileOutputStream fos = new FileOutputStream(out);
-                                      fos.write(bytes);
-                                      fos.flush();
-                                      fos.close();
-                                      synchronized (capturedFiles) {
-                                          capturedFiles.put(reqId, out);
+                                      image.close();
+                                      image = null;
+
+                                      final String reqId;
+                                      final String bMode;
+                                      final List<byte[]> readyFrames;
+                                      final boolean wantDetail;
+
+                                      synchronized (camLock) {
+                                          reqId = pendingStillRequestId;
+                                          bMode = activeBurstMode;
+                                          wantDetail = activeBurstDetail;
+                                          if (reqId == null) return;
+
+                                          if ("raw".equals(bMode)) {
+                                              if ("raw+jpg".equals(pendingRawFormat)) {
+                                                  pendingRawJpegBytes = bytes;
+                                                  tryFinalizeRawCapture();
+                                              }
+                                              return;
+                                          }
+
+                                          if (bMode != null && activeBurstExpected > 1) {
+                                              activeBurstFrames.add(bytes);
+                                              if (activeBurstFrames.size() < activeBurstExpected) {
+                                                  notifyCaptureStatus(reqId, "Frame " + (activeBurstFrames.size() + 1) + " / " + activeBurstExpected + "…");
+                                                  return;
+                                              }
+                                              readyFrames = new ArrayList<>(activeBurstFrames);
+                                              activeBurstFrames.clear();
+                                              pendingStillRequestId = null;
+                                              activeBurstMode = null;
+                                              activeBurstExpected = 0;
+                                          } else {
+                                              readyFrames = null;
+                                              pendingStillRequestId = null;
+                                              activeBurstMode = null;
+                                              activeBurstExpected = 0;
+                                          }
                                       }
-                                      notifyNativePhotoReady(reqId, true, "");
+
+                                      if (readyFrames == null) {
+                                          procExec.execute(new Runnable() {
+                                              @Override
+                                              public void run() {
+                                                  try {
+                                                      byte[] finalBytes = wantDetail ? sharpenJpegBytes(bytes) : bytes;
+                                                      String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+                                                      String name = "IMG_" + stamp + "_" + curEquiv35mm + "mm.jpg";
+                                                      writeCaptureResult(reqId, finalBytes, name, "image/jpeg");
+                                                      notifyNativePhotoReady(reqId, true, "");
+                                                  } catch (Exception e) {
+                                                      notifyNativePhotoReady(reqId, false, e.getMessage());
+                                                  }
+                                              }
+                                          });
+                                      } else {
+                                          final String procMode = bMode;
+                                          procExec.execute(new Runnable() {
+                                              @Override
+                                              public void run() {
+                                                  try {
+                                                      byte[] outBytes;
+                                                      if ("hdr".equals(procMode)) {
+                                                          notifyCaptureStatus(reqId, "Merging HDR…");
+                                                          outBytes = mergeHdrFrames(readyFrames, wantDetail);
+                                                      } else if ("denoise".equals(procMode)) {
+                                                          notifyCaptureStatus(reqId, "Reducing noise…");
+                                                          outBytes = mergeDenoiseFrames(readyFrames, wantDetail);
+                                                      } else {
+                                                          notifyCaptureStatus(reqId, "Picking sharpest frame…");
+                                                          byte[] best = readyFrames.get(0);
+                                                          double bestScore = -1.0;
+                                                          for (byte[] frame : readyFrames) {
+                                                              double s = scoreJpegSharpness(frame);
+                                                              if (s > bestScore) {
+                                                                  bestScore = s;
+                                                                  best = frame;
+                                                              }
+                                                          }
+                                                          outBytes = wantDetail ? sharpenJpegBytes(best) : best;
+                                                      }
+                                                      String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+                                                      String name = "IMG_" + stamp + "_" + curEquiv35mm + "mm.jpg";
+                                                      writeCaptureResult(reqId, outBytes, name, "image/jpeg");
+                                                      notifyNativePhotoReady(reqId, true, "");
+                                                  } catch (Exception e) {
+                                                      notifyNativePhotoReady(reqId, false, e.getMessage());
+                                                  }
+                                              }
+                                          });
+                                      }
                                   } catch (Exception e) {
+                                      String reqId;
+                                      synchronized (camLock) {
+                                          reqId = pendingStillRequestId;
+                                          pendingStillRequestId = null;
+                                          activeBurstMode = null;
+                                          activeBurstFrames.clear();
+                                      }
                                       if (reqId != null) notifyNativePhotoReady(reqId, false, e.getMessage());
                                   } finally {
-                                      if (image != null) image.close();
+                                      if (image != null) {
+                                          try { image.close(); } catch (Exception ignored) {}
+                                      }
                                   }
                               }
                           }, camHandler);
 
+                          final ImageReader rawReader = sessionHasRaw
+                              ? ImageReader.newInstance(rawSize.getWidth(), rawSize.getHeight(), ImageFormat.RAW_SENSOR, 2)
+                              : null;
+                          if (rawReader != null) {
+                              rawReader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
+                                  @Override
+                                  public void onImageAvailable(ImageReader r) {
+                                      Image img = null;
+                                      try {
+                                          img = r.acquireNextImage();
+                                          if (img == null) return;
+                                          synchronized (camLock) {
+                                              if (!"raw".equals(activeBurstMode) || pendingStillRequestId == null) {
+                                                  img.close();
+                                                  img = null;
+                                                  return;
+                                              }
+                                              if (pendingRawImage != null) {
+                                                  try { pendingRawImage.close(); } catch (Exception ignored) {}
+                                              }
+                                              pendingRawImage = img;
+                                              img = null;
+                                          }
+                                          tryFinalizeRawCapture();
+                                      } catch (Exception e) {
+                                          if (img != null) {
+                                              try { img.close(); } catch (Exception ignored) {}
+                                          }
+                                      }
+                                  }
+                              }, camHandler);
+                          }
+
                           synchronized (camLock) {
                               if (gen != openGeneration || !nativeCameraWanted) {
                                   reader.close();
+                                  if (rawReader != null) rawReader.close();
                                   return;
                               }
                               activeImageReader = reader;
+                              activeRawReader = rawReader;
+                              curSessionHasRaw = sessionHasRaw;
+                              curRawSize = rawSize;
                               curOpenChars = openCc;
                               curTargetChars = targetCc;
                               curPreviewSize = previewSize;
@@ -802,6 +1707,7 @@ jobs:
                                       );
                                       final Surface previewSurface = new Surface(st);
                                       final Surface captureSurface = reader.getSurface();
+                                      final Surface rawSurface = rawReader != null ? rawReader.getSurface() : null;
                                       synchronized (camLock) {
                                           activePreviewSurface = previewSurface;
                                       }
@@ -819,41 +1725,21 @@ jobs:
                                               try {
                                                   CaptureRequest.Builder previewBuilder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW);
                                                   previewBuilder.addTarget(previewSurface);
-                                                  previewBuilder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
-                                                  previewBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
-                                                  previewBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
-                                                  if (nativeTorchEnabled && "environment".equals(facing)) {
-                                                      previewBuilder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH);
-                                                  } else {
-                                                      previewBuilder.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
+                                                  JSONObject sJson;
+                                                  JSONObject cJson;
+                                                  synchronized (camLock) {
+                                                      sJson = curSettingsJson;
+                                                      cJson = curCompJson;
+                                                      activePreviewBuilder = previewBuilder;
                                                   }
+                                                  applyControlsToBuilder(previewBuilder, openCc, targetCc, facing, sJson, cJson, false, "off", null, null);
                                                   if (useZoom) {
                                                       applyZoomOnBuilder(previewBuilder, openCc, zoomToUse);
                                                   }
 
-                                                  synchronized (camLock) {
-                                                      activePreviewBuilder = previewBuilder;
-                                                  }
-
                                                   session.setRepeatingRequest(
                                                       previewBuilder.build(),
-                                                      new CameraCaptureSession.CaptureCallback() {
-                                                          @Override
-                                                          public void onCaptureCompleted(
-                                                              @NonNull CameraCaptureSession s,
-                                                              @NonNull CaptureRequest req,
-                                                              @NonNull TotalCaptureResult result
-                                                          ) {
-                                                              Integer aeState = result.get(CaptureResult.CONTROL_AE_STATE);
-                                                              Integer iso = result.get(CaptureResult.SENSOR_SENSITIVITY);
-                                                              Long expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
-                                                              if (aeState != null && aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED) {
-                                                                  nativeSceneDark = true;
-                                                              } else if (iso != null && expNs != null) {
-                                                                  nativeSceneDark = (iso >= 800 && expNs >= 16_000_000L) || iso >= 1600;
-                                                              }
-                                                          }
-                                                      },
+                                                      previewCaptureCallback,
                                                       camHandler
                                                   );
 
@@ -868,6 +1754,7 @@ jobs:
                                                   info.put("previewHeight", previewSize.getHeight());
                                                   info.put("jpegWidth", jpegSize.getWidth());
                                                   info.put("jpegHeight", jpegSize.getHeight());
+                                                  info.put("capabilities", buildCapabilitiesJson(targetCc, openCc));
                                                   float[] fArr = targetCc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
                                                   if (fArr != null && fArr.length > 0) {
                                                       info.put("focalMm", fArr[0]);
@@ -885,7 +1772,12 @@ jobs:
                                           @Override
                                           public void onConfigureFailed(@NonNull CameraCaptureSession session) {
                                               if (gen != openGeneration) return;
-                                              if (!forceZoomFallback && (usePhysical || "direct".equals(reqMode))) {
+                                              if (sessionHasRaw) {
+                                                  synchronized (camLock) {
+                                                      curEnableRaw = false;
+                                                      scheduleOpenLocked(forceZoomFallback);
+                                                  }
+                                              } else if (!forceZoomFallback && (usePhysical || "direct".equals(reqMode))) {
                                                   synchronized (camLock) { scheduleOpenLocked(true); }
                                               } else {
                                                   emitCameraError("Camera session configuration failed");
@@ -894,25 +1786,33 @@ jobs:
                                       };
 
                                       if (usePhysical && Build.VERSION.SDK_INT >= 28) {
+                                          List<OutputConfiguration> configs = new ArrayList<>();
                                           OutputConfiguration pCfg = new OutputConfiguration(previewSurface);
                                           pCfg.setPhysicalCameraId(physId);
+                                          configs.add(pCfg);
                                           OutputConfiguration cCfg = new OutputConfiguration(captureSurface);
                                           cCfg.setPhysicalCameraId(physId);
+                                          configs.add(cCfg);
+                                          if (rawSurface != null) {
+                                              OutputConfiguration rCfg = new OutputConfiguration(rawSurface);
+                                              rCfg.setPhysicalCameraId(physId);
+                                              configs.add(rCfg);
+                                          }
                                           ExecutorService exec = Executors.newSingleThreadExecutor();
                                           synchronized (camLock) { activeSessionExec = exec; }
                                           SessionConfiguration sc = new SessionConfiguration(
                                               SessionConfiguration.SESSION_REGULAR,
-                                              Arrays.asList(pCfg, cCfg),
+                                              configs,
                                               exec,
                                               sessionCb
                                           );
                                           camera.createCaptureSession(sc);
                                       } else {
-                                          camera.createCaptureSession(
-                                              Arrays.asList(previewSurface, captureSurface),
-                                              sessionCb,
-                                              camHandler
-                                          );
+                                          List<Surface> surfaces = new ArrayList<>();
+                                          surfaces.add(previewSurface);
+                                          surfaces.add(captureSurface);
+                                          if (rawSurface != null) surfaces.add(rawSurface);
+                                          camera.createCaptureSession(surfaces, sessionCb, camHandler);
                                       }
                                   } catch (Exception e) {
                                       if (!forceZoomFallback) {
@@ -987,6 +1887,7 @@ jobs:
                       int equiv35mm;
                       float focalMm;
                       boolean hasFlash;
+                      boolean supportsRaw;
                       float minZoom;
                       float maxZoom;
                       double maxMp;
@@ -1210,6 +2111,7 @@ jobs:
                                                   sc.equiv35mm = pMmObj;
                                                   sc.focalMm = pFocalMm;
                                                   sc.hasFlash = hasFlash || Boolean.TRUE.equals(pcc.get(CameraCharacteristics.FLASH_INFO_AVAILABLE));
+                                                  sc.supportsRaw = supportsRawCamera(pcc);
                                                   sc.minZoom = minZoom;
                                                   sc.maxZoom = maxZoom;
                                                   sc.maxMp = mp;
@@ -1236,6 +2138,7 @@ jobs:
                                               sc.equiv35mm = mmObj;
                                               sc.focalMm = focalMm;
                                               sc.hasFlash = hasFlash;
+                                              sc.supportsRaw = supportsRawCamera(cc);
                                               sc.minZoom = minZoom;
                                               sc.maxZoom = maxZoom;
                                               sc.maxMp = computeMaxJpegMp(cc);
@@ -1278,6 +2181,7 @@ jobs:
                                       sc.equiv35mm = hMmObj;
                                       sc.focalMm = hFocalMm;
                                       sc.hasFlash = "environment".equals(facing) && rearLogicalFlash;
+                                      sc.supportsRaw = supportsRawCamera(hcc);
                                       sc.minZoom = 1.0f;
                                       sc.maxZoom = 1.0f;
                                       sc.maxMp = mp;
@@ -1327,6 +2231,7 @@ jobs:
                                   obj.put("equiv35mm", sc.equiv35mm);
                                   obj.put("focalMm", sc.focalMm);
                                   obj.put("hasFlash", sc.hasFlash);
+                                  obj.put("supportsRaw", sc.supportsRaw);
                                   obj.put("minZoom", sc.minZoom);
                                   obj.put("maxZoom", sc.maxZoom);
                                   obj.put("maxMp", Math.round(sc.maxMp * 10.0) / 10.0);
@@ -1354,7 +2259,8 @@ jobs:
                           String logicalFallbackId,
                           int logicalMainMm,
                           float logicalMinZoom,
-                          float logicalMaxZoom
+                          float logicalMaxZoom,
+                          boolean enableRaw
                       ) {
                           synchronized (camLock) {
                               nativeCameraWanted = true;
@@ -1368,6 +2274,7 @@ jobs:
                               curFallbackMainMm = logicalMainMm > 0 ? logicalMainMm : 24;
                               curFallbackMinZoom = logicalMinZoom > 0.05f ? logicalMinZoom : 1.0f;
                               curFallbackMaxZoom = logicalMaxZoom >= 1.0f ? logicalMaxZoom : 1.0f;
+                              curEnableRaw = enableRaw;
                               if (!"environment".equals(curFacing)) nativeTorchEnabled = false;
                           }
                           setWebViewTransparent(true);
@@ -1380,12 +2287,57 @@ jobs:
 
                       @JavascriptInterface
                       public void stopNativePreview() {
+                          updateGyroRegistration(false);
                           synchronized (camLock) {
                               nativeCameraWanted = false;
                               nativeTorchEnabled = false;
                           }
                           closeCameraAsync();
                           setWebViewTransparent(false);
+                      }
+
+                      @JavascriptInterface
+                      public void applyCameraControls(final String controlsJson) {
+                          if (controlsJson == null || controlsJson.isEmpty()) return;
+                          try {
+                              JSONObject parsed = new JSONObject(controlsJson);
+                              final JSONObject sJson = parsed.optJSONObject("settings");
+                              final JSONObject cJson = parsed.optJSONObject("comp");
+                              synchronized (camLock) {
+                                  if (sJson != null) curSettingsJson = sJson;
+                                  if (cJson != null) curCompJson = cJson;
+                              }
+                              updateGyroRegistration(cJson != null && cJson.optBoolean("stabilize", false));
+                          } catch (Exception ignored) {
+                              return;
+                          }
+                          if (camHandler == null) return;
+                          camHandler.post(new Runnable() {
+                              @Override
+                              public void run() {
+                                  synchronized (camLock) {
+                                      if (activeSession == null || activePreviewBuilder == null) return;
+                                      try {
+                                          applyControlsToBuilder(
+                                              activePreviewBuilder,
+                                              curOpenChars,
+                                              curTargetChars,
+                                              curFacing,
+                                              curSettingsJson,
+                                              curCompJson,
+                                              false,
+                                              "off",
+                                              null,
+                                              null
+                                          );
+                                          if ("zoom".equals(curMode)) {
+                                              applyZoomOnBuilder(activePreviewBuilder, curOpenChars, curZoomRatio);
+                                          }
+                                          activeSession.setRepeatingRequest(activePreviewBuilder.build(), previewCaptureCallback, camHandler);
+                                      } catch (Exception ignored) {}
+                                  }
+                              }
+                          });
                       }
 
                       @JavascriptInterface
@@ -1464,56 +2416,182 @@ jobs:
 
                       @JavascriptInterface
                       public void captureNativeStill(final String flashMode, final String requestId) {
+                          captureNativeStillPro(flashMode, "jpg", "", requestId);
+                      }
+
+                      @JavascriptInterface
+                      public void captureNativeStillPro(
+                          final String flashMode,
+                          final String format,
+                          final String controlsJson,
+                          final String requestId
+                      ) {
                           if (camHandler == null) {
                               notifyNativePhotoReady(requestId, false, "Camera thread unavailable");
                               return;
                           }
-                          camHandler.post(new Runnable() {
+                          JSONObject parsedSettings = curSettingsJson;
+                          JSONObject parsedComp = curCompJson;
+                          if (controlsJson != null && !controlsJson.isEmpty()) {
+                              try {
+                                  JSONObject root = new JSONObject(controlsJson);
+                                  if (root.optJSONObject("settings") != null) parsedSettings = root.optJSONObject("settings");
+                                  if (root.optJSONObject("comp") != null) parsedComp = root.optJSONObject("comp");
+                              } catch (Exception ignored) {}
+                          }
+                          final JSONObject sJson = parsedSettings != null ? parsedSettings : new JSONObject();
+                          final JSONObject cJson = parsedComp != null ? parsedComp : new JSONObject();
+                          final String reqFormat = (format == null || format.isEmpty()) ? "jpg" : format;
+                          final boolean wantStabilize = cJson.optBoolean("stabilize", false);
+                          final boolean wantHdr = cJson.optBoolean("hdr", false);
+                          final boolean wantDenoise = cJson.optBoolean("denoise", false);
+                          final boolean wantAntiBlur = cJson.optBoolean("antiBlur", false);
+                          final boolean wantDetail = cJson.optBoolean("detail", false);
+
+                          synchronized (camLock) {
+                              curSettingsJson = sJson;
+                              curCompJson = cJson;
+                          }
+                          updateGyroRegistration(wantStabilize);
+
+                          procExec.execute(new Runnable() {
                               @Override
                               public void run() {
-                                  synchronized (camLock) {
-                                      if (activeDevice == null || activeSession == null || activeImageReader == null) {
-                                          notifyNativePhotoReady(requestId, false, "Native camera not ready");
-                                          return;
-                                      }
-                                      try {
-                                          pendingStillRequestId = requestId;
-                                          CaptureRequest.Builder still = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
-                                          still.addTarget(activeImageReader.getSurface());
-                                          still.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO);
-                                          still.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
-                                          still.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(curTargetChars));
-                                          still.set(CaptureRequest.JPEG_QUALITY, (byte) 95);
-
-                                          if ("on".equals(flashMode) && "environment".equals(curFacing)) {
-                                              still.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH);
-                                          } else if ("auto".equals(flashMode) && "environment".equals(curFacing)) {
-                                              still.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
-                                          } else if (nativeTorchEnabled && "environment".equals(curFacing)) {
-                                              still.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
-                                              still.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH);
-                                          } else {
-                                              still.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
-                                              still.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF);
-                                          }
-
-                                          if ("zoom".equals(curMode)) {
-                                              applyZoomOnBuilder(still, curOpenChars, curZoomRatio);
-                                          }
-
-                                          activeSession.capture(still.build(), new CameraCaptureSession.CaptureCallback() {
-                                              @Override
-                                              public void onCaptureCompleted(
-                                                  @NonNull CameraCaptureSession s,
-                                                  @NonNull CaptureRequest req,
-                                                  @NonNull TotalCaptureResult res
-                                              ) {}
-                                          }, camHandler);
-                                      } catch (Exception e) {
-                                          pendingStillRequestId = null;
-                                          notifyNativePhotoReady(requestId, false, e.getMessage());
+                                  if (wantStabilize && lastGyroMag > 0.08f) {
+                                      notifyCaptureStatus(requestId, "Waiting for steady hand…");
+                                      long start = System.currentTimeMillis();
+                                      while (lastGyroMag > 0.08f && (System.currentTimeMillis() - start) < 360L) {
+                                          try { Thread.sleep(40L); } catch (InterruptedException ignored) { break; }
                                       }
                                   }
+
+                                  camHandler.post(new Runnable() {
+                                      @Override
+                                      public void run() {
+                                          synchronized (camLock) {
+                                              if (activeDevice == null || activeSession == null || activeImageReader == null) {
+                                                  notifyNativePhotoReady(requestId, false, "Native camera not ready");
+                                                  return;
+                                              }
+                                              try {
+                                                  boolean doRaw = ("raw".equals(reqFormat) || "raw+jpg".equals(reqFormat));
+                                                  if (doRaw) {
+                                                      if (!curSessionHasRaw || activeRawReader == null) {
+                                                          notifyNativePhotoReady(requestId, false, "RAW sensor stream not active on this lens");
+                                                          return;
+                                                      }
+                                                      pendingStillRequestId = requestId;
+                                                      activeBurstMode = "raw";
+                                                      pendingRawFormat = reqFormat;
+                                                      pendingRawResult = null;
+                                                      if (pendingRawImage != null) {
+                                                          try { pendingRawImage.close(); } catch (Exception ignored) {}
+                                                          pendingRawImage = null;
+                                                      }
+                                                      pendingRawJpegBytes = null;
+                                                      pendingRawOrientation = computeJpegOrientation(curTargetChars);
+                                                      pendingRawWantDetail = wantDetail;
+
+                                                      CaptureRequest.Builder rawReq = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                                                      rawReq.addTarget(activeRawReader.getSurface());
+                                                      if ("raw+jpg".equals(reqFormat)) {
+                                                          rawReq.addTarget(activeImageReader.getSurface());
+                                                          rawReq.set(CaptureRequest.JPEG_ORIENTATION, pendingRawOrientation);
+                                                          rawReq.set(CaptureRequest.JPEG_QUALITY, (byte) 95);
+                                                      }
+                                                      applyControlsToBuilder(rawReq, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, flashMode, null, null);
+                                                      if ("zoom".equals(curMode)) {
+                                                          applyZoomOnBuilder(rawReq, curOpenChars, curZoomRatio);
+                                                      }
+                                                      notifyCaptureStatus(requestId, "Capturing RAW DNG…");
+                                                      activeSession.capture(rawReq.build(), new CameraCaptureSession.CaptureCallback() {
+                                                          @Override
+                                                          public void onCaptureCompleted(
+                                                              @NonNull CameraCaptureSession s,
+                                                              @NonNull CaptureRequest req,
+                                                              @NonNull TotalCaptureResult res
+                                                          ) {
+                                                              synchronized (camLock) {
+                                                                  pendingRawResult = res;
+                                                              }
+                                                              tryFinalizeRawCapture();
+                                                          }
+                                                      }, camHandler);
+                                                      return;
+                                                  }
+
+                                                  activeBurstFrames.clear();
+                                                  activeBurstDetail = wantDetail;
+                                                  pendingStillRequestId = requestId;
+
+                                                  if (wantHdr) {
+                                                      activeBurstMode = "hdr";
+                                                      activeBurstExpected = 3;
+                                                      CameraCharacteristics cc = curTargetChars != null ? curTargetChars : curOpenChars;
+                                                      Rational evStepRat = cc != null ? cc.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP) : null;
+                                                      float evStep = (evStepRat != null && evStepRat.floatValue() > 0f) ? evStepRat.floatValue() : (1f / 3f);
+                                                      float baseEv = (float) sJson.optDouble("evComp", 0.0);
+                                                      float[] stops = new float[]{ -1.5f, 0f, 1.5f };
+                                                      float[] mults = new float[]{ 0.35f, 1.0f, 2.8f };
+                                                      List<CaptureRequest> burst = new ArrayList<>();
+                                                      for (int i = 0; i < 3; i++) {
+                                                          CaptureRequest.Builder b = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                                                          b.addTarget(activeImageReader.getSurface());
+                                                          b.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(curTargetChars));
+                                                          b.set(CaptureRequest.JPEG_QUALITY, (byte) 95);
+                                                          int evSteps = Math.round((baseEv + stops[i]) / evStep);
+                                                          applyControlsToBuilder(b, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, "off", evSteps, mults[i]);
+                                                          if ("zoom".equals(curMode)) {
+                                                              applyZoomOnBuilder(b, curOpenChars, curZoomRatio);
+                                                          }
+                                                          burst.add(b.build());
+                                                      }
+                                                      notifyCaptureStatus(requestId, "Frame 1 / 3 (HDR)…");
+                                                      activeSession.captureBurst(burst, null, camHandler);
+                                                      return;
+                                                  }
+
+                                                  if (wantDenoise || wantAntiBlur) {
+                                                      activeBurstMode = wantDenoise ? "denoise" : "antiblur";
+                                                      activeBurstExpected = 3;
+                                                      List<CaptureRequest> burst = new ArrayList<>();
+                                                      for (int i = 0; i < 3; i++) {
+                                                          CaptureRequest.Builder b = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                                                          b.addTarget(activeImageReader.getSurface());
+                                                          b.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(curTargetChars));
+                                                          b.set(CaptureRequest.JPEG_QUALITY, (byte) 95);
+                                                          applyControlsToBuilder(b, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, flashMode, null, null);
+                                                          if ("zoom".equals(curMode)) {
+                                                              applyZoomOnBuilder(b, curOpenChars, curZoomRatio);
+                                                          }
+                                                          burst.add(b.build());
+                                                      }
+                                                      notifyCaptureStatus(requestId, "Frame 1 / 3…");
+                                                      activeSession.captureBurst(burst, null, camHandler);
+                                                      return;
+                                                  }
+
+                                                  // Fast single-shot path (default when all comp toggles are OFF)
+                                                  activeBurstMode = null;
+                                                  activeBurstExpected = 1;
+                                                  CaptureRequest.Builder still = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                                                  still.addTarget(activeImageReader.getSurface());
+                                                  still.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(curTargetChars));
+                                                  still.set(CaptureRequest.JPEG_QUALITY, (byte) 95);
+                                                  applyControlsToBuilder(still, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, flashMode, null, null);
+                                                  if ("zoom".equals(curMode)) {
+                                                      applyZoomOnBuilder(still, curOpenChars, curZoomRatio);
+                                                  }
+                                                  activeSession.capture(still.build(), null, camHandler);
+                                              } catch (Exception e) {
+                                                  pendingStillRequestId = null;
+                                                  activeBurstMode = null;
+                                                  activeBurstFrames.clear();
+                                                  notifyNativePhotoReady(requestId, false, e.getMessage());
+                                              }
+                                          }
+                                      }
+                                  });
                               }
                           });
                       }
@@ -1521,6 +2599,22 @@ jobs:
                       @JavascriptInterface
                       public void setScreenFlashBrightness(boolean active) {
                           setWindowBrightness(active);
+                      }
+
+                      @JavascriptInterface
+                      public String getCaptureFilename(String requestId) {
+                          synchronized (capturedFiles) {
+                              String n = captureFilenames.get(requestId);
+                              return n != null ? n : "";
+                          }
+                      }
+
+                      @JavascriptInterface
+                      public String getCaptureMime(String requestId) {
+                          synchronized (capturedFiles) {
+                              String m = captureMimes.get(requestId);
+                              return m != null ? m : "";
+                          }
                       }
 
                       @JavascriptInterface
@@ -1564,6 +2658,8 @@ jobs:
                           File f;
                           synchronized (capturedFiles) {
                               f = capturedFiles.remove(requestId);
+                              captureFilenames.remove(requestId);
+                              captureMimes.remove(requestId);
                           }
                           if (f != null && f.exists()) {
                               try { f.delete(); } catch (Exception ignored) {}

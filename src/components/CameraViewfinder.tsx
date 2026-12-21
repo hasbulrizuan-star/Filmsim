@@ -1,27 +1,47 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
+  Contrast,
   Film,
   Flashlight,
   Grid3X3,
   ImagePlus,
   RefreshCw,
+  RotateCcw,
   SlidersHorizontal,
+  Sparkles,
   Timer,
   Upload,
+  X,
   Zap,
   ZapOff,
 } from 'lucide-react';
 import {
+  applyPreCaptureToneAndDetail,
+  blendDenoiseFrames,
+  blendHdrFrames,
+  scoreSharpness,
+} from '../engine/computationalPhoto';
+import {
+  applyNativeControls,
+  CameraCapabilities,
+  CameraWbMode,
+  CaptureFormat,
   captureNativeLiveStill,
   captureNativeSensorPhoto,
+  CompPhotoOptions,
+  countCompEnabled,
+  DEFAULT_COMP_OPTIONS,
+  DEFAULT_MANUAL_SETTINGS,
   FlashMode,
   focusNativePreviewAt,
   getNativeCameraSensors,
+  hasAnyCompEnabled,
   hasNativeCameraBridge,
   hasNativeCameraPermission,
   hasNativeLivePreviewBridge,
   isNativeSceneDark,
+  ManualCameraSettings,
   NativeCameraSensor,
   NativeCameraStateEvent,
   openNativeAppSettings,
@@ -40,7 +60,11 @@ interface CameraViewfinderProps {
   photos: PhotoItem[];
   selectedProfileId: FilmProfileId;
   onSelectProfile: (id: FilmProfileId) => void;
-  onCapture: (file: File, profileId: FilmProfileId) => void;
+  onCapture: (
+    file: File,
+    profileId: FilmProfileId,
+    initialAdjustments?: { highlights?: number; shadows?: number },
+  ) => void;
   onOpenGallery: () => void;
   onOpenEditor: () => void;
   onLoadSamples: () => void;
@@ -60,6 +84,76 @@ interface LensOption {
 
 type GridMode = 'off' | 'thirds' | 'golden';
 type TimerMode = 0 | 3 | 10;
+type ProDrawer = 'none' | 'manual' | 'tone' | 'comp';
+
+const ISO_STOPS = [50, 64, 100, 125, 160, 200, 320, 400, 640, 800, 1250, 1600, 2500, 3200, 6400];
+const SHUTTER_STOPS_NS = [
+  250_000, // 1/4000
+  500_000, // 1/2000
+  1_000_000, // 1/1000
+  2_000_000, // 1/500
+  4_000_000, // 1/250
+  8_000_000, // 1/125
+  16_666_667, // 1/60
+  33_333_333, // 1/30
+  66_666_667, // 1/15
+  125_000_000, // 1/8
+  250_000_000, // 1/4
+  500_000_000, // 1/2
+  1_000_000_000, // 1s
+];
+
+const WB_OPTIONS: Array<{ id: CameraWbMode; label: string }> = [
+  { id: 'auto', label: 'Auto' },
+  { id: 'daylight', label: 'Day' },
+  { id: 'cloudy', label: 'Cloud' },
+  { id: 'shade', label: 'Shade' },
+  { id: 'incandescent', label: 'Tung' },
+  { id: 'fluorescent', label: 'Fluor' },
+];
+
+const WB_PREVIEW_FILTERS: Record<CameraWbMode, string> = {
+  auto: '',
+  daylight: 'sepia(0.05)',
+  cloudy: 'sepia(0.14) saturate(1.06)',
+  shade: 'sepia(0.18) saturate(1.08)',
+  incandescent: 'hue-rotate(-14deg) saturate(0.95)',
+  fluorescent: 'hue-rotate(10deg) saturate(0.92)',
+};
+
+const COMP_ITEMS: Array<{
+  key: keyof CompPhotoOptions;
+  label: string;
+  desc: string;
+}> = [
+  { key: 'stabilize', label: 'Stabilize', desc: 'Waits for steady hand + OIS/EIS' },
+  { key: 'antiBlur', label: 'Anti-Blur', desc: '3-frame burst, keeps sharpest shot' },
+  { key: 'denoise', label: 'Denoise', desc: 'Multi-frame noise reduction + HQ NR' },
+  { key: 'hdr', label: 'HDR', desc: '3-exposure dynamic range fusion' },
+  { key: 'detail', label: 'Detail', desc: 'Crisp micro-contrast + HQ edge' },
+];
+
+function formatShutterNs(ns: number): string {
+  if (ns >= 950_000_000) return `${Math.round(ns / 1_000_000_000)}s`;
+  return `1/${Math.max(1, Math.round(1_000_000_000 / ns))}`;
+}
+
+const DEFAULT_CAPS: CameraCapabilities = {
+  isoMin: 50,
+  isoMax: 3200,
+  expMinNs: 250_000,
+  expMaxNs: 1_000_000_000,
+  minFocusDist: 10,
+  evMin: -6,
+  evMax: 6,
+  evStep: 1 / 3,
+  supportsRaw: false,
+  supportsOis: false,
+  supportsEis: false,
+  supportsHdrScene: false,
+  supportsTonemap: true,
+  hasFlash: true,
+};
 
 const BASE_REAR_MM = 24;
 const BASE_FRONT_MM = 24;
@@ -261,6 +355,19 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const [focusRing, setFocusRing] = useState<{ x: number; y: number; key: number } | null>(null);
   const [activeDeviceId, setActiveDeviceId] = useState<string>('');
 
+  // Manual controls, pre-capture Highlights/Shadows, Computational Photo (ALL OFF by default), RAW format
+  const [manualSettings, setManualSettings] = useState<ManualCameraSettings>(DEFAULT_MANUAL_SETTINGS);
+  const [compOptions, setCompOptions] = useState<CompPhotoOptions>(DEFAULT_COMP_OPTIONS);
+  const [captureFormat, setCaptureFormat] = useState<CaptureFormat>('jpg');
+  const [activeDrawer, setActiveDrawer] = useState<ProDrawer>('none');
+  const [capabilities, setCapabilities] = useState<CameraCapabilities | null>(null);
+  const [captureStatus, setCaptureStatus] = useState<string | null>(null);
+
+  const captureFormatRef = useRef<CaptureFormat>('jpg');
+  useEffect(() => {
+    captureFormatRef.current = captureFormat;
+  }, [captureFormat]);
+
   const rearTorchActiveRef = useRef(false);
   const torchCameraIdRef = useRef('0');
 
@@ -445,7 +552,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   }, []);
 
   const launchNativeSensor = useCallback(
-    (sensor: NativeCameraSensor) => {
+    (sensor: NativeCameraSensor, rawOverride?: boolean) => {
       clearNativeTimeout();
       setError(null);
       setNeedsPermission(false);
@@ -458,7 +565,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       setActiveMmLabel(`${sensor.equiv35mm}mm`);
       setSwitchingLabel(`Opening ${sensor.equiv35mm}mm…`);
 
-      const started = startNativeCameraPreview(sensor);
+      const wantRaw =
+        rawOverride !== undefined ? rawOverride : captureFormatRef.current !== 'jpg';
+      const started = startNativeCameraPreview(sensor, Boolean(wantRaw && sensor.supportsRaw));
       if (!started) {
         setUseNativeLive(false);
         setHtmlNativeClass(false);
@@ -685,6 +794,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         setReady(true);
         setSwitchingLabel(null);
         if (ev.equiv35mm) setActiveMmLabel(`${ev.equiv35mm}mm`);
+        if (ev.capabilities) setCapabilities(ev.capabilities);
       } else if (ev.state === 'error') {
         clearNativeTimeout();
         setReady(false);
@@ -698,6 +808,12 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       }
     };
   }, [active, clearNativeTimeout]);
+
+  // Push Manual / Highlight-Shadow / Comp controls directly into live Camera2 session
+  useEffect(() => {
+    if (!active || !ready || !useNativeLive) return;
+    applyNativeControls(manualSettings, compOptions);
+  }, [active, ready, useNativeLive, manualSettings, compOptions]);
 
   // Listen for native Android permission dialog results & app-settings returns
   useEffect(() => {
@@ -902,6 +1018,59 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     setTimerMode((prev) => (prev === 0 ? 3 : prev === 3 ? 10 : 0));
   };
 
+  const activeSupportsRaw = Boolean(
+    useNativeLive && (selectedNativeSensor?.supportsRaw || capabilities?.supportsRaw),
+  );
+
+  const cycleFormat = () => {
+    if (!activeSupportsRaw) {
+      onToast(
+        useNativeLive
+          ? 'This lens does not support hardware DNG RAW capture.'
+          : 'RAW (.dng) capture requires the Android APK on a RAW-capable camera.',
+        'info',
+      );
+      return;
+    }
+    const order: CaptureFormat[] = ['jpg', 'raw', 'raw+jpg'];
+    const next = order[(order.indexOf(captureFormat) + 1) % order.length];
+    const prevNeedsRaw = captureFormat !== 'jpg';
+    const nextNeedsRaw = next !== 'jpg';
+    setCaptureFormat(next);
+    if (selectedNativeSensor && prevNeedsRaw !== nextNeedsRaw) {
+      launchNativeSensor(selectedNativeSensor, nextNeedsRaw);
+    }
+    onToast(
+      next === 'jpg'
+        ? 'Capture format: JPEG'
+        : next === 'raw'
+          ? 'Capture format: DNG RAW (saved to DCIM/FilmSim)'
+          : 'Capture format: RAW + JPEG (DNG archived to DCIM/FilmSim)',
+      'info',
+    );
+  };
+
+  const toggleDrawer = (drawer: ProDrawer) => {
+    setShowFilmTray(false);
+    setActiveDrawer((cur) => (cur === drawer ? 'none' : drawer));
+  };
+
+  const updateManual = (patch: Partial<ManualCameraSettings>) => {
+    setManualSettings((prev) => ({ ...prev, ...patch }));
+  };
+
+  const resetManual = () => {
+    setManualSettings((prev) => ({
+      ...DEFAULT_MANUAL_SETTINGS,
+      highlights: prev.highlights,
+      shadows: prev.shadows,
+    }));
+  };
+
+  const toggleComp = (key: keyof CompPhotoOptions) => {
+    setCompOptions((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
   const measureIsDark = (): boolean => {
     const video = videoRef.current;
     if (!video || video.videoWidth === 0) return false;
@@ -953,6 +1122,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const executeCapture = useCallback(async () => {
     if (isCapturing || !ready || error) return;
     setIsCapturing(true);
+    setCaptureStatus(null);
+
+    const anyComp = hasAnyCompEnabled(compOptions);
 
     try {
       const isDark = useNativeLive ? isNativeSceneDark() : measureIsDark();
@@ -969,6 +1141,12 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           await new Promise((r) => setTimeout(r, 220));
         }
 
+        if (anyComp) {
+          setCaptureStatus(compOptions.stabilize ? 'Stabilizing…' : 'Capturing…');
+        } else if (captureFormat !== 'jpg') {
+          setCaptureStatus('Capturing DNG RAW…');
+        }
+
         setShutterBlink(true);
         window.setTimeout(() => setShutterBlink(false), 140);
 
@@ -981,13 +1159,39 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 : flashMode === 'auto'
                   ? 'auto'
                   : 'off';
-          const file = await captureNativeLiveStill(nativeFlash, activeMmLabel);
-          onCapture(file, selectedProfileId);
-          onToast(`Captured ${activeMmLabel}`, 'success');
+          const effectiveFormat: CaptureFormat = activeSupportsRaw ? captureFormat : 'jpg';
+          const file = await captureNativeLiveStill(
+            nativeFlash,
+            activeMmLabel,
+            effectiveFormat,
+            manualSettings,
+            compOptions,
+            (label) => setCaptureStatus(label),
+          );
+          // For RAW-only DNGs, pass pre-capture H/S non-destructively into the Editor;
+          // Camera2 already bakes TonemapCurve directly into JPEG captures!
+          const passTone =
+            effectiveFormat === 'raw' &&
+            (manualSettings.highlights !== 0 || manualSettings.shadows !== 0)
+              ? {
+                  highlights: manualSettings.highlights,
+                  shadows: manualSettings.shadows,
+                }
+              : undefined;
+          onCapture(file, selectedProfileId, passTone);
+          onToast(
+            effectiveFormat === 'raw'
+              ? `Captured RAW ${activeMmLabel}`
+              : effectiveFormat === 'raw+jpg'
+                ? `Captured RAW+JPG ${activeMmLabel}`
+                : `Captured ${activeMmLabel}`,
+            'success',
+          );
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Capture failed';
           onToast(msg, 'error');
         } finally {
+          setCaptureStatus(null);
           if (usedScreenFlash) {
             window.setTimeout(() => {
               setScreenFlashBurst(false);
@@ -1022,7 +1226,14 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             1,
             activeMmLabel,
           );
-          onCapture(file, selectedProfileId);
+          const passTone =
+            manualSettings.highlights !== 0 || manualSettings.shadows !== 0
+              ? {
+                  highlights: manualSettings.highlights,
+                  shadows: manualSettings.shadows,
+                }
+              : undefined;
+          onCapture(file, selectedProfileId, passTone);
           onToast(`Captured ${activeMmLabel}`, 'success');
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Native lens capture failed';
@@ -1042,7 +1253,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         setScreenFlashBurst(true);
         await new Promise((r) => setTimeout(r, 240));
       } else if (facingMode === 'environment' && shouldFireFlash) {
-        // Brief rear torch pulse for WebView frame capture
         const lit = await enableTorch(selectedNativeSensor?.cameraId);
         if (lit) {
           await new Promise((r) => setTimeout(r, 220));
@@ -1052,8 +1262,10 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       const video = videoRef.current;
       if (!video || video.videoWidth === 0) return;
 
-      setShutterBlink(true);
-      window.setTimeout(() => setShutterBlink(false), 140);
+      if (compOptions.stabilize) {
+        setCaptureStatus('Stabilizing…');
+        await new Promise((r) => setTimeout(r, 180));
+      }
 
       const vw = video.videoWidth;
       const vh = video.videoHeight;
@@ -1062,23 +1274,104 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       const sx = Math.round((vw - cropW) / 2);
       const sy = Math.round((vh - cropH) / 2);
 
-      const canvas = document.createElement('canvas');
-      canvas.width = cropW;
-      canvas.height = cropH;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
+      const grabFrame = (evBoost = 0): HTMLCanvasElement | null => {
+        const c = document.createElement('canvas');
+        c.width = cropW;
+        c.height = cropH;
+        const ctx = c.getContext('2d');
+        if (!ctx) return null;
+        if (evBoost !== 0) {
+          const factor = Math.pow(2, evBoost);
+          ctx.filter = `brightness(${factor.toFixed(3)})`;
+        }
+        if (facingMode === 'user') {
+          ctx.translate(cropW, 0);
+          ctx.scale(-1, 1);
+        }
+        ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, cropW, cropH);
+        return c;
+      };
 
-      if (facingMode === 'user') {
-        ctx.translate(cropW, 0);
-        ctx.scale(-1, 1);
+      let finalCanvas: HTMLCanvasElement | null = null;
+      const tempCanvases: HTMLCanvasElement[] = [];
+
+      if (compOptions.hdr) {
+        setCaptureStatus('Capturing HDR burst…');
+        const offsets = [-0.65, 0, 0.65];
+        for (let i = 0; i < offsets.length; i++) {
+          const f = grabFrame(offsets[i]);
+          if (f) tempCanvases.push(f);
+          if (i < offsets.length - 1) await new Promise((r) => setTimeout(r, 65));
+        }
+        setCaptureStatus('Merging HDR…');
+        finalCanvas = tempCanvases.length > 0 ? blendHdrFrames(tempCanvases) : null;
+      } else if (compOptions.denoise) {
+        setCaptureStatus('Capturing denoise burst…');
+        for (let i = 0; i < 3; i++) {
+          const f = grabFrame(0);
+          if (f) tempCanvases.push(f);
+          if (i < 2) await new Promise((r) => setTimeout(r, 55));
+        }
+        setCaptureStatus('Reducing noise…');
+        finalCanvas = tempCanvases.length > 0 ? blendDenoiseFrames(tempCanvases) : null;
+      } else if (compOptions.antiBlur) {
+        setCaptureStatus('Bursting for sharpest frame…');
+        let bestCanvas: HTMLCanvasElement | null = null;
+        let bestScore = -1;
+        for (let i = 0; i < 3; i++) {
+          const f = grabFrame(0);
+          if (!f) continue;
+          const sc = scoreSharpness(f);
+          if (sc > bestScore) {
+            if (bestCanvas) {
+              bestCanvas.width = 0;
+              bestCanvas.height = 0;
+            }
+            bestScore = sc;
+            bestCanvas = f;
+          } else {
+            f.width = 0;
+            f.height = 0;
+          }
+          if (i < 2) await new Promise((r) => setTimeout(r, 55));
+        }
+        finalCanvas = bestCanvas;
+      } else {
+        finalCanvas = grabFrame(manualSettings.evComp * 0.6);
       }
-      ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, cropW, cropH);
+
+      // Release temporary burst canvases
+      for (const tc of tempCanvases) {
+        if (tc !== finalCanvas) {
+          tc.width = 0;
+          tc.height = 0;
+        }
+      }
+
+      if (!finalCanvas) return;
+
+      setShutterBlink(true);
+      window.setTimeout(() => setShutterBlink(false), 140);
+
+      if (
+        manualSettings.highlights !== 0 ||
+        manualSettings.shadows !== 0 ||
+        compOptions.detail
+      ) {
+        setCaptureStatus('Applying tone & detail…');
+        applyPreCaptureToneAndDetail(
+          finalCanvas,
+          manualSettings.highlights,
+          manualSettings.shadows,
+          compOptions.detail,
+        );
+      }
 
       await new Promise<void>((resolve) => {
-        canvas.toBlob(
+        finalCanvas!.toBlob(
           (blob) => {
-            canvas.width = 0;
-            canvas.height = 0;
+            finalCanvas!.width = 0;
+            finalCanvas!.height = 0;
             if (blob) {
               const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
               const safeMm = activeMmLabel.replace(/\s+/g, '');
@@ -1102,6 +1395,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         await disableTorch();
       }
     } finally {
+      setCaptureStatus(null);
       setIsCapturing(false);
     }
   }, [
@@ -1116,6 +1410,10 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     selectedProfileId,
     previewCropScale,
     useNativeLive,
+    captureFormat,
+    activeSupportsRaw,
+    manualSettings,
+    compOptions,
     disableTorch,
     enableTorch,
     stopStream,
@@ -1247,11 +1545,32 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={() => setShowFilmTray((v) => !v)}
+            onClick={cycleFormat}
+            aria-label={`Capture format: ${captureFormat.toUpperCase()}`}
+            title={
+              activeSupportsRaw
+                ? 'Cycle capture format (JPG / RAW / RAW+JPG)'
+                : 'RAW capture availability'
+            }
+            className={`min-h-[38px] px-2 rounded-xl font-mono text-[11px] font-semibold tracking-tight transition-colors whitespace-nowrap ${
+              captureFormat !== 'jpg'
+                ? 'bg-[#f6b73c] text-[#09090b]'
+                : 'text-[#e4e4e7] hover:bg-white/[0.08]'
+            }`}
+          >
+            {captureFormat === 'raw+jpg' ? 'R+J' : captureFormat.toUpperCase()}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setActiveDrawer('none');
+              setShowFilmTray((v) => !v);
+            }}
             aria-pressed={showFilmTray}
             aria-label="Live film look"
             title="Film look"
-            className={`min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center transition-colors ${
+            className={`min-h-[44px] min-w-[40px] rounded-xl flex items-center justify-center transition-colors ${
               showFilmTray
                 ? 'text-[#e85d2a] bg-white/[0.12]'
                 : 'text-[#e4e4e7] hover:bg-white/[0.08]'
@@ -1265,7 +1584,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             onClick={onOpenGallery}
             aria-label="Import photos or RAW"
             title="Open gallery / RAW"
-            className="min-h-[44px] min-w-[44px] rounded-xl text-[#e4e4e7] hover:bg-white/[0.08] flex items-center justify-center transition-colors"
+            className="min-h-[44px] min-w-[40px] rounded-xl text-[#e4e4e7] hover:bg-white/[0.08] flex items-center justify-center transition-colors"
           >
             <ImagePlus className="w-[18px] h-[18px]" />
           </button>
@@ -1396,7 +1715,20 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 }}
                 className="w-full h-full object-cover transition-transform duration-200"
                 style={{
-                  filter: LIVE_PROFILE_FILTERS[selectedProfileId],
+                  filter: [
+                    LIVE_PROFILE_FILTERS[selectedProfileId] === 'none'
+                      ? ''
+                      : LIVE_PROFILE_FILTERS[selectedProfileId],
+                    manualSettings.evComp !== 0
+                      ? `brightness(${Math.pow(2, manualSettings.evComp * 0.45).toFixed(2)})`
+                      : '',
+                    manualSettings.shadows !== 0 || manualSettings.highlights !== 0
+                      ? `contrast(${(1 + (manualSettings.highlights - manualSettings.shadows) * 0.0018).toFixed(2)})`
+                      : '',
+                    WB_PREVIEW_FILTERS[manualSettings.wbMode],
+                  ]
+                    .filter(Boolean)
+                    .join(' ') || 'none',
                   transform: `${facingMode === 'user' ? 'scaleX(-1) ' : ''}scale(${previewCropScale})`,
                 }}
               />
@@ -1439,9 +1771,17 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             )}
 
             {/* Ultrawide native capture note (only when Android WebView hides 0.5x live stream) */}
-            {ready && isUltrawideHint && (
+            {ready && isUltrawideHint && !captureStatus && (
               <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1 rounded-lg bg-black/65 backdrop-blur-md text-[11px] font-mono text-white/90 whitespace-nowrap">
                 Full {activeMmLabel} lens opens on capture
+              </div>
+            )}
+
+            {/* Live capture / burst / RAW status badge */}
+            {captureStatus && (
+              <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-xl bg-black/80 backdrop-blur-md border border-[#e85d2a]/40 text-xs font-medium text-white flex items-center gap-2 whitespace-nowrap">
+                <span className="w-2 h-2 rounded-full bg-[#e85d2a] animate-pulse" />
+                {captureStatus}
               </div>
             )}
 
@@ -1463,69 +1803,475 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
               </div>
             )}
 
-            {/* Live Film Stock Tray */}
-            {ready && showFilmTray && (
+            {/* Bottom Controls Stack (Drawer -> Film Tray -> Pro Strip -> mm Lens Selector) */}
+            {ready && (
               <div
-                className="absolute bottom-16 left-0 right-0 px-3 flex justify-center z-20"
+                className="absolute bottom-3 left-0 right-0 px-3 flex flex-col items-center gap-2 z-20 pointer-events-none"
                 onPointerDown={(e) => e.stopPropagation()}
               >
-                <div className="flex items-center gap-1.5 p-1.5 rounded-2xl bg-black/75 backdrop-blur-md border border-white/15 max-w-full overflow-x-auto no-scrollbar">
-                  {FILM_PROFILES.map((p) => {
-                    const isActive = p.id === selectedProfileId;
-                    return (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => onSelectProfile(p.id)}
-                        className={`shrink-0 px-3 py-2 rounded-xl text-xs font-medium flex items-center gap-2 transition-colors whitespace-nowrap ${
-                          isActive
-                            ? 'bg-[#e85d2a] text-white'
-                            : 'text-[#e4e4e7] hover:bg-white/10'
-                        }`}
-                      >
-                        <span
-                          className="w-3 h-3 rounded-sm border border-white/25 shrink-0"
-                          style={{
-                            background: `linear-gradient(135deg, ${p.swatch[0]}, ${p.swatch[1]})`,
-                          }}
-                        />
-                        {p.shortName}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
+                {/* Live Film Stock Tray */}
+                {showFilmTray && (
+                  <div className="pointer-events-auto flex items-center gap-1.5 p-1.5 rounded-2xl bg-black/80 backdrop-blur-md border border-white/15 max-w-full overflow-x-auto no-scrollbar">
+                    {FILM_PROFILES.map((p) => {
+                      const isActive = p.id === selectedProfileId;
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => onSelectProfile(p.id)}
+                          className={`shrink-0 px-3 py-2 rounded-xl text-xs font-medium flex items-center gap-2 transition-colors whitespace-nowrap ${
+                            isActive
+                              ? 'bg-[#e85d2a] text-white'
+                              : 'text-[#e4e4e7] hover:bg-white/10'
+                          }`}
+                        >
+                          <span
+                            className="w-3 h-3 rounded-sm border border-white/25 shrink-0"
+                            style={{
+                              background: `linear-gradient(135deg, ${p.swatch[0]}, ${p.swatch[1]})`,
+                            }}
+                          />
+                          {p.shortName}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
 
-            {/* Focal Length Sensor Selector (mm) */}
-            {ready && visibleLenses.length > 0 && (
-              <div
-                className="absolute bottom-3 left-0 right-0 flex justify-center px-3 z-20 pointer-events-none"
-                onPointerDown={(e) => e.stopPropagation()}
-              >
-                <div className="pointer-events-auto inline-flex items-center gap-1 p-1 rounded-2xl bg-black/65 backdrop-blur-md border border-white/15 max-w-full overflow-x-auto no-scrollbar">
-                  {visibleLenses.map((lens) => {
-                    const isActive =
-                      activeLensId === lens.id ||
-                      (activeLensId === null && lens.mmLabel === activeMmLabel);
-                    return (
-                      <button
-                        key={lens.id}
-                        type="button"
-                        onClick={() => handleSelectLens(lens)}
-                        aria-pressed={isActive}
-                        title={lens.rawLabel}
-                        className={`min-h-[38px] min-w-[54px] px-2.5 rounded-xl font-mono text-xs font-medium tabular-nums transition-colors whitespace-nowrap ${
-                          isActive
-                            ? 'bg-[#e85d2a] text-white'
-                            : 'text-[#e4e4e7] hover:bg-white/[0.12]'
-                        }`}
-                      >
-                        {lens.mmLabel}
-                      </button>
-                    );
-                  })}
+                {/* Manual Camera Controls Drawer */}
+                {activeDrawer === 'manual' && (() => {
+                  const caps = capabilities ?? DEFAULT_CAPS;
+                  const isoList = ISO_STOPS.filter((v) => v >= caps.isoMin && v <= caps.isoMax);
+                  const usableIso = isoList.length > 0 ? isoList : [100, 200, 400, 800, 1600];
+                  const shutterList = SHUTTER_STOPS_NS.filter(
+                    (ns) => ns >= caps.expMinNs && ns <= caps.expMaxNs,
+                  );
+                  const usableShutter =
+                    shutterList.length > 0 ? shutterList : [1_000_000, 4_000_000, 16_666_667, 66_666_667, 250_000_000];
+                  const isoIdx = manualSettings.iso
+                    ? Math.max(
+                        0,
+                        usableIso.findIndex((v) => v >= (manualSettings.iso ?? 0)),
+                      )
+                    : -1;
+                  const shutterIdx = manualSettings.exposureTimeNs
+                    ? Math.max(
+                        0,
+                        usableShutter.findIndex((v) => v >= (manualSettings.exposureTimeNs ?? 0)),
+                      )
+                    : -1;
+                  return (
+                    <div className="pointer-events-auto w-full max-w-md rounded-2xl bg-black/82 backdrop-blur-lg border border-white/15 p-3.5 space-y-3 text-xs text-[#f4f4f5]">
+                      <div className="flex items-center justify-between">
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium tracking-tight">Manual Exposure</span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateManual({
+                                mode: manualSettings.mode === 'manual' ? 'auto' : 'manual',
+                              })
+                            }
+                            className={`px-2 py-0.5 rounded-lg font-mono text-[10px] font-semibold transition-colors ${
+                              manualSettings.mode === 'manual'
+                                ? 'bg-[#e85d2a] text-white'
+                                : 'bg-white/10 text-[#a1a1aa]'
+                            }`}
+                          >
+                            {manualSettings.mode === 'manual' ? 'MANUAL' : 'AUTO'}
+                          </button>
+                        </div>
+                        <div className="flex items-center gap-1">
+                          <button
+                            type="button"
+                            onClick={resetManual}
+                            className="p-1.5 rounded-lg text-[#a1a1aa] hover:text-white hover:bg-white/10"
+                            title="Reset manual controls"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setActiveDrawer('none')}
+                            className="p-1.5 rounded-lg text-[#a1a1aa] hover:text-white hover:bg-white/10"
+                            aria-label="Close manual controls"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* ISO */}
+                      <div className="space-y-1">
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-[#a1a1aa]">ISO</span>
+                          <span className="text-white tabular-nums">
+                            {manualSettings.iso ? manualSettings.iso : 'Auto'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => updateManual({ iso: null })}
+                            className={`px-2 py-1 rounded-lg text-[10px] font-mono ${
+                              manualSettings.iso === null
+                                ? 'bg-[#e85d2a] text-white'
+                                : 'bg-white/10 text-[#d4d4d8]'
+                            }`}
+                          >
+                            A
+                          </button>
+                          <input
+                            type="range"
+                            min={0}
+                            max={usableIso.length - 1}
+                            step={1}
+                            value={isoIdx >= 0 ? isoIdx : 0}
+                            onChange={(e) => {
+                              const nextIso = usableIso[Number(e.target.value)];
+                              updateManual({ mode: 'manual', iso: nextIso });
+                            }}
+                            className="flex-1 accent-[#e85d2a]"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Shutter Speed */}
+                      <div className="space-y-1">
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-[#a1a1aa]">Shutter</span>
+                          <span className="text-white tabular-nums">
+                            {manualSettings.exposureTimeNs
+                              ? formatShutterNs(manualSettings.exposureTimeNs)
+                              : 'Auto'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => updateManual({ exposureTimeNs: null })}
+                            className={`px-2 py-1 rounded-lg text-[10px] font-mono ${
+                              manualSettings.exposureTimeNs === null
+                                ? 'bg-[#e85d2a] text-white'
+                                : 'bg-white/10 text-[#d4d4d8]'
+                            }`}
+                          >
+                            A
+                          </button>
+                          <input
+                            type="range"
+                            min={0}
+                            max={usableShutter.length - 1}
+                            step={1}
+                            value={shutterIdx >= 0 ? shutterIdx : Math.min(4, usableShutter.length - 1)}
+                            onChange={(e) => {
+                              const nextNs = usableShutter[Number(e.target.value)];
+                              updateManual({ mode: 'manual', exposureTimeNs: nextNs });
+                            }}
+                            className="flex-1 accent-[#e85d2a]"
+                          />
+                        </div>
+                      </div>
+
+                      {/* EV Compensation */}
+                      <div className="space-y-1">
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-[#a1a1aa]">EV Comp</span>
+                          <span className="text-white tabular-nums">
+                            {manualSettings.evComp > 0 ? `+${manualSettings.evComp.toFixed(1)}` : manualSettings.evComp.toFixed(1)}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-2}
+                          max={2}
+                          step={0.3}
+                          value={manualSettings.evComp}
+                          onChange={(e) => updateManual({ evComp: Number(e.target.value) })}
+                          className="w-full accent-[#e85d2a]"
+                        />
+                      </div>
+
+                      {/* Manual Focus (when lens supports focus distance) */}
+                      {caps.minFocusDist > 0 && (
+                        <div className="space-y-1">
+                          <div className="flex justify-between font-mono text-[11px]">
+                            <span className="text-[#a1a1aa]">Focus</span>
+                            <span className="text-white tabular-nums">
+                              {manualSettings.focusDistance === null
+                                ? 'AF'
+                                : manualSettings.focusDistance <= 0.1
+                                  ? '∞'
+                                  : `${manualSettings.focusDistance.toFixed(1)}D`}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => updateManual({ focusDistance: null })}
+                              className={`px-2 py-1 rounded-lg text-[10px] font-mono ${
+                                manualSettings.focusDistance === null
+                                  ? 'bg-[#e85d2a] text-white'
+                                  : 'bg-white/10 text-[#d4d4d8]'
+                              }`}
+                            >
+                              AF
+                            </button>
+                            <input
+                              type="range"
+                              min={0}
+                              max={caps.minFocusDist}
+                              step={0.1}
+                              value={manualSettings.focusDistance ?? 0}
+                              onChange={(e) =>
+                                updateManual({ focusDistance: Number(e.target.value) })
+                              }
+                              className="flex-1 accent-[#e85d2a]"
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {/* White Balance Presets */}
+                      <div className="space-y-1.5">
+                        <span className="font-mono text-[11px] text-[#a1a1aa] block">White Balance</span>
+                        <div className="grid grid-cols-6 gap-1">
+                          {WB_OPTIONS.map((wb) => (
+                            <button
+                              key={wb.id}
+                              type="button"
+                              onClick={() => updateManual({ wbMode: wb.id })}
+                              className={`py-1.5 rounded-lg text-[10px] font-medium transition-colors ${
+                                manualSettings.wbMode === wb.id
+                                  ? 'bg-[#e85d2a] text-white'
+                                  : 'bg-white/[0.08] text-[#d4d4d8] hover:bg-white/[0.15]'
+                              }`}
+                            >
+                              {wb.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* Pre-Capture Highlights & Shadows Drawer */}
+                {activeDrawer === 'tone' && (
+                  <div className="pointer-events-auto w-full max-w-md rounded-2xl bg-black/82 backdrop-blur-lg border border-white/15 p-3.5 space-y-3 text-xs text-[#f4f4f5]">
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium tracking-tight">Pre-Capture Highlights &amp; Shadows</span>
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          onClick={() => updateManual({ highlights: 0, shadows: 0 })}
+                          className="p-1.5 rounded-lg text-[#a1a1aa] hover:text-white hover:bg-white/10"
+                          title="Reset highlights and shadows"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setActiveDrawer('none')}
+                          className="p-1.5 rounded-lg text-[#a1a1aa] hover:text-white hover:bg-white/10"
+                          aria-label="Close tone controls"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between font-mono text-[11px]">
+                        <span className="text-[#a1a1aa]">Highlights</span>
+                        <span className="text-white tabular-nums">
+                          {manualSettings.highlights > 0
+                            ? `+${manualSettings.highlights}`
+                            : manualSettings.highlights}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-100}
+                        max={100}
+                        step={5}
+                        value={manualSettings.highlights}
+                        onChange={(e) => updateManual({ highlights: Number(e.target.value) })}
+                        className="w-full accent-[#e85d2a]"
+                      />
+                    </div>
+
+                    <div className="space-y-1">
+                      <div className="flex justify-between font-mono text-[11px]">
+                        <span className="text-[#a1a1aa]">Shadows</span>
+                        <span className="text-white tabular-nums">
+                          {manualSettings.shadows > 0
+                            ? `+${manualSettings.shadows}`
+                            : manualSettings.shadows}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={-100}
+                        max={100}
+                        step={5}
+                        value={manualSettings.shadows}
+                        onChange={(e) => updateManual({ shadows: Number(e.target.value) })}
+                        className="w-full accent-[#e85d2a]"
+                      />
+                    </div>
+
+                    <p className="text-[10px] text-[#8a8a93]">
+                      {captureFormat === 'raw'
+                        ? 'Applied non-destructively in the editor so your DNG stays pure.'
+                        : 'Shaped directly before saving the captured image.'}
+                    </p>
+                  </div>
+                )}
+
+                {/* Computational Photography Drawer (ALL OFF by default) */}
+                {activeDrawer === 'comp' && (
+                  <div className="pointer-events-auto w-full max-w-md rounded-2xl bg-black/82 backdrop-blur-lg border border-white/15 p-3.5 space-y-2.5 text-xs text-[#f4f4f5]">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <span className="font-medium tracking-tight block">Computational Photo</span>
+                        <span className="text-[10px] text-[#8a8a93]">All turned off by default</span>
+                      </div>
+                      <div className="flex items-center gap-1">
+                        {hasAnyCompEnabled(compOptions) && (
+                          <button
+                            type="button"
+                            onClick={() => setCompOptions(DEFAULT_COMP_OPTIONS)}
+                            className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-medium text-[#e4e4e7]"
+                          >
+                            All off
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setActiveDrawer('none')}
+                          className="p-1.5 rounded-lg text-[#a1a1aa] hover:text-white hover:bg-white/10"
+                          aria-label="Close computational controls"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      {COMP_ITEMS.map((item) => {
+                        const on = compOptions[item.key];
+                        return (
+                          <button
+                            key={item.key}
+                            type="button"
+                            onClick={() => toggleComp(item.key)}
+                            aria-pressed={on}
+                            className={`w-full px-3 py-2 rounded-xl flex items-center justify-between gap-3 text-left transition-colors border ${
+                              on
+                                ? 'bg-[#e85d2a]/20 border-[#e85d2a]/60 text-white'
+                                : 'bg-white/[0.05] border-white/[0.08] text-[#d4d4d8] hover:bg-white/[0.1]'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <span className="font-medium block">{item.label}</span>
+                              <span className="text-[10px] text-[#a1a1aa] block truncate">
+                                {item.desc}
+                              </span>
+                            </div>
+                            <span
+                              className={`shrink-0 px-2 py-0.5 rounded-md font-mono text-[10px] font-semibold ${
+                                on ? 'bg-[#e85d2a] text-white' : 'bg-white/10 text-[#a1a1aa]'
+                              }`}
+                            >
+                              {on ? 'ON' : 'OFF'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+
+                {/* Compact Pro Strip (Manual, H/S, Comp) */}
+                <div className="pointer-events-auto inline-flex items-center gap-1 p-1 rounded-2xl bg-black/65 backdrop-blur-md border border-white/15">
+                  <button
+                    type="button"
+                    onClick={() => toggleDrawer('manual')}
+                    aria-pressed={activeDrawer === 'manual'}
+                    className={`min-h-[34px] px-3 rounded-xl font-mono text-[11px] font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                      activeDrawer === 'manual' || manualSettings.mode === 'manual'
+                        ? 'bg-[#e85d2a] text-white'
+                        : 'text-[#e4e4e7] hover:bg-white/[0.12]'
+                    }`}
+                  >
+                    <span>{manualSettings.mode === 'manual' ? 'M' : 'Auto'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => toggleDrawer('tone')}
+                    aria-pressed={activeDrawer === 'tone'}
+                    className={`min-h-[34px] px-3 rounded-xl font-mono text-[11px] font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                      activeDrawer === 'tone'
+                        ? 'bg-[#e85d2a] text-white'
+                        : manualSettings.highlights !== 0 || manualSettings.shadows !== 0
+                          ? 'bg-white/[0.16] text-[#f6b73c]'
+                          : 'text-[#e4e4e7] hover:bg-white/[0.12]'
+                    }`}
+                  >
+                    <Contrast className="w-3.5 h-3.5" />
+                    <span>H/S</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => toggleDrawer('comp')}
+                    aria-pressed={activeDrawer === 'comp'}
+                    className={`min-h-[34px] px-3 rounded-xl font-mono text-[11px] font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                      activeDrawer === 'comp'
+                        ? 'bg-[#e85d2a] text-white'
+                        : countCompEnabled(compOptions) > 0
+                          ? 'bg-white/[0.16] text-[#f6b73c]'
+                          : 'text-[#e4e4e7] hover:bg-white/[0.12]'
+                    }`}
+                  >
+                    <Sparkles className="w-3.5 h-3.5" />
+                    <span>Comp</span>
+                    {countCompEnabled(compOptions) > 0 && (
+                      <span className="px-1.5 py-0.2 rounded bg-[#e85d2a] text-white text-[10px] leading-tight tabular-nums">
+                        {countCompEnabled(compOptions)}
+                      </span>
+                    )}
+                  </button>
                 </div>
+
+                {/* Focal Length Sensor Selector (mm) */}
+                {visibleLenses.length > 0 && (
+                  <div className="pointer-events-auto inline-flex items-center gap-1 p-1 rounded-2xl bg-black/65 backdrop-blur-md border border-white/15 max-w-full overflow-x-auto no-scrollbar">
+                    {visibleLenses.map((lens) => {
+                      const isActive =
+                        activeLensId === lens.id ||
+                        (activeLensId === null && lens.mmLabel === activeMmLabel);
+                      return (
+                        <button
+                          key={lens.id}
+                          type="button"
+                          onClick={() => handleSelectLens(lens)}
+                          aria-pressed={isActive}
+                          title={lens.rawLabel}
+                          className={`min-h-[38px] min-w-[54px] px-2.5 rounded-xl font-mono text-xs font-medium tabular-nums transition-colors whitespace-nowrap ${
+                            isActive
+                              ? 'bg-[#e85d2a] text-white'
+                              : 'text-[#e4e4e7] hover:bg-white/[0.12]'
+                          }`}
+                        >
+                          {lens.mmLabel}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
           </>
