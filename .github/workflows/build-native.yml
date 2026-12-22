@@ -98,8 +98,11 @@ jobs:
               import android.graphics.Bitmap;
               import android.graphics.BitmapFactory;
               import android.graphics.Color;
+              import android.graphics.ColorMatrix;
+              import android.graphics.ColorMatrixColorFilter;
               import android.graphics.ImageFormat;
               import android.graphics.Matrix;
+              import android.graphics.Paint;
               import android.graphics.Rect;
               import android.graphics.RectF;
               import android.graphics.SurfaceTexture;
@@ -2328,8 +2331,54 @@ jobs:
                               nativeCameraWanted = false;
                               nativeTorchEnabled = false;
                           }
+                          setNativePreviewFilter("");
                           closeCameraAsync();
                           setWebViewTransparent(false);
+                      }
+
+                      @JavascriptInterface
+                      public void setNativePreviewFilter(final String matrixCsv) {
+                          final TextureView tv = nativePreviewView;
+                          if (tv == null) return;
+                          final float[] parsedMatrix;
+                          if (matrixCsv == null || matrixCsv.trim().isEmpty()) {
+                              parsedMatrix = null;
+                          } else {
+                              String[] parts = matrixCsv.split(",");
+                              if (parts.length != 20) {
+                                  parsedMatrix = null;
+                              } else {
+                                  float[] vals = new float[20];
+                                  boolean ok = true;
+                                  for (int i = 0; i < 20; i++) {
+                                      try {
+                                          float v = Float.parseFloat(parts[i].trim());
+                                          if (Float.isNaN(v) || Float.isInfinite(v)) {
+                                              ok = false;
+                                              break;
+                                          }
+                                          vals[i] = v;
+                                      } catch (Exception e) {
+                                          ok = false;
+                                          break;
+                                      }
+                                  }
+                                  parsedMatrix = ok ? vals : null;
+                              }
+                          }
+                          runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  if (parsedMatrix == null) {
+                                      tv.setLayerPaint(null);
+                                  } else {
+                                      Paint p = new Paint();
+                                      p.setColorFilter(new ColorMatrixColorFilter(new ColorMatrix(parsedMatrix)));
+                                      tv.setLayerPaint(p);
+                                  }
+                                  tv.invalidate();
+                              }
+                          });
                       }
 
                       @JavascriptInterface

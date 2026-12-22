@@ -139,6 +139,7 @@ export interface AndroidCameraBridge {
   stopNativePreview?: () => void;
   setNativeTorch?: (enabled: boolean) => boolean;
   setNativeZoom?: (zoomRatio: number) => number;
+  setNativePreviewFilter?: (matrixCsv: string) => void;
   focusNativeAt?: (normX: number, normY: number) => void;
   isSceneDark?: () => boolean;
   applyCameraControls?: (controlsJson: string) => void;
@@ -315,6 +316,30 @@ export function setNativePreviewZoom(zoomRatio: number): number | null {
     return null;
   } catch {
     return null;
+  }
+}
+
+export function hasNativePreviewFilterBridge(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.AndroidFilmSim?.setNativePreviewFilter === 'function'
+  );
+}
+
+/**
+ * Applies a 4x5 Android ColorMatrix (20 floats, offsets in 0..255) directly to
+ * the live Camera2 TextureView hardware layer. Pass null/empty to clear.
+ */
+export function setNativePreviewFilter(matrix: number[] | null): void {
+  try {
+    if (typeof window.AndroidFilmSim?.setNativePreviewFilter !== 'function') return;
+    if (!matrix || matrix.length !== 20) {
+      window.AndroidFilmSim.setNativePreviewFilter('');
+      return;
+    }
+    window.AndroidFilmSim.setNativePreviewFilter(matrix.map((n) => n.toFixed(4)).join(','));
+  } catch {
+    // Ignore on older bridges / web browsers
   }
 }
 

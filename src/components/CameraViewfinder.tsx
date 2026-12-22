@@ -47,12 +47,14 @@ import {
   hasNativeCameraBridge,
   hasNativeCameraPermission,
   hasNativeLivePreviewBridge,
+  hasNativePreviewFilterBridge,
   isNativeSceneDark,
   ManualCameraSettings,
   NativeCameraSensor,
   NativeCameraStateEvent,
   openNativeAppSettings,
   requestNativeCameraPermission,
+  setNativePreviewFilter,
   setNativePreviewTorch,
   setNativePreviewZoom,
   setNativeScreenFlashBrightness,
@@ -60,7 +62,7 @@ import {
   startNativeCameraPreview,
   stopNativeCameraPreview,
 } from '../engine/nativeCamera';
-import { FILM_PROFILES } from '../engine/profiles';
+import { FILM_PROFILES, PROFILE_MAP } from '../engine/profiles';
 import { hasDesktopNativeSave } from '../engine/nativeSave';
 import { CameraCaptureMode, loadCameraSettings, saveCameraSettings } from '../engine/settings';
 import { FilmProfileId, PhotoItem, UserPreset } from '../engine/types';
@@ -142,15 +144,6 @@ const WB_OPTIONS: Array<{ id: CameraWbMode; label: string }> = [
   { id: 'fluorescent', label: 'Fluor' },
 ];
 
-const WB_PREVIEW_FILTERS: Record<CameraWbMode, string> = {
-  auto: '',
-  daylight: 'sepia(0.05)',
-  cloudy: 'sepia(0.14) saturate(1.06)',
-  shade: 'sepia(0.18) saturate(1.08)',
-  incandescent: 'hue-rotate(-14deg) saturate(0.95)',
-  fluorescent: 'hue-rotate(10deg) saturate(0.92)',
-};
-
 type CompToggleKey = Exclude<keyof CompPhotoOptions, 'burstCount'>;
 
 const COMP_ITEMS: Array<{
@@ -192,17 +185,102 @@ const BASE_FRONT_MM = 24;
 const FALLBACK_REAR_ORDER_MM = [24, 13, 70, 120, 48, 240];
 const FALLBACK_FRONT_ORDER_MM = [24, 18, 32];
 
-const LIVE_PROFILE_FILTERS: Record<FilmProfileId, string> = {
-  natural: 'none',
-  'classic-chrome': 'contrast(1.06) saturate(0.82) sepia(0.08)',
-  'velvia-50': 'contrast(1.14) saturate(1.32)',
-  'portra-400': 'contrast(1.02) saturate(0.96) sepia(0.10) brightness(1.03)',
-  'gold-200': 'contrast(1.05) saturate(1.12) sepia(0.18)',
-  'cinestill-800t': 'contrast(1.08) saturate(1.10) hue-rotate(-8deg)',
-  'acros-100': 'grayscale(1) contrast(1.18)',
-  'trix-400': 'grayscale(1) contrast(1.26) brightness(0.98)',
-  'nostalgic-neg': 'contrast(1.04) saturate(0.92) sepia(0.22) brightness(1.02)',
-};
+interface LiveColorFilterMatrices {
+  svgValues: string;
+  androidMatrix: number[];
+}
+
+/**
+ * Builds an accurate 4x5 RGBA color matrix directly from the film stock profile
+ * (color matrix, saturation, monochrome weights, gamma contrast, toe lift, and dye balance).
+ * Returns null for Natural with neutral EV/WB so zero filter overhead runs.
+ */
+function buildLiveFilterMatrices(
+  profileId: FilmProfileId,
+  evComp = 0,
+  wbMode: CameraWbMode = 'auto',
+): LiveColorFilterMatrices | null {
+  const hasEv = Math.abs(evComp) > 0.01;
+  const hasWb = wbMode !== 'auto';
+  if (profileId === 'natural' && !hasEv && !hasWb) return null;
+
+  const p = PROFILE_MAP[profileId];
+  const m = p.matrix; // 3x3 row-major
+  const baseRows: number[][] = p.isMono
+    ? [
+        [p.monoWeights[0], p.monoWeights[1], p.monoWeights[2]],
+        [p.monoWeights[0], p.monoWeights[1], p.monoWeights[2]],
+        [p.monoWeights[0], p.monoWeights[1], p.monoWeights[2]],
+      ]
+    : (() => {
+        const sat = p.saturation;
+        const lwR = 0.2126;
+        const lwG = 0.7152;
+        const lwB = 0.0722;
+        const satMat = [
+          [lwR * (1 - sat) + sat, lwG * (1 - sat), lwB * (1 - sat)],
+          [lwR * (1 - sat), lwG * (1 - sat) + sat, lwB * (1 - sat)],
+          [lwR * (1 - sat), lwG * (1 - sat), lwB * (1 - sat) + sat],
+        ];
+        return [0, 1, 2].map((r) =>
+          [0, 1, 2].map(
+            (c) =>
+              satMat[r][0] * m[0 * 3 + c] +
+              satMat[r][1] * m[1 * 3 + c] +
+              satMat[r][2] * m[2 * 3 + c],
+          ),
+        );
+      })();
+
+  const wbGains: [number, number, number] =
+    wbMode === 'daylight'
+      ? [1.02, 1.0, 0.97]
+      : wbMode === 'cloudy'
+        ? [1.08, 1.02, 0.90]
+        : wbMode === 'shade'
+          ? [1.12, 1.03, 0.86]
+          : wbMode === 'incandescent'
+            ? [0.88, 0.96, 1.14]
+            : wbMode === 'fluorescent'
+              ? [0.96, 1.05, 1.04]
+              : [1.0, 1.0, 1.0];
+
+  const evGain = hasEv ? Math.pow(2, evComp * 0.45) : 1.0;
+
+  const svgRows: number[] = [];
+  const androidRows: number[] = [];
+
+  for (let r = 0; r < 3; r++) {
+    const isNeutral = profileId === 'natural';
+    const slope = isNeutral ? 1 : Math.max(0.85, Math.min(1.52, 1 + (p.gamma[r] - 1) * 1.15));
+    const dMaxScale = isNeutral ? 1 : 1 + (p.dMax[r] - 1) * 1.45;
+    const gain = slope * dMaxScale * evGain * wbGains[r];
+    const offsetNorm = isNeutral
+      ? 0
+      : Math.max(
+          -0.25,
+          Math.min(
+            0.25,
+            (0.5 * (1 - slope) + p.toe[r] * 0.14 + p.dMin[r] * 1.4) * evGain,
+          ),
+        );
+
+    const c0 = baseRows[r][0] * gain;
+    const c1 = baseRows[r][1] * gain;
+    const c2 = baseRows[r][2] * gain;
+
+    svgRows.push(c0, c1, c2, 0, offsetNorm);
+    androidRows.push(c0, c1, c2, 0, offsetNorm * 255);
+  }
+
+  svgRows.push(0, 0, 0, 1, 0);
+  androidRows.push(0, 0, 0, 1, 0);
+
+  return {
+    svgValues: svgRows.map((n) => n.toFixed(4)).join(' '),
+    androidMatrix: androidRows,
+  };
+}
 
 function inferFacing(label: string, fallbackIndex: number): 'environment' | 'user' {
   const lower = label.toLowerCase();
@@ -928,11 +1006,32 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     };
   }, [active, clearNativeTimeout]);
 
-  // Push Manual / Highlight-Shadow / Comp controls directly into live Camera2 session
+  // Push Manual / Comp controls directly into live Camera2 session
   useEffect(() => {
     if (!active || !ready || !useNativeLive) return;
     applyNativeControls(manualSettings, compOptions);
   }, [active, ready, useNativeLive, manualSettings, compOptions]);
+
+  const liveFilterMatrices = useMemo(
+    () => buildLiveFilterMatrices(selectedProfileId, manualSettings.evComp, manualSettings.wbMode),
+    [selectedProfileId, manualSettings.evComp, manualSettings.wbMode],
+  );
+
+  // Sync live film look + EV/WB ColorMatrix directly onto native Android Camera2 TextureView
+  useEffect(() => {
+    if (!active || !useNativeLive) {
+      setNativePreviewFilter(null);
+      return;
+    }
+    if (!ready) return;
+    setNativePreviewFilter(liveFilterMatrices?.androidMatrix ?? null);
+  }, [active, ready, useNativeLive, liveFilterMatrices]);
+
+  useEffect(() => {
+    return () => {
+      setNativePreviewFilter(null);
+    };
+  }, []);
 
   // Listen for native Android permission dialog results & app-settings returns
   useEffect(() => {
@@ -2192,12 +2291,30 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         </div>
       </header>
 
+      {/* Inline sRGB SVG color-matrix filter for accurate real-time Web/Electron video preview */}
+      {!useNativeLive && liveFilterMatrices && (
+        <svg
+          aria-hidden="true"
+          width="0"
+          height="0"
+          style={{ position: 'absolute', width: 0, height: 0, overflow: 'hidden', pointerEvents: 'none' }}
+        >
+          <defs>
+            <filter id="filmsim-live-vf-filter" colorInterpolationFilters="sRGB">
+              <feColorMatrix type="matrix" values={liveFilterMatrices.svgValues} />
+            </filter>
+          </defs>
+        </svg>
+      )}
+
       {/* Google Pixel-style Collapsible Top Options Sheet */}
       {optionsOpen && (
         <>
-          {/* Dismiss scrim */}
+          {/* Dismiss scrim — stays completely clear/unblurred on Film tab so live preview is unobstructed */}
           <div
-            className="fixed inset-0 z-30 bg-black/45 backdrop-blur-[1px]"
+            className={`fixed inset-0 z-30 ${
+              optionsTab === 'film' ? 'bg-transparent' : 'bg-black/45 backdrop-blur-[1px]'
+            }`}
             aria-hidden="true"
             onClick={() => setOptionsOpen(false)}
           />
@@ -2212,7 +2329,11 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             onPointerDown={(e) => e.stopPropagation()}
             onPointerUp={(e) => e.stopPropagation()}
           >
-            <div className="pointer-events-auto w-full max-w-lg rounded-3xl bg-[#111114]/95 backdrop-blur-xl border border-white/12 shadow-[0_24px_64px_rgba(0,0,0,0.75)] overflow-hidden text-[#f4f4f5]">
+            <div
+              className={`pointer-events-auto w-full ${
+                optionsTab === 'film' ? 'max-w-2xl' : 'max-w-lg'
+              } rounded-3xl bg-[#111114]/92 backdrop-blur-xl border border-white/12 shadow-[0_24px_64px_rgba(0,0,0,0.75)] overflow-hidden text-[#f4f4f5]`}
+            >
               {/* Sheet Tab Navigation */}
               <div className="flex items-center justify-between gap-2 px-3 pt-3 pb-2 border-b border-white/[0.08]">
                 <div
@@ -2868,16 +2989,22 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                   </div>
                 )}
 
-                {/* TAB 4: FILM LOOK */}
+                {/* TAB 4: FILM LOOK — Compact horizontal strip so viewfinder stays wide open */}
                 {optionsTab === 'film' && (
-                  <div className="space-y-3">
-                    <div className="flex items-center justify-between">
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between gap-2">
                       <span className="text-xs font-medium text-[#e4e4e7]">Live film look</span>
-                      <span className="text-[11px] text-[#8a8a93]">
+                      <span className="text-[11px] text-[#a1a1aa]">
                         {activeFilmProfile?.name || 'Natural'}
                       </span>
                     </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    <HorizontalScroller
+                      showArrows
+                      arrowVariant="overlay"
+                      stepPx={180}
+                      ariaLabel="Live film looks"
+                      scrollerClassName="flex items-center gap-1.5 pb-1"
+                    >
                       {FILM_PROFILES.map((p) => {
                         const isActive = p.id === selectedProfileId;
                         return (
@@ -2886,23 +3013,28 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                             type="button"
                             onClick={() => onSelectProfile(p.id)}
                             aria-pressed={isActive}
-                            className={`min-h-[48px] px-3 py-2 rounded-2xl text-xs font-medium flex items-center gap-2.5 transition-colors border text-left ${
+                            className={`shrink-0 min-h-[42px] px-3 py-1.5 rounded-2xl text-xs font-medium flex items-center gap-2 transition-colors border whitespace-nowrap ${
                               isActive
-                                ? 'bg-[#e85d2a]/20 border-[#e85d2a] text-white'
-                                : 'bg-white/[0.05] border-white/[0.08] text-[#e4e4e7] hover:bg-white/[0.1]'
+                                ? 'bg-[#e85d2a] border-[#e85d2a] text-white'
+                                : 'bg-white/[0.07] border-white/[0.1] text-[#e4e4e7] hover:bg-white/[0.14]'
                             }`}
                           >
                             <span
-                              className="w-4 h-4 rounded-md border border-white/25 shrink-0"
+                              className="w-3.5 h-3.5 rounded-sm border border-white/30 shrink-0"
                               style={{
                                 background: `linear-gradient(135deg, ${p.swatch[0]}, ${p.swatch[1]})`,
                               }}
                             />
-                            <span className="truncate">{p.shortName}</span>
+                            <span>{p.shortName}</span>
                           </button>
                         );
                       })}
-                    </div>
+                    </HorizontalScroller>
+                    {useNativeLive && !hasNativePreviewFilterBridge() && (
+                      <p className="text-[11px] text-[#f6b73c]/90">
+                        Rebuild the Android APK to preview filters directly on the native camera feed.
+                      </p>
+                    )}
                   </div>
                 )}
               </div>
@@ -3103,17 +3235,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                   vfPinching ? '' : 'transition-transform duration-150'
                 }`}
                 style={{
-                  filter: [
-                    LIVE_PROFILE_FILTERS[selectedProfileId] === 'none'
-                      ? ''
-                      : LIVE_PROFILE_FILTERS[selectedProfileId],
-                    manualSettings.evComp !== 0
-                      ? `brightness(${Math.pow(2, manualSettings.evComp * 0.45).toFixed(2)})`
-                      : '',
-                    WB_PREVIEW_FILTERS[manualSettings.wbMode],
-                  ]
-                    .filter(Boolean)
-                    .join(' ') || 'none',
+                  filter: liveFilterMatrices ? 'url(#filmsim-live-vf-filter)' : 'none',
                   transform: `${facingMode === 'user' ? 'scaleX(-1) ' : ''}scale(${previewCropScale})`,
                 }}
               />
