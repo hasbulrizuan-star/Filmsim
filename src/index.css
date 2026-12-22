@@ -212,6 +212,223 @@ input[type="range"].darkroom-slider:active::-moz-range-thumb {
   animation: filmsim-focus-pop 0.95s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+/* Sleek 60Hz compositor-only viewfinder animations */
+.vf-gpu-layer {
+  transform: translate3d(0, 0, 0);
+  backface-visibility: hidden;
+  will-change: transform, opacity;
+}
+
+.vf-video-layer {
+  backface-visibility: hidden;
+  will-change: transform;
+}
+
+.vf-press {
+  transition:
+    transform 140ms cubic-bezier(0.16, 1, 0.3, 1),
+    background-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    color 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 160ms cubic-bezier(0.16, 1, 0.3, 1),
+    box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.vf-press:active:not(:disabled) {
+  transform: scale(0.94);
+}
+
+.vf-spring-slide {
+  transition: transform 220ms cubic-bezier(0.16, 1, 0.3, 1);
+  will-change: transform;
+}
+
+@keyframes vf-sheet-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, -12px, 0) scale(0.982);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.vf-sheet-enter {
+  animation: vf-sheet-enter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
+@keyframes vf-sheet-exit {
+  0% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(0, -10px, 0) scale(0.985);
+  }
+}
+
+.vf-sheet-exit {
+  animation: vf-sheet-exit 160ms cubic-bezier(0.4, 0, 1, 1) both;
+  will-change: transform, opacity;
+}
+
+@keyframes vf-scrim-enter {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 1;
+  }
+}
+
+.vf-scrim-enter {
+  animation: vf-scrim-enter 190ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes vf-scrim-exit {
+  0% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.vf-scrim-exit {
+  animation: vf-scrim-exit 150ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+@keyframes vf-tab-panel {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.vf-tab-panel {
+  animation: vf-tab-panel 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
+@keyframes vf-chip-pop {
+  0% {
+    transform: scale(0.86);
+    opacity: 0.72;
+  }
+  55% {
+    transform: scale(1.06);
+    opacity: 1;
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+.vf-chip-pop {
+  animation: vf-chip-pop 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes vf-zoom-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.92);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.vf-zoom-enter {
+  animation: vf-zoom-enter 190ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
+@keyframes vf-hud-pop {
+  0% {
+    opacity: 0;
+    transform: translate3d(-50%, -6px, 0) scale(0.94);
+  }
+  14% {
+    opacity: 1;
+    transform: translate3d(-50%, 0, 0) scale(1);
+  }
+  78% {
+    opacity: 1;
+    transform: translate3d(-50%, 0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(-50%, -4px, 0) scale(0.97);
+  }
+}
+
+.vf-hud-pop {
+  animation: vf-hud-pop 1100ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
+@keyframes vf-countdown-pop {
+  0% {
+    opacity: 0;
+    transform: scale(1.26);
+  }
+  28% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  85% {
+    opacity: 0.92;
+    transform: scale(0.97);
+  }
+  100% {
+    opacity: 0.3;
+    transform: scale(0.92);
+  }
+}
+
+.vf-countdown-pop {
+  animation: vf-countdown-pop 960ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
+@keyframes vf-grid-enter {
+  0% {
+    opacity: 0;
+  }
+  100% {
+    opacity: 0.25;
+  }
+}
+
+.vf-grid-enter {
+  animation: vf-grid-enter 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@keyframes vf-modal-enter {
+  0% {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.96);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+.vf-modal-enter {
+  animation: vf-modal-enter 210ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  will-change: transform, opacity;
+}
+
 html.filmsim-native-cam-active,
 html.filmsim-native-cam-active body,
 html.filmsim-native-cam-active #root,

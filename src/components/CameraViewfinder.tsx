@@ -498,10 +498,42 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     initialCamSettings.captureFormat,
   );
   const [optionsOpen, setOptionsOpen] = useState(false);
+  const [optionsMounted, setOptionsMounted] = useState(false);
   const [optionsTab, setOptionsTab] = useState<OptionsTab>('quick');
+  const [flipSpinCount, setFlipSpinCount] = useState(0);
+  const [hudPulse, setHudPulse] = useState<{ label: string; key: number } | null>(null);
+  const hudPulseTimerRef = useRef<number | null>(null);
   const [capabilities, setCapabilities] = useState<CameraCapabilities | null>(null);
   const [captureStatus, setCaptureStatus] = useState<string | null>(null);
   const [pendingOverride, setPendingOverride] = useState<PendingOverride | null>(null);
+
+  const showHudPulse = useCallback((label: string) => {
+    setHudPulse({ label, key: Date.now() });
+    if (hudPulseTimerRef.current !== null) {
+      window.clearTimeout(hudPulseTimerRef.current);
+    }
+    hudPulseTimerRef.current = window.setTimeout(() => {
+      hudPulseTimerRef.current = null;
+      setHudPulse(null);
+    }, 1150);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (hudPulseTimerRef.current !== null) {
+        window.clearTimeout(hudPulseTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (optionsOpen) {
+      setOptionsMounted(true);
+      return;
+    }
+    const id = window.setTimeout(() => setOptionsMounted(false), 170);
+    return () => window.clearTimeout(id);
+  }, [optionsOpen]);
 
   useEffect(() => {
     saveCameraSettings({
@@ -823,6 +855,16 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             deviceId: { exact: preferredDeviceId },
             width: { ideal: 4096 },
             height: { ideal: 3072 },
+            frameRate: { ideal: 60, max: 60 },
+          },
+          audio: false,
+        });
+        candidates.push({
+          video: {
+            deviceId: { exact: preferredDeviceId },
+            width: { ideal: 1920 },
+            height: { ideal: 1440 },
+            frameRate: { ideal: 60, max: 60 },
           },
           audio: false,
         });
@@ -840,6 +882,16 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           facingMode: { ideal: mode },
           width: { ideal: 4096 },
           height: { ideal: 3072 },
+          frameRate: { ideal: 60, max: 60 },
+        },
+        audio: false,
+      });
+      candidates.push({
+        video: {
+          facingMode: { ideal: mode },
+          width: { ideal: 1920 },
+          height: { ideal: 1440 },
+          frameRate: { ideal: 60, max: 60 },
         },
         audio: false,
       });
@@ -1139,6 +1191,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const handleSelectLens = async (lens: LensOption) => {
     setActiveLensId(lens.id);
     setActiveMmLabel(lens.mmLabel);
+    showHudPulse(lens.mmLabel);
 
     // 1. Native Android Camera2 physical sensor (REAL live ultrawide / main / tele / periscope feed!)
     if (lens.nativeSensor) {
@@ -1221,6 +1274,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   };
 
   const handleFlip = () => {
+    setFlipSpinCount((n) => n + 1);
     setZoomOptions([]);
     setSelectedNativeSensor(null);
     setPreviewCropScale(1);
@@ -1319,14 +1373,23 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     }
 
     setFlashMode(next);
+    showHudPulse(`Flash · ${next === 'off' ? 'Off' : next === 'auto' ? 'Auto' : next === 'on' ? 'On' : 'Torch'}`);
   };
 
   const cycleGrid = () => {
-    setGridMode((prev) => (prev === 'off' ? 'thirds' : prev === 'thirds' ? 'golden' : 'off'));
+    setGridMode((prev) => {
+      const next = prev === 'off' ? 'thirds' : prev === 'thirds' ? 'golden' : 'off';
+      showHudPulse(`Grid · ${next === 'off' ? 'Off' : next === 'thirds' ? '3×3' : 'Golden'}`);
+      return next;
+    });
   };
 
   const cycleTimer = () => {
-    setTimerMode((prev) => (prev === 0 ? 3 : prev === 3 ? 10 : 0));
+    setTimerMode((prev) => {
+      const next = prev === 0 ? 3 : prev === 3 ? 10 : 0;
+      showHudPulse(`Timer · ${next === 0 ? 'Off' : `${next}s`}`);
+      return next;
+    });
   };
 
   const activeSupportsRaw = Boolean(
@@ -2242,23 +2305,27 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             aria-expanded={optionsOpen}
             aria-controls="camera-options-sheet"
             aria-label="Camera options"
-            className={`relative min-h-[42px] px-3 rounded-full flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 backdrop-blur-md ${
+            className={`vf-press relative min-h-[42px] px-3 rounded-full flex items-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0 backdrop-blur-md ${
               optionsOpen
-                ? 'bg-white text-[#09090b]'
+                ? 'bg-white text-[#09090b] shadow-[0_6px_20px_rgba(0,0,0,0.35)]'
                 : 'bg-black/45 hover:bg-black/65 text-[#f4f4f5] border border-white/15'
             }`}
           >
-            <Settings2 className="w-4 h-4 shrink-0" />
+            <Settings2
+              className={`w-4 h-4 shrink-0 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+                optionsOpen ? 'rotate-90' : ''
+              }`}
+            />
             <span>Options</span>
             <ChevronDown
-              className={`w-3.5 h-3.5 transition-transform duration-200 ${
+              className={`w-3.5 h-3.5 transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
                 optionsOpen ? 'rotate-180' : ''
               }`}
             />
             {!optionsOpen && hasNonDefaultCameraOptions && (
               <span
                 aria-hidden="true"
-                className="w-1.5 h-1.5 rounded-full bg-[#e85d2a] shrink-0"
+                className="w-1.5 h-1.5 rounded-full bg-[#e85d2a] shrink-0 vf-chip-pop"
               />
             )}
           </button>
@@ -2266,7 +2333,10 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
 
         {/* Center: Clean unboxed focal length / resolution readout */}
         <div className="flex items-center justify-center min-w-0">
-          <span className="font-mono text-xs text-white/90 tabular-nums tracking-tight whitespace-nowrap">
+          <span
+            key={`${activeModeLabel}-${captureMode}`}
+            className="vf-chip-pop font-mono text-xs text-white/90 tabular-nums tracking-tight whitespace-nowrap"
+          >
             {activeModeLabel}
             {captureMode === 'final' ? ' · Final' : ''}
           </span>
@@ -2282,7 +2352,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 onOpenEditor();
               }}
               aria-label={`Open editor (${photos.length} photos)`}
-              className="min-h-[40px] px-3.5 rounded-full bg-[#e85d2a] hover:bg-[#f06d3d] text-white text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+              className="vf-press vf-chip-pop min-h-[40px] px-3.5 rounded-full bg-[#e85d2a] hover:bg-[#f06d3d] text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
               <span>Edit</span>
@@ -2308,13 +2378,13 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       )}
 
       {/* Google Pixel-style Collapsible Top Options Sheet */}
-      {optionsOpen && (
+      {optionsMounted && (
         <>
           {/* Dismiss scrim — stays completely clear/unblurred on Film tab so live preview is unobstructed */}
           <div
-            className={`fixed inset-0 z-30 ${
+            className={`fixed inset-0 z-30 transition-colors duration-200 ${
               optionsTab === 'film' ? 'bg-transparent' : 'bg-black/45 backdrop-blur-[1px]'
-            }`}
+            } ${optionsOpen ? 'vf-scrim-enter' : 'vf-scrim-exit pointer-events-none'}`}
             aria-hidden="true"
             onClick={() => setOptionsOpen(false)}
           />
@@ -2325,71 +2395,86 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             aria-modal="false"
             aria-label="Camera options menu"
             data-vf-controls="true"
-            className="absolute top-[calc(3.5rem+env(safe-area-inset-top))] left-0 right-0 z-40 px-3 sm:px-5 pointer-events-none flex justify-center"
+            className={`absolute top-[calc(3.5rem+env(safe-area-inset-top))] left-0 right-0 z-40 px-3 sm:px-5 pointer-events-none flex justify-center ${
+              optionsOpen ? 'vf-sheet-enter' : 'vf-sheet-exit'
+            }`}
             onPointerDown={(e) => e.stopPropagation()}
             onPointerUp={(e) => e.stopPropagation()}
           >
             <div
-              className={`pointer-events-auto w-full ${
+              className={`${optionsOpen ? 'pointer-events-auto' : 'pointer-events-none'} w-full ${
                 optionsTab === 'film' ? 'max-w-2xl' : 'max-w-lg'
               } rounded-3xl bg-[#111114]/92 backdrop-blur-xl border border-white/12 shadow-[0_24px_64px_rgba(0,0,0,0.75)] overflow-hidden text-[#f4f4f5]`}
             >
-              {/* Sheet Tab Navigation */}
+              {/* Sheet Tab Navigation with sliding compositor indicator */}
               <div className="flex items-center justify-between gap-2 px-3 pt-3 pb-2 border-b border-white/[0.08]">
-                <div
-                  className="flex items-center gap-1 p-1 rounded-xl bg-white/[0.06] flex-1 min-w-0"
-                  role="tablist"
-                  aria-label="Camera option sections"
-                >
-                  {(
-                    [
-                      { id: 'quick', label: 'General' },
-                      {
-                        id: 'exposure',
-                        label: manualSettings.mode === 'manual' ? 'Exposure · M' : 'Exposure',
-                      },
-                      {
-                        id: 'compute',
-                        label: compEnabledCount > 0 ? `Compute · ${compEnabledCount}` : 'Compute',
-                      },
-                      { id: 'film', label: 'Film' },
-                    ] as Array<{ id: OptionsTab; label: string }>
-                  ).map((tab) => {
-                    const isActive = optionsTab === tab.id;
-                    return (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        role="tab"
-                        aria-selected={isActive}
-                        onClick={() => setOptionsTab(tab.id)}
-                        className={`flex-1 min-h-[34px] px-2 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap truncate ${
-                          isActive
-                            ? 'bg-white text-[#09090b] shadow-sm'
-                            : 'text-[#a1a1aa] hover:text-white'
-                        }`}
-                      >
-                        {tab.label}
-                      </button>
-                    );
-                  })}
-                </div>
+                {(() => {
+                  const tabs: Array<{ id: OptionsTab; label: string }> = [
+                    { id: 'quick', label: 'General' },
+                    {
+                      id: 'exposure',
+                      label: manualSettings.mode === 'manual' ? 'Exposure · M' : 'Exposure',
+                    },
+                    {
+                      id: 'compute',
+                      label: compEnabledCount > 0 ? `Compute · ${compEnabledCount}` : 'Compute',
+                    },
+                    { id: 'film', label: 'Film' },
+                  ];
+                  const activeTabIdx = Math.max(
+                    0,
+                    tabs.findIndex((t) => t.id === optionsTab),
+                  );
+                  return (
+                    <div
+                      className="relative grid grid-cols-4 p-1 rounded-xl bg-white/[0.06] flex-1 min-w-0"
+                      role="tablist"
+                      aria-label="Camera option sections"
+                    >
+                      <span
+                        aria-hidden="true"
+                        className="vf-spring-slide pointer-events-none absolute top-1 bottom-1 left-1 w-[calc(25%-2px)] rounded-lg bg-white shadow-sm"
+                        style={{ transform: `translate3d(${activeTabIdx * 100}%, 0, 0)` }}
+                      />
+                      {tabs.map((tab) => {
+                        const isActive = optionsTab === tab.id;
+                        return (
+                          <button
+                            key={tab.id}
+                            type="button"
+                            role="tab"
+                            aria-selected={isActive}
+                            onClick={() => setOptionsTab(tab.id)}
+                            className={`relative z-10 min-h-[34px] px-1.5 rounded-lg text-[11px] font-medium transition-colors duration-150 whitespace-nowrap truncate ${
+                              isActive
+                                ? 'text-[#09090b]'
+                                : 'text-[#a1a1aa] hover:text-white'
+                            }`}
+                          >
+                            {tab.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  );
+                })()}
                 <button
                   type="button"
                   onClick={() => setOptionsOpen(false)}
                   aria-label="Close camera options"
-                  className="min-w-[36px] min-h-[36px] rounded-full text-[#a1a1aa] hover:text-white hover:bg-white/10 flex items-center justify-center shrink-0 transition-colors"
+                  className="vf-press min-w-[36px] min-h-[36px] rounded-full text-[#a1a1aa] hover:text-white hover:bg-white/10 flex items-center justify-center shrink-0"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
               {/* Scrollable Sheet Body */}
-              <div className="max-h-[62dvh] overflow-y-auto px-4 py-4 space-y-4">
+              <div className="max-h-[62dvh] overflow-y-auto px-4 py-4">
+                <div key={optionsTab} className="vf-tab-panel space-y-4">
                 {/* TAB 1: GENERAL (Capture mode + Quick tiles + Preset when Final) */}
                 {optionsTab === 'quick' && (
                   <>
-                    {/* Capture Mode (Queue vs Final) */}
+                    {/* Capture Mode (Queue vs Final) with sliding active thumb */}
                     <div className="space-y-2">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-medium text-[#e4e4e7]">Capture mode</span>
@@ -2400,30 +2485,52 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                         </span>
                       </div>
                       <div
-                        className="grid grid-cols-2 gap-1 p-1 rounded-2xl bg-white/[0.06]"
+                        className="relative grid grid-cols-2 p-1 rounded-2xl bg-white/[0.06]"
                         role="group"
                         aria-label="Camera capture mode"
                       >
+                        <span
+                          aria-hidden="true"
+                          className={`vf-spring-slide pointer-events-none absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-xl transition-colors duration-200 ${
+                            captureMode === 'final' ? 'bg-[#e85d2a]' : 'bg-white'
+                          }`}
+                          style={{
+                            transform:
+                              captureMode === 'final'
+                                ? 'translate3d(100%, 0, 0)'
+                                : 'translate3d(0%, 0, 0)',
+                          }}
+                        />
                         <button
                           type="button"
-                          onClick={() => onChangeCaptureMode('queue')}
+                          onClick={() => {
+                            if (captureMode !== 'queue') {
+                              onChangeCaptureMode('queue');
+                              showHudPulse('Queue mode');
+                            }
+                          }}
                           aria-pressed={captureMode === 'queue'}
-                          className={`min-h-[42px] px-3 rounded-xl text-xs font-medium transition-colors whitespace-nowrap ${
+                          className={`relative z-10 min-h-[42px] px-3 rounded-xl text-xs font-medium transition-colors duration-150 whitespace-nowrap ${
                             captureMode === 'queue'
-                              ? 'bg-white text-[#09090b]'
-                              : 'text-[#d4d4d8] hover:bg-white/[0.08]'
+                              ? 'text-[#09090b]'
+                              : 'text-[#d4d4d8] hover:text-white'
                           }`}
                         >
                           Queue to editor
                         </button>
                         <button
                           type="button"
-                          onClick={() => onChangeCaptureMode('final')}
+                          onClick={() => {
+                            if (captureMode !== 'final') {
+                              onChangeCaptureMode('final');
+                              showHudPulse('Final auto-save');
+                            }
+                          }}
                           aria-pressed={captureMode === 'final'}
-                          className={`min-h-[42px] px-3 rounded-xl text-xs font-medium transition-colors whitespace-nowrap ${
+                          className={`relative z-10 min-h-[42px] px-3 rounded-xl text-xs font-medium transition-colors duration-150 whitespace-nowrap ${
                             captureMode === 'final'
-                              ? 'bg-[#e85d2a] text-white'
-                              : 'text-[#d4d4d8] hover:bg-white/[0.08]'
+                              ? 'text-white'
+                              : 'text-[#d4d4d8] hover:text-white'
                           }`}
                         >
                           Final auto-save
@@ -2533,29 +2640,33 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                           type="button"
                           onClick={cycleFlash}
                           aria-label={`Flash mode: ${flashLabel}`}
-                          className={`min-h-[68px] p-2 rounded-2xl flex flex-col items-center justify-center gap-1.5 text-[11px] font-medium transition-colors ${
+                          className={`vf-press min-h-[68px] p-2 rounded-2xl flex flex-col items-center justify-center gap-1.5 text-[11px] font-medium ${
                             flashMode !== 'off'
                               ? 'bg-[#f6b73c]/20 text-[#f6b73c] border border-[#f6b73c]/40'
                               : 'bg-white/[0.06] text-[#e4e4e7] hover:bg-white/[0.11] border border-transparent'
                           }`}
                         >
-                          {flashIcon}
-                          <span className="leading-none">{flashLabel}</span>
+                          <span key={flashMode} className="vf-chip-pop flex flex-col items-center gap-1.5">
+                            {flashIcon}
+                            <span className="leading-none">{flashLabel}</span>
+                          </span>
                         </button>
 
                         <button
                           type="button"
                           onClick={cycleTimer}
                           aria-label={`Timer: ${timerMode === 0 ? 'Off' : `${timerMode} seconds`}`}
-                          className={`min-h-[68px] p-2 rounded-2xl flex flex-col items-center justify-center gap-1.5 text-[11px] font-medium tabular-nums transition-colors ${
+                          className={`vf-press min-h-[68px] p-2 rounded-2xl flex flex-col items-center justify-center gap-1.5 text-[11px] font-medium tabular-nums ${
                             timerMode > 0
                               ? 'bg-[#e85d2a]/20 text-[#f4f4f5] border border-[#e85d2a]/50'
                               : 'bg-white/[0.06] text-[#e4e4e7] hover:bg-white/[0.11] border border-transparent'
                           }`}
                         >
-                          <Timer className="w-[18px] h-[18px]" />
-                          <span className="leading-none">
-                            {timerMode === 0 ? 'Off' : `${timerMode}s`}
+                          <span key={timerMode} className="vf-chip-pop flex flex-col items-center gap-1.5">
+                            <Timer className="w-[18px] h-[18px]" />
+                            <span className="leading-none">
+                              {timerMode === 0 ? 'Off' : `${timerMode}s`}
+                            </span>
                           </span>
                         </button>
 
@@ -2563,30 +2674,34 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                           type="button"
                           onClick={cycleGrid}
                           aria-label={`Grid: ${gridLabel}`}
-                          className={`min-h-[68px] p-2 rounded-2xl flex flex-col items-center justify-center gap-1.5 text-[11px] font-medium transition-colors ${
+                          className={`vf-press min-h-[68px] p-2 rounded-2xl flex flex-col items-center justify-center gap-1.5 text-[11px] font-medium ${
                             gridMode !== 'off'
                               ? 'bg-[#e85d2a]/20 text-[#f4f4f5] border border-[#e85d2a]/50'
                               : 'bg-white/[0.06] text-[#e4e4e7] hover:bg-white/[0.11] border border-transparent'
                           }`}
                         >
-                          <Grid3X3 className="w-[18px] h-[18px]" />
-                          <span className="leading-none">{gridLabel}</span>
+                          <span key={gridMode} className="vf-chip-pop flex flex-col items-center gap-1.5">
+                            <Grid3X3 className="w-[18px] h-[18px]" />
+                            <span className="leading-none">{gridLabel}</span>
+                          </span>
                         </button>
 
                         <button
                           type="button"
                           onClick={cycleFormat}
                           aria-label={`Capture format: ${formatLabel}`}
-                          className={`min-h-[68px] p-2 rounded-2xl flex flex-col items-center justify-center gap-1.5 text-[11px] font-medium transition-colors ${
+                          className={`vf-press min-h-[68px] p-2 rounded-2xl flex flex-col items-center justify-center gap-1.5 text-[11px] font-medium ${
                             captureFormat !== 'jpg'
                               ? 'bg-[#f6b73c]/20 text-[#f6b73c] border border-[#f6b73c]/40'
                               : 'bg-white/[0.06] text-[#e4e4e7] hover:bg-white/[0.11] border border-transparent'
                           }`}
                         >
-                          <span className="font-mono text-xs font-semibold leading-none">
-                            {captureFormat === 'raw+jpg' ? 'R+J' : captureFormat.toUpperCase()}
+                          <span key={captureFormat} className="vf-chip-pop flex flex-col items-center gap-1.5">
+                            <span className="font-mono text-xs font-semibold leading-none">
+                              {captureFormat === 'raw+jpg' ? 'R+J' : captureFormat.toUpperCase()}
+                            </span>
+                            <span className="leading-none text-[10px] opacity-80">Format</span>
                           </span>
-                          <span className="leading-none text-[10px] opacity-80">Format</span>
                         </button>
                       </div>
                     </div>
@@ -2674,14 +2789,26 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                   return (
                     <div className="space-y-3.5 text-xs">
                       <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-1 p-1 rounded-xl bg-white/[0.06]">
+                        <div className="relative grid grid-cols-2 p-1 rounded-xl bg-white/[0.06]">
+                          <span
+                            aria-hidden="true"
+                            className={`vf-spring-slide pointer-events-none absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-lg transition-colors duration-200 ${
+                              manualSettings.mode === 'manual' ? 'bg-[#e85d2a]' : 'bg-white'
+                            }`}
+                            style={{
+                              transform:
+                                manualSettings.mode === 'manual'
+                                  ? 'translate3d(100%, 0, 0)'
+                                  : 'translate3d(0%, 0, 0)',
+                            }}
+                          />
                           <button
                             type="button"
                             onClick={() => updateManual({ mode: 'auto' })}
                             aria-pressed={manualSettings.mode !== 'manual'}
-                            className={`min-h-[32px] px-3 rounded-lg text-xs font-medium transition-colors ${
+                            className={`relative z-10 min-h-[32px] px-3 rounded-lg text-xs font-medium transition-colors duration-150 ${
                               manualSettings.mode !== 'manual'
-                                ? 'bg-white text-[#09090b]'
+                                ? 'text-[#09090b]'
                                 : 'text-[#a1a1aa] hover:text-white'
                             }`}
                           >
@@ -2691,9 +2818,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                             type="button"
                             onClick={() => updateManual({ mode: 'manual' })}
                             aria-pressed={manualSettings.mode === 'manual'}
-                            className={`min-h-[32px] px-3 rounded-lg text-xs font-medium transition-colors ${
+                            className={`relative z-10 min-h-[32px] px-3 rounded-lg text-xs font-medium transition-colors duration-150 ${
                               manualSettings.mode === 'manual'
-                                ? 'bg-[#e85d2a] text-white'
+                                ? 'text-white'
                                 : 'text-[#a1a1aa] hover:text-white'
                             }`}
                           >
@@ -2921,7 +3048,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                             type="button"
                             onClick={() => toggleComp(item.key)}
                             aria-pressed={on}
-                            className={`w-full px-3.5 py-2.5 rounded-2xl flex items-center justify-between gap-3 text-left transition-colors border ${
+                            className={`vf-press w-full px-3.5 py-2.5 rounded-2xl flex items-center justify-between gap-3 text-left border ${
                               on
                                 ? 'bg-[#e85d2a]/18 border-[#e85d2a]/55 text-white'
                                 : 'bg-white/[0.05] border-white/[0.06] text-[#d4d4d8] hover:bg-white/[0.09]'
@@ -2941,7 +3068,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                               </span>
                             </div>
                             <span
-                              className={`shrink-0 px-2 py-1 rounded-lg font-mono text-[10px] font-semibold ${
+                              key={on ? 'on' : 'off'}
+                              className={`vf-chip-pop shrink-0 px-2 py-1 rounded-lg font-mono text-[10px] font-semibold ${
                                 on ? 'bg-[#e85d2a] text-white' : 'bg-white/10 text-[#a1a1aa]'
                               }`}
                             >
@@ -2970,7 +3098,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                               onClick={() =>
                                 setCompOptions((prev) => ({ ...prev, burstCount: count }))
                               }
-                              className={`min-h-[38px] rounded-xl font-mono text-xs font-semibold tabular-nums transition-colors ${
+                              className={`vf-press min-h-[38px] rounded-xl font-mono text-xs font-semibold tabular-nums ${
                                 selected
                                   ? 'bg-[#e85d2a] text-white'
                                   : 'bg-white/[0.08] text-[#d4d4d8] hover:bg-white/[0.14]'
@@ -3011,11 +3139,14 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                           <button
                             key={p.id}
                             type="button"
-                            onClick={() => onSelectProfile(p.id)}
+                            onClick={() => {
+                              onSelectProfile(p.id);
+                              showHudPulse(p.name);
+                            }}
                             aria-pressed={isActive}
-                            className={`shrink-0 min-h-[42px] px-3 py-1.5 rounded-2xl text-xs font-medium flex items-center gap-2 transition-colors border whitespace-nowrap ${
+                            className={`vf-press shrink-0 min-h-[42px] px-3 py-1.5 rounded-2xl text-xs font-medium flex items-center gap-2 border whitespace-nowrap ${
                               isActive
-                                ? 'bg-[#e85d2a] border-[#e85d2a] text-white'
+                                ? 'bg-[#e85d2a] border-[#e85d2a] text-white shadow-[0_4px_14px_rgba(232,93,42,0.35)]'
                                 : 'bg-white/[0.07] border-white/[0.1] text-[#e4e4e7] hover:bg-white/[0.14]'
                             }`}
                           >
@@ -3037,6 +3168,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                     )}
                   </div>
                 )}
+                </div>
               </div>
             </div>
           </div>
@@ -3231,12 +3363,12 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                   setReady(true);
                   setSwitchingLabel(null);
                 }}
-                className={`w-full h-full object-cover ${
-                  vfPinching ? '' : 'transition-transform duration-150'
+                className={`vf-video-layer w-full h-full object-cover ${
+                  vfPinching ? '' : 'transition-transform duration-150 ease-[cubic-bezier(0.16,1,0.3,1)]'
                 }`}
                 style={{
                   filter: liveFilterMatrices ? 'url(#filmsim-live-vf-filter)' : 'none',
-                  transform: `${facingMode === 'user' ? 'scaleX(-1) ' : ''}scale(${previewCropScale})`,
+                  transform: `${facingMode === 'user' ? 'scaleX(-1) ' : ''}scale(${previewCropScale}) translateZ(0)`,
                 }}
               />
             )}
@@ -3251,7 +3383,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             {/* Composition Grid */}
             {ready && gridMode !== 'off' && (
               <div
-                className="pointer-events-none absolute inset-0 opacity-25"
+                key={gridMode}
+                className="vf-grid-enter pointer-events-none absolute inset-0 opacity-25"
                 aria-hidden="true"
               >
                 {gridMode === 'thirds' ? (
@@ -3309,10 +3442,23 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
               />
             )}
 
+            {/* Transient feedback HUD cue when changing lens or quick settings */}
+            {ready && hudPulse && !captureStatus && !optionsOpen && (
+              <div
+                key={hudPulse.key}
+                className="vf-hud-pop pointer-events-none absolute top-3 left-1/2 z-20 px-3 py-1 rounded-full bg-black/70 backdrop-blur-md border border-white/15 text-[11px] font-medium text-white whitespace-nowrap tabular-nums"
+              >
+                {hudPulse.label}
+              </div>
+            )}
+
             {/* Countdown overlay */}
             {countdown !== null && (
-              <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/20">
-                <span className="font-mono text-8xl font-semibold text-white drop-shadow-[0_4px_24px_rgba(0,0,0,0.8)] tabular-nums">
+              <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/20 vf-scrim-enter">
+                <span
+                  key={countdown}
+                  className="vf-countdown-pop font-mono text-8xl font-semibold text-white drop-shadow-[0_4px_24px_rgba(0,0,0,0.8)] tabular-nums"
+                >
                   {countdown}
                 </span>
               </div>
@@ -3322,19 +3468,19 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             {ready && (
               <div
                 data-vf-controls="true"
-                className="absolute bottom-4 left-0 right-0 px-3 flex flex-col items-center gap-2 z-20 pointer-events-none"
+                className="vf-gpu-layer absolute bottom-4 left-0 right-0 px-3 flex flex-col items-center gap-2 z-20 pointer-events-none"
                 onPointerDown={(e) => e.stopPropagation()}
                 onPointerUp={(e) => e.stopPropagation()}
               >
                 {/* Transient zoom indicator — appears ONLY while zoomed in or actively pinching */}
                 {(vfZoom > 1.02 || vfPinching) && (
-                  <div className="pointer-events-auto inline-flex items-center gap-0.5 px-1 py-0.5 rounded-full bg-black/65 backdrop-blur-md border border-white/15">
+                  <div className="vf-zoom-enter pointer-events-auto inline-flex items-center gap-0.5 px-1 py-0.5 rounded-full bg-black/65 backdrop-blur-md border border-white/15">
                     <button
                       type="button"
                       onClick={() => applyViewfinderZoom(vfZoomRef.current / 1.25)}
                       disabled={vfZoom <= 1.01}
                       aria-label="Zoom out camera"
-                      className="w-8 h-8 rounded-full flex items-center justify-center text-[#e4e4e7] hover:bg-white/15 disabled:opacity-35 transition-colors"
+                      className="vf-press w-8 h-8 rounded-full flex items-center justify-center text-[#e4e4e7] hover:bg-white/15 disabled:opacity-35"
                     >
                       <Minus className="w-3.5 h-3.5" />
                     </button>
@@ -3352,7 +3498,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                       onClick={() => applyViewfinderZoom(vfZoomRef.current * 1.25)}
                       disabled={vfZoom >= (useNativeLive ? 7.99 : 4.99)}
                       aria-label="Zoom in camera"
-                      className="w-8 h-8 rounded-full flex items-center justify-center text-[#e4e4e7] hover:bg-white/15 disabled:opacity-35 transition-colors"
+                      className="vf-press w-8 h-8 rounded-full flex items-center justify-center text-[#e4e4e7] hover:bg-white/15 disabled:opacity-35"
                     >
                       <Plus className="w-3.5 h-3.5" />
                     </button>
@@ -3380,9 +3526,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                           onClick={() => handleSelectLens(lens)}
                           aria-pressed={isActive}
                           title={lens.rawLabel}
-                          className={`min-h-[38px] min-w-[54px] px-3 rounded-full font-mono text-xs font-medium tabular-nums transition-colors whitespace-nowrap ${
+                          className={`vf-press min-h-[38px] min-w-[54px] px-3 rounded-full font-mono text-xs font-medium tabular-nums whitespace-nowrap ${
                             isActive
-                              ? 'bg-white text-[#09090b]'
+                              ? 'bg-white text-[#09090b] shadow-[0_2px_10px_rgba(255,255,255,0.2)]'
                               : 'text-[#e4e4e7] hover:bg-white/[0.14]'
                           }`}
                         >
@@ -3416,7 +3562,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       {/* Conflicting Settings Confirmation Prompt */}
       {pendingOverride && (
         <div
-          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
+          className="vf-scrim-enter fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4"
           onPointerDown={(e) => {
             e.stopPropagation();
             if (e.target === e.currentTarget) setPendingOverride(null);
@@ -3426,7 +3572,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             role="dialog"
             aria-modal="true"
             aria-labelledby="filmsim-conflict-title"
-            className="w-full max-w-sm rounded-2xl bg-[#141417] border border-white/15 shadow-2xl p-4 space-y-3.5 text-[#f4f4f5]"
+            className="vf-modal-enter w-full max-w-sm rounded-2xl bg-[#141417] border border-white/15 shadow-2xl p-4 space-y-3.5 text-[#f4f4f5]"
             onPointerDown={(e) => e.stopPropagation()}
           >
             <div className="flex items-start gap-2.5">
@@ -3489,7 +3635,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             type="button"
             onClick={onOpenEditor}
             aria-label={`Open editor (${photos.length} photos)`}
-            className="relative w-14 h-14 rounded-xl overflow-hidden border border-white/25 hover:border-[#e85d2a] transition-colors shrink-0"
+            className="vf-press relative w-14 h-14 rounded-xl overflow-hidden border border-white/25 hover:border-[#e85d2a] shrink-0"
           >
             <img
               src={latestPhoto.thumbUrl}
@@ -3508,7 +3654,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             type="button"
             onClick={onOpenGallery}
             aria-label="Open gallery"
-            className="w-14 h-14 rounded-xl bg-[#18181b] hover:bg-[#242429] border border-white/15 flex items-center justify-center text-[#f4f4f5] transition-colors shrink-0"
+            className="vf-press w-14 h-14 rounded-xl bg-[#18181b] hover:bg-[#242429] border border-white/15 flex items-center justify-center text-[#f4f4f5] shrink-0"
           >
             <ImagePlus className="w-5 h-5" />
           </button>
@@ -3526,16 +3672,16 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 ? 'Take photo (auto-saves with preset)'
                 : 'Take photo (adds to editor queue)'
           }
-          className={`w-[76px] h-[76px] rounded-full border-[3.5px] p-1 flex items-center justify-center active:scale-95 transition-transform disabled:opacity-35 shrink-0 ${
+          className={`w-[76px] h-[76px] rounded-full border-[3.5px] p-1 flex items-center justify-center active:scale-[0.91] transition-[transform,border-color,opacity] duration-180 ease-[cubic-bezier(0.16,1,0.3,1)] disabled:opacity-35 shrink-0 ${
             captureMode === 'final' ? 'border-[#e85d2a]' : 'border-[#f4f4f5]'
           }`}
         >
           <span
-            className={`w-full h-full rounded-full block transition-colors ${
+            className={`w-full h-full rounded-full block transition-[transform,background-color,box-shadow] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
               isCapturing
-                ? 'bg-[#e85d2a] animate-pulse'
+                ? 'bg-[#e85d2a] scale-[0.88] animate-pulse'
                 : countdown !== null
-                  ? 'bg-[#e85d2a]'
+                  ? 'bg-[#e85d2a] scale-[0.92]'
                   : captureMode === 'final'
                     ? 'bg-[#f4f4f5] ring-2 ring-[#e85d2a]/40'
                     : 'bg-[#f4f4f5]'
@@ -3550,9 +3696,12 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           disabled={Boolean(error)}
           aria-label="Switch front and rear camera"
           title={`Switch to ${facingMode === 'environment' ? 'front' : 'rear'} camera`}
-          className="w-14 h-14 rounded-full bg-[#18181b] hover:bg-[#242429] border border-white/15 flex items-center justify-center text-[#f4f4f5] active:scale-95 transition-all disabled:opacity-30 shrink-0"
+          className="vf-press w-14 h-14 rounded-full bg-[#18181b] hover:bg-[#242429] border border-white/15 flex items-center justify-center text-[#f4f4f5] disabled:opacity-30 shrink-0"
         >
-          <RefreshCw className="w-5 h-5" />
+          <RefreshCw
+            className="w-5 h-5 transition-transform duration-300 ease-[cubic-bezier(0.16,1,0.3,1)]"
+            style={{ transform: `rotate(${flipSpinCount * 180}deg)` }}
+          />
         </button>
       </footer>
     </div>

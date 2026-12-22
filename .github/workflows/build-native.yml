@@ -679,6 +679,43 @@ jobs:
                       return c;
                   }
 
+                  private Range<Integer> chooseBestPreviewFpsRange(CameraCharacteristics cc, CameraCharacteristics openCc) {
+                      Range<Integer>[] ranges = cc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+                      if ((ranges == null || ranges.length == 0) && openCc != null) {
+                          ranges = openCc.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES);
+                      }
+                      if (ranges == null || ranges.length == 0) return null;
+
+                      Range<Integer> bestVar60 = null;
+                      Range<Integer> bestFixed60 = null;
+                      Range<Integer> bestHigh = null;
+                      for (Range<Integer> r : ranges) {
+                          if (r == null) continue;
+                          int lo = r.getLower();
+                          int hi = r.getUpper();
+                          if (hi > 60 || hi <= 0 || lo <= 0) continue;
+                          // Prefer variable 60fps (e.g. [30, 60]) so normal light runs at 60Hz while dark scenes stay bright
+                          if (hi == 60 && lo < 60 && lo <= 30) {
+                              if (bestVar60 == null || lo > bestVar60.getLower()) {
+                                  bestVar60 = r;
+                              }
+                          } else if (hi == 60) {
+                              if (bestFixed60 == null || lo < bestFixed60.getLower()) {
+                                  bestFixed60 = r;
+                              }
+                          } else {
+                              if (bestHigh == null
+                                  || hi > bestHigh.getUpper()
+                                  || (hi == bestHigh.getUpper() && lo > bestHigh.getLower())) {
+                                  bestHigh = r;
+                              }
+                          }
+                      }
+                      if (bestVar60 != null) return bestVar60;
+                      if (bestFixed60 != null) return bestFixed60;
+                      return bestHigh;
+                  }
+
                   private void applyControlsToBuilder(
                       CaptureRequest.Builder builder,
                       CameraCharacteristics openCc,
@@ -752,6 +789,10 @@ jobs:
                                       (nativeTorchEnabled && "environment".equals(facing))
                                           ? CaptureRequest.FLASH_MODE_TORCH
                                           : CaptureRequest.FLASH_MODE_OFF);
+                                  Range<Integer> fpsRange = chooseBestPreviewFpsRange(cc, openCc);
+                                  if (fpsRange != null) {
+                                      builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange);
+                                  }
                               }
                               if (evRange != null) {
                                   int evSteps = evOverrideSteps != null
