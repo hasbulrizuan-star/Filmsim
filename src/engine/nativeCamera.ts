@@ -140,6 +140,7 @@ export interface AndroidCameraBridge {
   setNativeTorch?: (enabled: boolean) => boolean;
   setNativeZoom?: (zoomRatio: number) => number;
   setNativePreviewFilter?: (matrixCsv: string) => void;
+  setNativeMirrorFront?: (enabled: boolean) => void;
   focusNativeAt?: (normX: number, normY: number) => void;
   isSceneDark?: () => boolean;
   applyCameraControls?: (controlsJson: string) => void;
@@ -283,14 +284,25 @@ export function stopNativeCameraPreview(): void {
   }
 }
 
+export function setNativeMirrorFront(enabled: boolean): void {
+  try {
+    window.AndroidFilmSim?.setNativeMirrorFront?.(Boolean(enabled));
+  } catch {
+    // Ignore on older bridges / web browsers
+  }
+}
+
 export function applyNativeControls(
   settings: ManualCameraSettings,
   comp: CompPhotoOptions,
+  mirrorFrontCamera?: boolean,
 ): void {
   try {
-    window.AndroidFilmSim?.applyCameraControls?.(
-      JSON.stringify({ settings, comp }),
-    );
+    const payload =
+      typeof mirrorFrontCamera === 'boolean'
+        ? { settings, comp, mirrorSelfie: mirrorFrontCamera }
+        : { settings, comp };
+    window.AndroidFilmSim?.applyCameraControls?.(JSON.stringify(payload));
   } catch {
     // Ignore on older bridges / web browsers
   }
@@ -441,6 +453,7 @@ export async function captureNativeLiveStill(
   settings: ManualCameraSettings = DEFAULT_MANUAL_SETTINGS,
   comp: CompPhotoOptions = DEFAULT_COMP_OPTIONS,
   onStatus?: (label: string) => void,
+  mirrorFrontCamera?: boolean,
 ): Promise<File> {
   const bridge = window.AndroidFilmSim;
   if (!bridge?.captureNativeStill && !bridge?.captureNativeStillPro) {
@@ -472,10 +485,14 @@ export async function captureNativeLiveStill(
 
     try {
       if (typeof bridge.captureNativeStillPro === 'function') {
+        const payload =
+          typeof mirrorFrontCamera === 'boolean'
+            ? { settings, comp, mirrorSelfie: mirrorFrontCamera }
+            : { settings, comp };
         bridge.captureNativeStillPro(
           flashMode,
           format,
-          JSON.stringify({ settings, comp }),
+          JSON.stringify(payload),
           requestId,
         );
       } else {

@@ -12,6 +12,16 @@
  * - Luma-only noise-cored, halo-clamped unsharp sharpening (Sabre-inspired crispness)
  */
 
+const WELL_EXP_LUT = new Float32Array(256);
+const TONE_MAP_LUT = new Uint8ClampedArray(256);
+for (let i = 0; i < 256; i++) {
+  const v = i / 255;
+  const dist = v - 0.48;
+  WELL_EXP_LUT[i] = Math.exp(-(dist * dist) / (2 * 0.21 * 0.21)) + 0.006;
+  const lifted = v / (v + (1 - v) * 0.88);
+  TONE_MAP_LUT[i] = Math.round((lifted * 0.5 + v * 0.5) * 255);
+}
+
 interface LumaProxy {
   w: number;
   h: number;
@@ -22,7 +32,7 @@ interface LumaProxy {
   noiseSigma: number;
 }
 
-function buildLumaProxy(canvas: HTMLCanvasElement, maxDim = 256): LumaProxy {
+function buildLumaProxy(canvas: HTMLCanvasElement, maxDim = 192): LumaProxy {
   const scale = Math.min(1, maxDim / Math.max(1, canvas.width, canvas.height));
   const w = Math.max(16, Math.round(canvas.width * scale));
   const h = Math.max(16, Math.round(canvas.height * scale));
@@ -179,8 +189,8 @@ function alignProxyShift(
 
   const rHalf = downsampleLuma(rArr, ref.w, ref.h);
   const mHalf = downsampleLuma(mArr, mov.w, mov.h);
-  const coarse = findBestShift(rHalf.luma, mHalf.luma, rHalf.w, rHalf.h, 0, 0, 10);
-  const fine = findBestShift(rArr, mArr, ref.w, ref.h, coarse.dx * 2, coarse.dy * 2, 4);
+  const coarse = findBestShift(rHalf.luma, mHalf.luma, rHalf.w, rHalf.h, 0, 0, 6);
+  const fine = findBestShift(rArr, mArr, ref.w, ref.h, coarse.dx * 2, coarse.dy * 2, 2);
 
   const sx = fullW / Math.max(1, ref.w);
   const sy = fullH / Math.max(1, ref.h);
@@ -201,11 +211,11 @@ function refineShiftFullRes(
   refMean: number,
   movMean: number,
 ): { dx: number; dy: number } {
-  const patch = Math.min(180, Math.floor(Math.min(w, h) * 0.25));
+  const patch = Math.min(128, Math.floor(Math.min(w, h) * 0.22));
   const cx = Math.floor((w - patch) / 2);
   const cy = Math.floor((h - patch) / 2);
-  const radius = Math.min(4, Math.max(2, Math.round(Math.max(w, h) / 700)));
-  const step = Math.max(1, Math.floor(patch / 64));
+  const radius = 2;
+  const step = Math.max(2, Math.floor(patch / 32));
   const gain = gainNormalize && movMean > 8 ? refMean / movMean : 1;
 
   let bestDx = estDx;
@@ -248,7 +258,7 @@ function refineShiftFullRes(
 }
 
 export function scoreSharpness(canvas: HTMLCanvasElement): number {
-  return buildLumaProxy(canvas, 288).sharpness;
+  return buildLumaProxy(canvas, 192).sharpness;
 }
 
 /**
@@ -264,7 +274,7 @@ export function blendDenoiseFrames(frames: HTMLCanvasElement[]): HTMLCanvasEleme
   }
   if (frames.length === 1) return frames[0];
 
-  const proxies = frames.map((f) => buildLumaProxy(f, 256));
+  const proxies = frames.map((f) => buildLumaProxy(f, 192));
   let refIdx = 0;
   let bestSharp = -1;
   for (let i = 0; i < proxies.length; i++) {
@@ -386,51 +396,49 @@ export function blendDenoiseFrames(frames: HTMLCanvasElement[]): HTMLCanvasEleme
     const cr = accCr[p] / accWC[p];
     const r = y + cr;
     const b = y + cb;
-    const g = (y - 0.299 * r - 0.114 * b) / 0.587;
-    outData[o] = r < 0 ? 0 : r > 255 ? 255 : Math.round(r);
-    outData[o + 1] = g < 0 ? 0 : g > 255 ? 255 : Math.round(g);
-    outData[o + 2] = b < 0 ? 0 : b > 255 ? 255 : Math.round(b);
+    const g = (y - 0.299 * r - 0.114 * b) * 1.7035775;
+    outData[o] = r < 0 ? 0 : r > 255 ? 255 : (r + 0.5) | 0;
+    outData[o + 1] = g < 0 ? 0 : g > 255 ? 255 : (g + 0.5) | 0;
+    outData[o + 2] = b < 0 ? 0 : b > 255 ? 255 : (b + 0.5) | 0;
     outData[o + 3] = 255;
   }
 
-  // Gentle edge-aware chroma cleanup in dark regions only (zero luma softness)
-  const copy = new Uint8ClampedArray(outData);
-  for (let y = 1; y < h - 1; y++) {
-    const row = y * w;
-    for (let x = 1; x < w - 1; x++) {
-      const o = (row + x) * 4;
-      const yc = 0.299 * copy[o] + 0.587 * copy[o + 1] + 0.114 * copy[o + 2];
-      if (yc > 110) continue;
-      const darkFactor = (1 - yc / 110) * 0.42;
-      const l = o - 4;
-      const r = o + 4;
-      const u = o - w * 4;
-      const d = o + w * 4;
-      const cbC = copy[o + 2] - yc;
-      const crC = copy[o] - yc;
-      let cbS = cbC;
-      let crS = crC;
-      let wt = 1;
-      const nbrs = [l, r, u, d];
-      for (let k = 0; k < 4; k++) {
-        const no = nbrs[k];
-        const ny = 0.299 * copy[no] + 0.587 * copy[no + 1] + 0.114 * copy[no + 2];
-        const dy = Math.abs(ny - yc);
-        if (dy < 26) {
-          const nw = 1 - dy / 26;
-          cbS += (copy[no + 2] - ny) * nw;
-          crS += (copy[no] - ny) * nw;
-          wt += nw;
+  // Gentle edge-aware chroma cleanup in noisy / low-light shots only (skips bright daylight for speed)
+  if (refProxy.noiseSigma >= 5.0 || refProxy.mean < 100) {
+    const copy = new Uint8ClampedArray(outData);
+    const w4 = w * 4;
+    for (let y = 1; y < h - 1; y++) {
+      const row = y * w;
+      for (let x = 1; x < w - 1; x++) {
+        const o = (row + x) * 4;
+        const yc = 0.299 * copy[o] + 0.587 * copy[o + 1] + 0.114 * copy[o + 2];
+        if (yc > 110) continue;
+        const darkFactor = (1 - yc / 110) * 0.42;
+        const cbC = copy[o + 2] - yc;
+        const crC = copy[o] - yc;
+        let cbS = cbC;
+        let crS = crC;
+        let wt = 1;
+        for (let k = 0; k < 4; k++) {
+          const no = k === 0 ? o - 4 : k === 1 ? o + 4 : k === 2 ? o - w4 : o + w4;
+          const ny = 0.299 * copy[no] + 0.587 * copy[no + 1] + 0.114 * copy[no + 2];
+          const dy = Math.abs(ny - yc);
+          if (dy < 26) {
+            const nw = 1 - dy / 26;
+            cbS += (copy[no + 2] - ny) * nw;
+            crS += (copy[no] - ny) * nw;
+            wt += nw;
+          }
         }
+        const ncb = cbC + (cbS / wt - cbC) * darkFactor;
+        const ncr = crC + (crS / wt - crC) * darkFactor;
+        const nr = yc + ncr;
+        const nb = yc + ncb;
+        const ng = (yc - 0.299 * nr - 0.114 * nb) * 1.7035775;
+        outData[o] = nr < 0 ? 0 : nr > 255 ? 255 : (nr + 0.5) | 0;
+        outData[o + 1] = ng < 0 ? 0 : ng > 255 ? 255 : (ng + 0.5) | 0;
+        outData[o + 2] = nb < 0 ? 0 : nb > 255 ? 255 : (nb + 0.5) | 0;
       }
-      const ncb = cbC + (cbS / wt - cbC) * darkFactor;
-      const ncr = crC + (crS / wt - crC) * darkFactor;
-      const nr = yc + ncr;
-      const nb = yc + ncb;
-      const ng = (yc - 0.299 * nr - 0.114 * nb) / 0.587;
-      outData[o] = nr < 0 ? 0 : nr > 255 ? 255 : Math.round(nr);
-      outData[o + 1] = ng < 0 ? 0 : ng > 255 ? 255 : Math.round(ng);
-      outData[o + 2] = nb < 0 ? 0 : nb > 255 ? 255 : Math.round(nb);
     }
   }
 
@@ -453,7 +461,7 @@ export function blendHdrFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
   }
   if (frames.length === 1) return frames[0];
 
-  const proxies = frames.map((f) => buildLumaProxy(f, 256));
+  const proxies = frames.map((f) => buildLumaProxy(f, 192));
   // Anchor on the best-exposed + sharpest frame near midtone (128)
   let refIdx = 0;
   let bestAnchor = -1;
@@ -509,11 +517,15 @@ export function blendHdrFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
       dy = refShift.dy;
     }
 
+    const anchorBoost = f === refIdx ? 1.15 : 1.0;
+    const w8 = w * 8;
     for (let y = 0; y < h; y++) {
       const my = y + dy;
       if (my < 0 || my >= h) continue;
       const rRow = y * w;
       const mRow = my * w;
+      const hasU = my > 1;
+      const hasD = my < h - 2;
       for (let x = 0; x < w; x++) {
         const mx = x + dx;
         if (mx < 0 || mx >= w) continue;
@@ -523,32 +535,27 @@ export function blendHdrFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
         const gv = d[mo + 1];
         const bv = d[mo + 2];
 
-        const r = rv / 255;
-        const g = gv / 255;
-        const b = bv / 255;
-        const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-        // Mertens well-exposedness (tighter near clipped highlights/crushed shadows)
-        const dist = lum - 0.48;
-        const wellExp = Math.exp(-(dist * dist) / (2 * 0.21 * 0.21)) + 0.006;
+        const lumIdx = (0.2126 * rv + 0.7152 * gv + 0.0722 * bv) | 0;
+        const wellExp = WELL_EXP_LUT[lumIdx > 255 ? 255 : lumIdx];
 
         // Local contrast weight via fast 2px luminance gradient
         const mxL = mx > 1 ? mo - 8 : mo;
         const mxR = mx < w - 2 ? mo + 8 : mo;
-        const myU = my > 1 ? mo - w * 8 : mo;
-        const myD = my < h - 2 ? mo + w * 8 : mo;
-        const lumL = 0.2126 * d[mxL] + 0.7152 * d[mxL + 1] + 0.0722 * d[mxL + 2];
-        const lumR = 0.2126 * d[mxR] + 0.7152 * d[mxR + 1] + 0.0722 * d[mxR + 2];
-        const lumU = 0.2126 * d[myU] + 0.7152 * d[myU + 1] + 0.0722 * d[myU + 2];
-        const lumD = 0.2126 * d[myD] + 0.7152 * d[myD + 1] + 0.0722 * d[myD + 2];
-        const grad = (Math.abs(lumR - lumL) + Math.abs(lumD - lumU)) / 510;
+        const myU = hasU ? mo - w8 : mo;
+        const myD = hasD ? mo + w8 : mo;
+        const lumL = 0.299 * d[mxL] + 0.587 * d[mxL + 1] + 0.114 * d[mxL + 2];
+        const lumR = 0.299 * d[mxR] + 0.587 * d[mxR + 1] + 0.114 * d[mxR + 2];
+        const lumU = 0.299 * d[myU] + 0.587 * d[myU + 1] + 0.114 * d[myU + 2];
+        const lumD = 0.299 * d[myD] + 0.587 * d[myD + 1] + 0.114 * d[myD + 2];
+        const grad = (Math.abs(lumR - lumL) + Math.abs(lumD - lumU)) * 0.0019607843;
         const contrastW = 0.35 + grad * 1.4;
 
         // Saturation weight (prefers rich color over clipped grey)
-        const mxC = Math.max(r, g, b);
-        const mnC = Math.min(r, g, b);
-        const satW = 0.55 + (mxC - mnC) * 0.65;
+        const mxC = rv > gv ? (rv > bv ? rv : bv) : gv > bv ? gv : bv;
+        const mnC = rv < gv ? (rv < bv ? rv : bv) : gv < bv ? gv : bv;
+        const satW = 0.55 + (mxC - mnC) * 0.0025490196;
 
-        const wt = wellExp * contrastW * satW * (f === refIdx ? 1.15 : 1.0);
+        const wt = wellExp * contrastW * satW * anchorBoost;
         accR[p] += rv * wt;
         accG[p] += gv * wt;
         accB[p] += bv * wt;
@@ -561,17 +568,12 @@ export function blendHdrFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
   const od = outImg.data;
   for (let p = 0, o = 0; p < nPx; p++, o += 4) {
     const inv = accW[p] > 0 ? 1 / accW[p] : 1;
-    // Soft GCam filmic S-curve micro-contrast (lifts deep shadow legibility gently)
-    const r = Math.max(0, Math.min(1, (accR[p] * inv) / 255));
-    const g = Math.max(0, Math.min(1, (accG[p] * inv) / 255));
-    const b = Math.max(0, Math.min(1, (accB[p] * inv) / 255));
-    const mapTone = (v: number) => {
-      const lifted = v / (v + (1 - v) * 0.88); // gentle shadow recovery without washing blacks
-      return lifted * 0.5 + v * 0.5;
-    };
-    od[o] = Math.round(mapTone(r) * 255);
-    od[o + 1] = Math.round(mapTone(g) * 255);
-    od[o + 2] = Math.round(mapTone(b) * 255);
+    const ri = (accR[p] * inv + 0.5) | 0;
+    const gi = (accG[p] * inv + 0.5) | 0;
+    const bi = (accB[p] * inv + 0.5) | 0;
+    od[o] = TONE_MAP_LUT[ri < 0 ? 0 : ri > 255 ? 255 : ri];
+    od[o + 1] = TONE_MAP_LUT[gi < 0 ? 0 : gi > 255 ? 255 : gi];
+    od[o + 2] = TONE_MAP_LUT[bi < 0 ? 0 : bi > 255 ? 255 : bi];
     od[o + 3] = 255;
   }
   outCtx.putImageData(outImg, 0, 0);
@@ -620,9 +622,9 @@ function applyPreCaptureDetailStrength(canvas: HTMLCanvasElement, strength: numb
       const nr = d[o] + delta;
       const ng = d[o + 1] + delta;
       const nb = d[o + 2] + delta;
-      d[o] = nr < 0 ? 0 : nr > 255 ? 255 : Math.round(nr);
-      d[o + 1] = ng < 0 ? 0 : ng > 255 ? 255 : Math.round(ng);
-      d[o + 2] = nb < 0 ? 0 : nb > 255 ? 255 : Math.round(nb);
+      d[o] = nr < 0 ? 0 : nr > 255 ? 255 : (nr + 0.5) | 0;
+      d[o + 1] = ng < 0 ? 0 : ng > 255 ? 255 : (ng + 0.5) | 0;
+      d[o + 2] = nb < 0 ? 0 : nb > 255 ? 255 : (nb + 0.5) | 0;
     }
   }
   ctx.putImageData(img, 0, 0);

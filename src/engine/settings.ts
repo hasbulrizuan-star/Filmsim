@@ -35,6 +35,7 @@ export interface PersistedCameraSettings {
   finalOutputDir: string | null;
   manualSettings: ManualCameraSettings;
   compOptions: CompPhotoOptions;
+  mirrorFrontCamera: boolean;
 }
 
 export interface PersistedAppSettings {
@@ -54,6 +55,7 @@ export const DEFAULT_CAMERA_SETTINGS: PersistedCameraSettings = {
   finalOutputDir: null,
   manualSettings: { ...DEFAULT_MANUAL_SETTINGS },
   compOptions: { ...DEFAULT_COMP_OPTIONS },
+  mirrorFrontCamera: true,
 };
 
 export const DEFAULT_APP_SETTINGS: PersistedAppSettings = {
@@ -143,6 +145,8 @@ export function loadCameraSettings(): PersistedCameraSettings {
         detail: Boolean(co?.detail),
         burstCount,
       },
+      mirrorFrontCamera:
+        typeof p.mirrorFrontCamera === 'boolean' ? p.mirrorFrontCamera : true,
     };
   } catch {
     return DEFAULT_CAMERA_SETTINGS;

@@ -5,6 +5,7 @@ import {
   Check,
   ChevronDown,
   Flashlight,
+  FlipHorizontal2,
   FolderOpen,
   Grid3X3,
   ImagePlus,
@@ -54,6 +55,7 @@ import {
   NativeCameraStateEvent,
   openNativeAppSettings,
   requestNativeCameraPermission,
+  setNativeMirrorFront,
   setNativePreviewFilter,
   setNativePreviewTorch,
   setNativePreviewZoom,
@@ -631,6 +633,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const [captureFormat, setCaptureFormat] = useState<CaptureFormat>(
     initialCamSettings.captureFormat,
   );
+  const [mirrorFrontCamera, setMirrorFrontCamera] = useState<boolean>(
+    initialCamSettings.mirrorFrontCamera,
+  );
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [optionsMounted, setOptionsMounted] = useState(false);
   const [optionsTab, setOptionsTab] = useState<OptionsTab>('quick');
@@ -680,6 +685,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       finalOutputDir,
       manualSettings,
       compOptions,
+      mirrorFrontCamera,
     });
   }, [
     flashMode,
@@ -691,6 +697,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     finalOutputDir,
     manualSettings,
     compOptions,
+    mirrorFrontCamera,
   ]);
 
   useEffect(() => {
@@ -1192,11 +1199,16 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     };
   }, [active, clearNativeTimeout]);
 
-  // Push Manual / Comp controls directly into live Camera2 session
+  // Push Manual / Comp / Selfie-Mirror controls directly into live Camera2 session
   useEffect(() => {
     if (!active || !ready || !useNativeLive) return;
-    applyNativeControls(manualSettings, compOptions);
-  }, [active, ready, useNativeLive, manualSettings, compOptions]);
+    applyNativeControls(manualSettings, compOptions, mirrorFrontCamera);
+  }, [active, ready, useNativeLive, manualSettings, compOptions, mirrorFrontCamera]);
+
+  useEffect(() => {
+    if (!active || !useNativeLive) return;
+    setNativeMirrorFront(mirrorFrontCamera);
+  }, [active, ready, useNativeLive, mirrorFrontCamera]);
 
   const liveFilterMatrices = useMemo(
     () => buildLiveFilterMatrices(selectedProfileId, manualSettings.evComp, manualSettings.wbMode),
@@ -2043,6 +2055,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             manualSettings,
             compOptions,
             (label) => setCaptureStatus(label),
+            mirrorFrontCamera,
           );
           onCapture(file, selectedProfileId);
           onToast(
@@ -2143,7 +2156,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           const factor = Math.pow(2, evBoost);
           ctx.filter = `brightness(${factor.toFixed(3)})`;
         }
-        if (facingMode === 'user') {
+        if (facingMode === 'user' && mirrorFrontCamera) {
           ctx.translate(cropW, 0);
           ctx.scale(-1, 1);
         }
@@ -2159,7 +2172,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         !compOptions.antiBlur &&
         !compOptions.detail &&
         previewCropScale <= 1.01 &&
-        facingMode === 'environment' &&
+        (facingMode === 'environment' || !mirrorFrontCamera) &&
         Boolean(track) &&
         typeof (window as unknown as { ImageCapture?: unknown }).ImageCapture === 'function';
 
@@ -2209,7 +2222,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           const evOffset = -0.9 + (1.8 * i) / (burstCount - 1);
           const f = grabFrame(evOffset);
           if (f) tempCanvases.push(f);
-          if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 65));
+          if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 20));
         }
         setCaptureStatus(`Merging ${tempCanvases.length} HDR frames…`);
         finalCanvas = tempCanvases.length > 0 ? blendHdrFrames(tempCanvases) : null;
@@ -2218,7 +2231,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         for (let i = 0; i < burstCount; i++) {
           const f = grabFrame(0);
           if (f) tempCanvases.push(f);
-          if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 55));
+          if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 16));
         }
         setCaptureStatus(`Reducing noise (${tempCanvases.length} frames)…`);
         finalCanvas = tempCanvases.length > 0 ? blendDenoiseFrames(tempCanvases) : null;
@@ -2241,7 +2254,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             f.width = 0;
             f.height = 0;
           }
-          if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 55));
+          if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 16));
         }
         finalCanvas = bestCanvas;
       } else {
@@ -2313,6 +2326,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     activeSupportsRaw,
     manualSettings,
     compOptions,
+    mirrorFrontCamera,
     disableTorch,
     enableTorch,
     stopStream,
@@ -2843,6 +2857,40 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                           </span>
                         </button>
                       </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMirrorFrontCamera((prev) => {
+                            const next = !prev;
+                            showHudPulse(next ? 'Mirror selfie on' : 'Mirror selfie off');
+                            return next;
+                          });
+                        }}
+                        aria-pressed={mirrorFrontCamera}
+                        className={`vf-press w-full min-h-[46px] px-3 rounded-2xl flex items-center justify-between gap-3 border transition-colors ${
+                          mirrorFrontCamera
+                            ? 'bg-white/[0.08] border-white/[0.12] text-[#f4f4f5]'
+                            : 'bg-white/[0.04] border-transparent text-[#a1a1aa] hover:bg-white/[0.08]'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 text-xs font-medium">
+                          <FlipHorizontal2 className={`w-4 h-4 ${mirrorFrontCamera ? 'text-[#f6b73c]' : 'text-[#8a8a93]'}`} />
+                          <span>Mirror front camera</span>
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          className={`relative w-9 h-5 rounded-full transition-colors duration-200 ${
+                            mirrorFrontCamera ? 'bg-[#e85d2a]' : 'bg-white/[0.16]'
+                          }`}
+                        >
+                          <span
+                            className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+                              mirrorFrontCamera ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </span>
+                      </button>
                     </div>
 
                     {/* Quick Summary Row: jump directly to Exposure / Compute / Film */}
@@ -3507,7 +3555,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 }`}
                 style={{
                   filter: liveFilterMatrices ? 'url(#filmsim-live-vf-filter)' : 'none',
-                  transform: `${facingMode === 'user' ? 'scaleX(-1) ' : ''}scale(${previewCropScale}) translateZ(0)`,
+                  transform: `${facingMode === 'user' && mirrorFrontCamera ? 'scaleX(-1) ' : ''}scale(${previewCropScale}) translateZ(0)`,
                 }}
               />
             )}
