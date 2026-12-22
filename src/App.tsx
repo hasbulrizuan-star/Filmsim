@@ -263,16 +263,21 @@ type EditorTool =
   | 'optics'
   | 'export';
 
-const EDITOR_TOOLS: Array<{ id: EditorTool; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-  { id: 'presets', label: 'Film', icon: Film },
-  { id: 'light', label: 'Light', icon: Sun },
-  { id: 'color', label: 'Color', icon: Palette },
-  { id: 'masking', label: 'Mask', icon: Layers },
-  { id: 'effects', label: 'Effects', icon: Droplets },
-  { id: 'detail', label: 'Detail', icon: Triangle },
-  { id: 'crop', label: 'Crop', icon: CropIcon },
-  { id: 'optics', label: 'Optics', icon: Aperture },
-  { id: 'export', label: 'Export', icon: Share },
+const EDITOR_TOOLS: Array<{
+  id: EditorTool;
+  label: string;
+  hint: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: 'presets', label: 'Film', hint: 'Profiles, LUTs & saved looks', icon: Film },
+  { id: 'light', label: 'Light', hint: 'Exposure, tone & curve', icon: Sun },
+  { id: 'color', label: 'Color', hint: 'White balance, HSL & grading', icon: Palette },
+  { id: 'masking', label: 'Mask', hint: 'Smart subjects & local edits', icon: Layers },
+  { id: 'effects', label: 'Effects', hint: 'Grain, halation & vignette', icon: Droplets },
+  { id: 'detail', label: 'Detail', hint: 'Sharpening & noise reduction', icon: Triangle },
+  { id: 'crop', label: 'Crop', hint: 'Aspect, straighten & rotate', icon: CropIcon },
+  { id: 'optics', label: 'Optics', hint: 'Distortion & color fringe', icon: Aperture },
+  { id: 'export', label: 'Export', hint: 'Format, batch & copy/paste', icon: Share },
 ];
 
 const IDLE_ACTIVITY: ActivityProgress = {
@@ -2797,9 +2802,9 @@ export function App() {
       {appMode === 'edit' && activePhoto && (
         <div className="h-full w-full flex flex-col lg:grid lg:grid-cols-[1fr_364px] xl:grid-cols-[1fr_392px] overflow-hidden">
           <div className="flex-1 min-h-0 min-w-0 flex flex-col h-full">
-            {/* Clean Compact Editor Header — zero useless buttons */}
-            <header className="h-12 pt-safe px-2 sm:px-4 border-b border-white/[0.08] bg-[#0b0b0c] flex items-center justify-between gap-1 shrink-0">
-              <div className="flex items-center gap-0.5 shrink-0">
+            {/* Clean 3-Zone Editor Header — no duplicate actions */}
+            <header className="h-13 pt-safe px-2.5 sm:px-4 border-b border-white/[0.08] bg-[#0b0b0c] grid grid-cols-[1fr_auto_1fr] items-center gap-2 shrink-0">
+              <div className="flex items-center gap-1 justify-start shrink-0">
                 <button
                   type="button"
                   onClick={() => {
@@ -2808,7 +2813,7 @@ export function App() {
                     setAppMode('camera');
                   }}
                   aria-label="Back to camera"
-                  className="min-h-[40px] px-2.5 rounded-lg text-[#f4f4f5] hover:bg-white/[0.08] flex items-center gap-1.5 text-xs font-medium whitespace-nowrap"
+                  className="min-h-[40px] px-2.5 rounded-xl text-[#f4f4f5] hover:bg-white/[0.08] flex items-center gap-1.5 text-xs font-medium whitespace-nowrap transition-colors"
                 >
                   <Camera className="w-4 h-4 text-[#e85d2a]" />
                   <span>Camera</span>
@@ -2818,20 +2823,20 @@ export function App() {
                   onClick={handleOpenPhotos}
                   aria-label="Add photos"
                   title="Import photos or RAW"
-                  className="min-w-[40px] min-h-[40px] rounded-lg text-[#d4d4d8] hover:text-white hover:bg-white/[0.08] flex items-center justify-center"
+                  className="min-w-[40px] min-h-[40px] rounded-xl text-[#a1a1aa] hover:text-white hover:bg-white/[0.08] flex items-center justify-center transition-colors"
                 >
                   <ImagePlus className="w-4 h-4" />
                 </button>
               </div>
 
-              <div className="flex items-center gap-0.5 shrink-0">
+              <div className="flex items-center gap-0.5 justify-center shrink-0">
                 <button
                   type="button"
                   onClick={handleUndo}
                   disabled={!canUndo}
                   aria-label="Undo"
                   title="Undo (Ctrl+Z)"
-                  className="min-w-[38px] min-h-[38px] rounded-lg text-[#d4d4d8] hover:text-white hover:bg-white/[0.08] flex items-center justify-center disabled:opacity-30"
+                  className="min-w-[38px] min-h-[38px] rounded-xl text-[#d4d4d8] hover:text-white hover:bg-white/[0.08] flex items-center justify-center disabled:opacity-30 transition-colors"
                 >
                   <Undo2 className="w-4 h-4" />
                 </button>
@@ -2841,32 +2846,35 @@ export function App() {
                   disabled={!canRedo}
                   aria-label="Redo"
                   title="Redo (Ctrl+Shift+Z)"
-                  className="min-w-[38px] min-h-[38px] rounded-lg text-[#d4d4d8] hover:text-white hover:bg-white/[0.08] flex items-center justify-center disabled:opacity-30"
+                  className="min-w-[38px] min-h-[38px] rounded-xl text-[#d4d4d8] hover:text-white hover:bg-white/[0.08] flex items-center justify-center disabled:opacity-30 transition-colors"
                 >
                   <Redo2 className="w-4 h-4" />
                 </button>
+              </div>
 
-                {/* 1-Click Auto Edit */}
+              <div className="flex items-center gap-1.5 justify-end shrink-0">
+                {/* 1-Click Auto Balance */}
                 <button
                   type="button"
                   onClick={handleOneClickAutoEdit}
                   title="1-click auto balance exposure and color"
-                  className="min-h-[34px] px-2.5 ml-1 rounded-lg bg-[#e85d2a] hover:bg-[#f06d3d] active:scale-[0.97] text-white text-xs font-medium flex items-center gap-1.5 transition-all whitespace-nowrap"
+                  className="min-h-[36px] px-3 rounded-xl bg-white/[0.09] hover:bg-white/[0.15] lg:bg-[#e85d2a] lg:hover:bg-[#f06d3d] active:scale-[0.97] text-white text-xs font-medium flex items-center gap-1.5 transition-all whitespace-nowrap"
                 >
                   <Sparkles className="w-3.5 h-3.5" />
                   <span>Auto</span>
                 </button>
 
-                {/* Quick Save */}
+                {/* Mobile-only primary Save (desktop already has Save pinned in inspector footer) */}
                 <button
                   type="button"
                   onClick={handleSaveSingle}
                   disabled={isSavingSingle || exportProgress.active}
                   aria-label="Save photo"
                   title={hasAndroidNativeSave() ? 'Save to DCIM/FilmSim' : 'Save photo'}
-                  className="min-w-[38px] min-h-[38px] rounded-lg text-[#f4f4f5] hover:bg-white/[0.08] flex items-center justify-center disabled:opacity-40"
+                  className="lg:hidden min-h-[36px] px-3 rounded-xl bg-[#e85d2a] hover:bg-[#f06d3d] text-white text-xs font-medium flex items-center gap-1.5 disabled:opacity-40 whitespace-nowrap transition-colors"
                 >
-                  <Download className="w-4 h-4" />
+                  <Download className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Save</span>
                 </button>
               </div>
             </header>
@@ -3150,14 +3158,14 @@ export function App() {
                 )}
               </div>
 
-              {/* Compact Viewport Action & Info Bar */}
+              {/* Clean Viewport Info & Utility Bar */}
               <div
-                className={`shrink-0 px-3 sm:px-4 py-1.5 flex items-center justify-between gap-2 bg-[#09090b] border-t border-white/[0.06] ${
+                className={`shrink-0 px-3 sm:px-4 h-10 flex items-center justify-between gap-2 bg-[#09090b] border-t border-white/[0.06] ${
                   isFullscreen ? 'pb-safe' : ''
                 }`}
               >
-                <div className="flex items-center gap-2 min-w-0 overflow-hidden font-mono text-[11px] text-[#a1a1aa] tabular-nums">
-                  <span className="truncate text-[#d4d4d8] max-w-[110px] sm:max-w-[200px]">
+                <div className="flex items-center gap-2 min-w-0 overflow-hidden font-mono text-[11px] text-[#8a8a93] tabular-nums">
+                  <span className="truncate text-[#d4d4d8] max-w-[120px] sm:max-w-[220px]">
                     {activePhoto.name}
                   </span>
                   <span aria-hidden="true" className="text-white/20">·</span>
@@ -3169,7 +3177,7 @@ export function App() {
                       type="button"
                       onClick={() => handleDecodeFullRaw(activePhoto)}
                       disabled={decodingRawId !== null}
-                      className="px-1.5 py-0.5 rounded border border-amber-400/40 bg-amber-500/15 text-[10px] text-amber-200 whitespace-nowrap shrink-0 disabled:opacity-50"
+                      className="px-2 py-0.5 rounded-md bg-amber-500/15 hover:bg-amber-500/25 text-[10px] font-medium text-amber-200 whitespace-nowrap shrink-0 disabled:opacity-50 transition-colors"
                       title={`Upgrade full RAW (up to ${formatEdgeCapLabel(getMaxEdgePx())})`}
                     >
                       {decodingRawId === activePhoto.id ? 'Decoding…' : 'Full RAW'}
@@ -3177,43 +3185,34 @@ export function App() {
                   )}
                 </div>
 
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => setShowHistogram((v) => !v)}
-                    aria-pressed={showHistogram}
-                    aria-label="Toggle histogram"
-                    title="Histogram"
-                    className={`min-h-[32px] min-w-[32px] rounded-lg border flex items-center justify-center transition-colors ${
-                      showHistogram
-                        ? 'bg-[#e85d2a]/20 border-[#e85d2a] text-[#f4f4f5]'
-                        : 'bg-[#141416] border-white/10 text-[#a1a1aa] hover:text-white'
-                    }`}
-                  >
-                    <Activity className="w-3.5 h-3.5" />
-                  </button>
-
+                <div className="flex items-center gap-0.5 shrink-0">
                   {!isEditingCrop && (
-                    <div className="inline-flex items-center rounded-lg border border-white/10 bg-[#141416] overflow-hidden">
+                    <div
+                      className={`${
+                        zoomed ? 'inline-flex' : 'hidden sm:inline-flex'
+                      } items-center mr-1 rounded-lg bg-white/[0.05] overflow-hidden`}
+                    >
                       <button
                         type="button"
                         onClick={() => zoomAroundPoint(zoomView.scale / 1.35)}
                         disabled={!zoomed}
                         aria-label="Zoom out"
                         title="Zoom out (-)"
-                        className="min-h-[30px] min-w-[28px] flex items-center justify-center text-[#a1a1aa] hover:text-white hover:bg-white/[0.06] disabled:opacity-35 transition-colors"
+                        className="min-h-[30px] min-w-[28px] flex items-center justify-center text-[#a1a1aa] hover:text-white hover:bg-white/[0.08] disabled:opacity-30 transition-colors"
                       >
                         <ZoomOut className="w-3.5 h-3.5" />
                       </button>
                       <button
                         type="button"
                         onClick={() => (zoomed ? resetZoom() : zoomAroundPoint(2.2))}
-                        aria-label={zoomed ? `Reset zoom (${Math.round(zoomView.scale * 100)}%)` : 'Zoom in'}
+                        aria-label={
+                          zoomed ? `Reset zoom (${Math.round(zoomView.scale * 100)}%)` : 'Zoom in'
+                        }
                         title={zoomed ? 'Click to reset zoom (0)' : 'Click to zoom in (+)'}
-                        className={`min-h-[30px] px-1.5 font-mono text-[10px] tabular-nums transition-colors ${
+                        className={`min-h-[30px] px-2 font-mono text-[10px] tabular-nums transition-colors ${
                           zoomed
-                            ? 'text-[#f4f4f5] bg-[#e85d2a]/20 hover:bg-[#e85d2a]/35'
-                            : 'text-[#a1a1aa] hover:text-white hover:bg-white/[0.06]'
+                            ? 'text-[#f4f4f5] bg-[#e85d2a]/25 hover:bg-[#e85d2a]/40'
+                            : 'text-[#a1a1aa] hover:text-white hover:bg-white/[0.08]'
                         }`}
                       >
                         {Math.round(zoomView.scale * 100)}%
@@ -3224,12 +3223,27 @@ export function App() {
                         disabled={zoomView.scale >= 7.99}
                         aria-label="Zoom in"
                         title="Zoom in (+)"
-                        className="min-h-[30px] min-w-[28px] flex items-center justify-center text-[#a1a1aa] hover:text-white hover:bg-white/[0.06] disabled:opacity-35 transition-colors"
+                        className="min-h-[30px] min-w-[28px] flex items-center justify-center text-[#a1a1aa] hover:text-white hover:bg-white/[0.08] disabled:opacity-30 transition-colors"
                       >
                         <ZoomIn className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   )}
+
+                  <button
+                    type="button"
+                    onClick={() => setShowHistogram((v) => !v)}
+                    aria-pressed={showHistogram}
+                    aria-label="Toggle histogram"
+                    title="Histogram"
+                    className={`min-h-[32px] min-w-[32px] rounded-lg flex items-center justify-center transition-colors ${
+                      showHistogram
+                        ? 'bg-[#e85d2a]/20 text-[#f4f4f5]'
+                        : 'text-[#a1a1aa] hover:text-white hover:bg-white/[0.08]'
+                    }`}
+                  >
+                    <Activity className="w-3.5 h-3.5" />
+                  </button>
 
                   <button
                     type="button"
@@ -3247,10 +3261,10 @@ export function App() {
                     }}
                     aria-pressed={compareOriginal}
                     title="Compare original (\)"
-                    className={`min-h-[32px] px-2 rounded-lg border text-[11px] font-medium flex items-center gap-1 transition-colors ${
+                    className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-medium flex items-center gap-1.5 transition-colors ${
                       compareOriginal
-                        ? 'bg-[#e85d2a] border-[#e85d2a] text-white'
-                        : 'bg-[#141416] border-white/10 text-[#d4d4d8]'
+                        ? 'bg-[#e85d2a] text-white'
+                        : 'text-[#d4d4d8] hover:bg-white/[0.08]'
                     }`}
                   >
                     <Eye className="w-3.5 h-3.5" />
@@ -3263,7 +3277,7 @@ export function App() {
                       onClick={() => setIsFullscreen(true)}
                       aria-label="Fullscreen preview"
                       title="Fullscreen (F)"
-                      className="min-h-[32px] min-w-[32px] rounded-lg border border-white/10 bg-[#141416] text-[#a1a1aa] hover:text-white flex items-center justify-center"
+                      className="min-h-[32px] min-w-[32px] rounded-lg text-[#a1a1aa] hover:text-white hover:bg-white/[0.08] flex items-center justify-center transition-colors"
                     >
                       <Maximize2 className="w-3.5 h-3.5" />
                     </button>
@@ -3313,12 +3327,18 @@ export function App() {
                           if (id !== 'color') setWbPickMode(false);
                         }}
                         aria-current={active ? 'page' : undefined}
-                        className={`shrink-0 min-w-[60px] h-14 flex flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors whitespace-nowrap ${
-                          active ? 'text-[#e85d2a]' : 'text-[#8a8a93]'
+                        className={`relative shrink-0 min-w-[64px] h-14 flex flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors whitespace-nowrap ${
+                          active ? 'text-[#f4f4f5]' : 'text-[#8a8a93] hover:text-[#d4d4d8]'
                         }`}
                       >
-                        <Icon className="w-[18px] h-[18px]" />
+                        <Icon className={`w-[18px] h-[18px] ${active ? 'text-[#e85d2a]' : ''}`} />
                         <span>{label}</span>
+                        {active && (
+                          <span
+                            aria-hidden="true"
+                            className="absolute bottom-0 left-3 right-3 h-0.5 rounded-full bg-[#e85d2a]"
+                          />
+                        )}
                       </button>
                     );
                   })}
@@ -3327,9 +3347,9 @@ export function App() {
             </section>
           </div>
 
-          {/* Desktop Right Inspector Rail (>= lg) */}
+          {/* Desktop Right Inspector Rail (>= lg) — Balanced 3x3 tool grid */}
           <aside className="hidden lg:flex flex-col h-full min-h-0 bg-[#141416] border-l border-white/[0.08]">
-            <div className="shrink-0 grid grid-cols-4 border-b border-white/[0.08] bg-[#101012]">
+            <div className="shrink-0 grid grid-cols-3 border-b border-white/[0.08] bg-[#101012]">
               {EDITOR_TOOLS.map(({ id, label, icon: Icon }) => {
                 const active = activeTool === id;
                 return (
@@ -3340,13 +3360,13 @@ export function App() {
                       setActiveTool(id);
                       if (id !== 'color') setWbPickMode(false);
                     }}
-                    className={`min-h-[48px] flex flex-col items-center justify-center gap-1 text-[10px] font-medium border-b-2 transition-colors ${
+                    className={`min-h-[46px] flex flex-col items-center justify-center gap-1 text-[11px] font-medium border-b-2 transition-colors whitespace-nowrap ${
                       active
-                        ? 'text-[#f4f4f5] border-[#e85d2a] bg-white/[0.03]'
-                        : 'text-[#8a8a93] border-transparent hover:text-[#d4d4d8]'
+                        ? 'text-[#f4f4f5] border-[#e85d2a] bg-white/[0.04]'
+                        : 'text-[#8a8a93] border-transparent hover:text-[#d4d4d8] hover:bg-white/[0.02]'
                     }`}
                   >
-                    <Icon className="w-4 h-4" />
+                    <Icon className={`w-4 h-4 ${active ? 'text-[#e85d2a]' : ''}`} />
                     <span>{label}</span>
                   </button>
                 );
@@ -3354,19 +3374,21 @@ export function App() {
             </div>
 
             <div className="flex-1 min-h-0 overflow-y-auto px-5 py-4">
-              <div className="flex items-center justify-between mb-3">
-                <h2 className="text-sm font-semibold text-[#f4f4f5] tracking-tight capitalize">
-                  {activeTool === 'presets' ? 'Film & presets' : activeTool}
-                </h2>
-                <button
-                  type="button"
-                  onClick={handleOneClickAutoEdit}
-                  className="min-h-[30px] px-2.5 rounded-lg bg-[#1c1c1f] hover:bg-[#e85d2a] border border-white/10 hover:border-[#e85d2a] text-[11px] font-medium text-[#f4f4f5] flex items-center gap-1 transition-colors"
-                >
-                  <Sparkles className="w-3 h-3" />
-                  Auto balance
-                </button>
-              </div>
+              {(() => {
+                const currentToolMeta = EDITOR_TOOLS.find((t) => t.id === activeTool);
+                return (
+                  <div className="mb-4 pb-3 border-b border-white/[0.06]">
+                    <h2 className="text-sm font-semibold text-[#f4f4f5] tracking-tight">
+                      {activeTool === 'presets'
+                        ? 'Film & presets'
+                        : currentToolMeta?.label ?? activeTool}
+                    </h2>
+                    {currentToolMeta?.hint && (
+                      <p className="text-[11px] text-[#8a8a93] mt-0.5">{currentToolMeta.hint}</p>
+                    )}
+                  </div>
+                );
+              })()}
               {renderActiveToolPanel('d')}
             </div>
 

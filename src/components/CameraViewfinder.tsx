@@ -3,7 +3,7 @@ import {
   AlertTriangle,
   Camera,
   Check,
-  Film,
+  ChevronDown,
   Flashlight,
   FolderOpen,
   Grid3X3,
@@ -13,8 +13,8 @@ import {
   Plus,
   RefreshCw,
   RotateCcw,
+  Settings2,
   SlidersHorizontal,
-  Sparkles,
   Timer,
   Upload,
   X,
@@ -100,7 +100,7 @@ interface LensOption {
 
 type GridMode = 'off' | 'thirds' | 'golden';
 type TimerMode = 0 | 3 | 10;
-type ProDrawer = 'none' | 'manual' | 'comp';
+type OptionsTab = 'quick' | 'exposure' | 'compute' | 'film';
 
 interface ConflictDetail {
   setting: string;
@@ -408,11 +408,10 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const [gridMode, setGridMode] = useState<GridMode>(initialCamSettings.gridMode);
   const [timerMode, setTimerMode] = useState<TimerMode>(initialCamSettings.timerMode);
   const [countdown, setCountdown] = useState<number | null>(null);
-  const [showFilmTray, setShowFilmTray] = useState(false);
   const [focusRing, setFocusRing] = useState<{ x: number; y: number; key: number } | null>(null);
   const [activeDeviceId, setActiveDeviceId] = useState<string>('');
 
-  // Manual controls, pre-capture Highlights/Shadows, Computational Photo (ALL OFF by default), RAW format
+  // Manual controls, Computational Photo (ALL OFF by default), RAW format
   const [manualSettings, setManualSettings] = useState<ManualCameraSettings>(
     initialCamSettings.manualSettings,
   );
@@ -420,7 +419,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const [captureFormat, setCaptureFormat] = useState<CaptureFormat>(
     initialCamSettings.captureFormat,
   );
-  const [activeDrawer, setActiveDrawer] = useState<ProDrawer>('none');
+  const [optionsOpen, setOptionsOpen] = useState(false);
+  const [optionsTab, setOptionsTab] = useState<OptionsTab>('quick');
   const [capabilities, setCapabilities] = useState<CameraCapabilities | null>(null);
   const [captureStatus, setCaptureStatus] = useState<string | null>(null);
   const [pendingOverride, setPendingOverride] = useState<PendingOverride | null>(null);
@@ -450,13 +450,16 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   ]);
 
   useEffect(() => {
-    if (!pendingOverride) return;
+    if (!pendingOverride && !optionsOpen) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setPendingOverride(null);
+      if (e.key === 'Escape') {
+        if (pendingOverride) setPendingOverride(null);
+        else if (optionsOpen) setOptionsOpen(false);
+      }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [pendingOverride]);
+  }, [pendingOverride, optionsOpen]);
 
   const captureFormatRef = useRef<CaptureFormat>(initialCamSettings.captureFormat);
   useEffect(() => {
@@ -1299,11 +1302,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     applyFormatChange(next);
   };
 
-  const toggleDrawer = (drawer: ProDrawer) => {
-    setShowFilmTray(false);
-    setActiveDrawer((cur) => (cur === drawer ? 'none' : drawer));
-  };
-
   const updateManual = (patch: Partial<ManualCameraSettings>) => {
     const nextIso = 'iso' in patch ? patch.iso ?? null : manualSettings.iso;
     const nextExp =
@@ -2028,6 +2026,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   ]);
 
   const handleShutterPress = () => {
+    if (optionsOpen) {
+      setOptionsOpen(false);
+    }
     if (countdown !== null) {
       clearCountdown();
       return;
@@ -2107,124 +2108,808 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     return activeMpLabel ? `${base} · ${activeMpLabel}` : base;
   })();
 
+  const compEnabledCount = countCompEnabled(compOptions);
+  const activePresetObj = finalPresetId
+    ? userPresets.find((p) => p.id === finalPresetId) ?? null
+    : null;
+  const activeFilmProfile = FILM_PROFILES.find((p) => p.id === selectedProfileId);
+  const hasNonDefaultCameraOptions =
+    flashMode !== 'off' ||
+    timerMode > 0 ||
+    gridMode !== 'off' ||
+    captureFormat !== 'jpg' ||
+    manualSettings.mode === 'manual' ||
+    compEnabledCount > 0 ||
+    captureMode === 'final' ||
+    selectedProfileId !== 'natural';
+
+  const formatLabel =
+    captureFormat === 'raw+jpg' ? 'RAW+JPG' : captureFormat === 'raw' ? 'RAW' : 'JPG';
+  const gridLabel = gridMode === 'off' ? 'Off' : gridMode === 'thirds' ? '3×3' : 'Golden';
+
   return (
     <div
       className={`h-[100dvh] w-full flex flex-col relative overflow-hidden select-none ${
         useNativeLive ? 'bg-transparent' : 'bg-[#050506]'
       }`}
     >
-      {/* Top Camera HUD Bar */}
-      <header className="relative z-30 shrink-0 pt-safe px-3 sm:px-5 h-14 flex items-center justify-between gap-2 bg-gradient-to-b from-black/80 via-black/45 to-transparent">
-        <div className="flex items-center gap-1">
+      {/* Minimal Pixel-style Top Camera Bar */}
+      <header className="relative z-40 shrink-0 pt-safe px-3 sm:px-5 h-14 grid grid-cols-[1fr_auto_1fr] items-center gap-2 bg-gradient-to-b from-black/80 via-black/45 to-transparent">
+        {/* Left: Single collapsible Options trigger */}
+        <div className="flex items-center justify-start">
           <button
             type="button"
-            onClick={cycleFlash}
-            aria-label={`Flash mode: ${flashLabel}`}
-            title={`Flash: ${flashLabel}`}
-            className={`min-h-[44px] px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-medium transition-colors ${
-              flashMode !== 'off'
-                ? 'text-[#f6b73c] bg-white/[0.12]'
-                : 'text-[#e4e4e7] hover:bg-white/[0.08]'
+            onClick={() => setOptionsOpen((v) => !v)}
+            aria-expanded={optionsOpen}
+            aria-controls="camera-options-sheet"
+            aria-label="Camera options"
+            className={`relative min-h-[42px] px-3 rounded-full flex items-center gap-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 backdrop-blur-md ${
+              optionsOpen
+                ? 'bg-white text-[#09090b]'
+                : 'bg-black/45 hover:bg-black/65 text-[#f4f4f5] border border-white/15'
             }`}
           >
-            {flashIcon}
-            <span className="hidden sm:inline">{flashLabel}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={cycleTimer}
-            aria-label={`Timer: ${timerMode === 0 ? 'Off' : `${timerMode} seconds`}`}
-            title="Self timer"
-            className={`min-h-[44px] px-2.5 rounded-xl flex items-center gap-1 text-xs font-medium tabular-nums transition-colors ${
-              timerMode > 0
-                ? 'text-[#e85d2a] bg-white/[0.12]'
-                : 'text-[#e4e4e7] hover:bg-white/[0.08]'
-            }`}
-          >
-            <Timer className="w-[18px] h-[18px]" />
-            {timerMode > 0 && <span>{timerMode}s</span>}
-          </button>
-
-          <button
-            type="button"
-            onClick={cycleGrid}
-            aria-label={`Grid: ${gridMode}`}
-            title="Composition grid"
-            className={`min-h-[44px] min-w-[44px] rounded-xl flex items-center justify-center transition-colors ${
-              gridMode !== 'off'
-                ? 'text-[#e85d2a] bg-white/[0.12]'
-                : 'text-[#e4e4e7] hover:bg-white/[0.08]'
-            }`}
-          >
-            <Grid3X3 className="w-[18px] h-[18px]" />
+            <Settings2 className="w-4 h-4 shrink-0" />
+            <span>Options</span>
+            <ChevronDown
+              className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                optionsOpen ? 'rotate-180' : ''
+              }`}
+            />
+            {!optionsOpen && hasNonDefaultCameraOptions && (
+              <span
+                aria-hidden="true"
+                className="w-1.5 h-1.5 rounded-full bg-[#e85d2a] shrink-0"
+              />
+            )}
           </button>
         </div>
 
-        <span className="font-mono text-xs text-white/90 tabular-nums tracking-tight whitespace-nowrap">
-          {activeModeLabel}
-        </span>
+        {/* Center: Clean unboxed focal length / resolution readout */}
+        <div className="flex items-center justify-center min-w-0">
+          <span className="font-mono text-xs text-white/90 tabular-nums tracking-tight whitespace-nowrap">
+            {activeModeLabel}
+            {captureMode === 'final' ? ' · Final' : ''}
+          </span>
+        </div>
 
-        <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={cycleFormat}
-            aria-label={`Capture format: ${captureFormat.toUpperCase()}`}
-            title={
-              activeSupportsRaw
-                ? 'Cycle capture format (JPG / RAW / RAW+JPG)'
-                : 'RAW capture availability'
-            }
-            className={`min-h-[38px] px-2 rounded-xl font-mono text-[11px] font-semibold tracking-tight transition-colors whitespace-nowrap ${
-              captureFormat !== 'jpg'
-                ? 'bg-[#f6b73c] text-[#09090b]'
-                : 'text-[#e4e4e7] hover:bg-white/[0.08]'
-            }`}
-          >
-            {captureFormat === 'raw+jpg' ? 'R+J' : captureFormat.toUpperCase()}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => {
-              setActiveDrawer('none');
-              setShowFilmTray((v) => !v);
-            }}
-            aria-pressed={showFilmTray}
-            aria-label="Live film look"
-            title="Film look"
-            className={`min-h-[44px] min-w-[40px] rounded-xl flex items-center justify-center transition-colors ${
-              showFilmTray
-                ? 'text-[#e85d2a] bg-white/[0.12]'
-                : 'text-[#e4e4e7] hover:bg-white/[0.08]'
-            }`}
-          >
-            <Film className="w-[18px] h-[18px]" />
-          </button>
-
-          <button
-            type="button"
-            onClick={onOpenGallery}
-            aria-label="Import photos or RAW"
-            title="Open gallery / RAW"
-            className="min-h-[44px] min-w-[40px] rounded-xl text-[#e4e4e7] hover:bg-white/[0.08] flex items-center justify-center transition-colors"
-          >
-            <ImagePlus className="w-[18px] h-[18px]" />
-          </button>
-
+        {/* Right: Single contextual action (Edit when photos exist) */}
+        <div className="flex items-center justify-end">
           {photos.length > 0 && (
             <button
               type="button"
-              onClick={onOpenEditor}
-              aria-label="Open photo editor"
-              className="min-h-[38px] px-3 rounded-xl bg-[#e85d2a] hover:bg-[#f06d3d] text-white text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap"
+              onClick={() => {
+                setOptionsOpen(false);
+                onOpenEditor();
+              }}
+              aria-label={`Open editor (${photos.length} photos)`}
+              className="min-h-[40px] px-3.5 rounded-full bg-[#e85d2a] hover:bg-[#f06d3d] text-white text-xs font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
             >
               <SlidersHorizontal className="w-3.5 h-3.5" />
-              Edit
+              <span>Edit</span>
             </button>
           )}
         </div>
       </header>
+
+      {/* Google Pixel-style Collapsible Top Options Sheet */}
+      {optionsOpen && (
+        <>
+          {/* Dismiss scrim */}
+          <div
+            className="fixed inset-0 z-30 bg-black/45 backdrop-blur-[1px]"
+            aria-hidden="true"
+            onClick={() => setOptionsOpen(false)}
+          />
+
+          <div
+            id="camera-options-sheet"
+            role="dialog"
+            aria-modal="false"
+            aria-label="Camera options menu"
+            data-vf-controls="true"
+            className="absolute top-[calc(3.5rem+env(safe-area-inset-top))] left-0 right-0 z-40 px-3 sm:px-5 pointer-events-none flex justify-center"
+            onPointerDown={(e) => e.stopPropagation()}
+            onPointerUp={(e) => e.stopPropagation()}
+          >
+            <div className="pointer-events-auto w-full max-w-lg rounded-3xl bg-[#111114]/95 backdrop-blur-xl border border-white/12 shadow-[0_24px_64px_rgba(0,0,0,0.75)] overflow-hidden text-[#f4f4f5]">
+              {/* Sheet Tab Navigation */}
+              <div className="flex items-center justify-between gap-2 px-3 pt-3 pb-2 border-b border-white/[0.08]">
+                <div
+                  className="flex items-center gap-1 p-1 rounded-xl bg-white/[0.06] flex-1 min-w-0"
+                  role="tablist"
+                  aria-label="Camera option sections"
+                >
+                  {(
+                    [
+                      { id: 'quick', label: 'General' },
+                      {
+                        id: 'exposure',
+                        label: manualSettings.mode === 'manual' ? 'Exposure · M' : 'Exposure',
+                      },
+                      {
+                        id: 'compute',
+                        label: compEnabledCount > 0 ? `Compute · ${compEnabledCount}` : 'Compute',
+                      },
+                      { id: 'film', label: 'Film' },
+                    ] as Array<{ id: OptionsTab; label: string }>
+                  ).map((tab) => {
+                    const isActive = optionsTab === tab.id;
+                    return (
+                      <button
+                        key={tab.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={isActive}
+                        onClick={() => setOptionsTab(tab.id)}
+                        className={`flex-1 min-h-[34px] px-2 rounded-lg text-[11px] font-medium transition-colors whitespace-nowrap truncate ${
+                          isActive
+                            ? 'bg-white text-[#09090b] shadow-sm'
+                            : 'text-[#a1a1aa] hover:text-white'
+                        }`}
+                      >
+                        {tab.label}
+                      </button>
+                    );
+                  })}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setOptionsOpen(false)}
+                  aria-label="Close camera options"
+                  className="min-w-[36px] min-h-[36px] rounded-full text-[#a1a1aa] hover:text-white hover:bg-white/10 flex items-center justify-center shrink-0 transition-colors"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              {/* Scrollable Sheet Body */}
+              <div className="max-h-[62dvh] overflow-y-auto px-4 py-4 space-y-4">
+                {/* TAB 1: GENERAL (Capture mode + Quick tiles + Preset when Final) */}
+                {optionsTab === 'quick' && (
+                  <>
+                    {/* Capture Mode (Queue vs Final) */}
+                    <div className="space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-medium text-[#e4e4e7]">Capture mode</span>
+                        <span className="text-[11px] text-[#8a8a93]">
+                          {captureMode === 'final'
+                            ? 'Auto-saves with preset'
+                            : 'Loads shots into editor'}
+                        </span>
+                      </div>
+                      <div
+                        className="grid grid-cols-2 gap-1 p-1 rounded-2xl bg-white/[0.06]"
+                        role="group"
+                        aria-label="Camera capture mode"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => onChangeCaptureMode('queue')}
+                          aria-pressed={captureMode === 'queue'}
+                          className={`min-h-[42px] px-3 rounded-xl text-xs font-medium transition-colors whitespace-nowrap ${
+                            captureMode === 'queue'
+                              ? 'bg-white text-[#09090b]'
+                              : 'text-[#d4d4d8] hover:bg-white/[0.08]'
+                          }`}
+                        >
+                          Queue to editor
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onChangeCaptureMode('final')}
+                          aria-pressed={captureMode === 'final'}
+                          className={`min-h-[42px] px-3 rounded-xl text-xs font-medium transition-colors whitespace-nowrap ${
+                            captureMode === 'final'
+                              ? 'bg-[#e85d2a] text-white'
+                              : 'text-[#d4d4d8] hover:bg-white/[0.08]'
+                          }`}
+                        >
+                          Final auto-save
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Auto-Apply Preset selector (only shown when Final mode is active) */}
+                    {captureMode === 'final' && (
+                      <div className="space-y-2 pt-3 border-t border-white/[0.08]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-[#e4e4e7]">
+                            Auto-apply preset
+                          </span>
+                          <div className="flex items-center gap-2 text-[11px] text-[#a1a1aa]">
+                            {finalJobStatus.pending > 0 && (
+                              <span className="inline-flex items-center gap-1 text-white tabular-nums">
+                                <Loader2 className="w-3 h-3 animate-spin text-[#e85d2a]" />
+                                {finalJobStatus.pending} saving
+                              </span>
+                            )}
+                            {finalJobStatus.pending === 0 && finalJobStatus.done > 0 && (
+                              <span className="inline-flex items-center gap-1 text-emerald-300 tabular-nums">
+                                <Check className="w-3 h-3" />
+                                {finalJobStatus.done} saved
+                              </span>
+                            )}
+                            {hasDesktopNativeSave() && (
+                              <button
+                                type="button"
+                                onClick={onPickFinalOutputDir}
+                                title={
+                                  finalOutputDir
+                                    ? `Saving final photos to: ${finalOutputDir}`
+                                    : 'Choose output folder for final photos'
+                                }
+                                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white/10 hover:bg-white/16 text-[#f4f4f5] max-w-[140px]"
+                              >
+                                <FolderOpen className="w-3 h-3 shrink-0 text-[#e85d2a]" />
+                                <span className="truncate">
+                                  {finalOutputDir
+                                    ? finalOutputDir.split(/[\\/]/).filter(Boolean).pop() || 'Folder'
+                                    : 'Folder'}
+                                </span>
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        <HorizontalScroller
+                          showArrows
+                          arrowVariant="overlay"
+                          stepPx={160}
+                          ariaLabel="Final mode presets"
+                          scrollerClassName="flex items-center gap-1.5 pb-1"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => onChangeFinalPreset(null)}
+                            aria-pressed={finalPresetId === null}
+                            className={`shrink-0 min-h-[38px] px-3 rounded-xl text-xs font-medium whitespace-nowrap transition-colors ${
+                              finalPresetId === null
+                                ? 'bg-[#e85d2a] text-white'
+                                : 'bg-white/[0.08] text-[#e4e4e7] hover:bg-white/[0.14]'
+                            }`}
+                          >
+                            Film look only
+                          </button>
+                          {userPresets.map((preset) => {
+                            const activePreset = finalPresetId === preset.id;
+                            const maskCount = preset.recipe.masks?.length ?? 0;
+                            return (
+                              <button
+                                key={preset.id}
+                                type="button"
+                                onClick={() => onChangeFinalPreset(preset.id)}
+                                aria-pressed={activePreset}
+                                className={`shrink-0 min-h-[38px] px-3 rounded-xl text-xs font-medium whitespace-nowrap transition-colors ${
+                                  activePreset
+                                    ? 'bg-[#e85d2a] text-white'
+                                    : 'bg-white/[0.08] text-[#e4e4e7] hover:bg-white/[0.14]'
+                                }`}
+                              >
+                                {preset.name}
+                                {maskCount > 0 ? ` · ${maskCount}m` : ''}
+                              </button>
+                            );
+                          })}
+                          <button
+                            type="button"
+                            onClick={onImportPresetFile}
+                            title="Load preset file from File Explorer"
+                            className="shrink-0 min-h-[38px] px-3 rounded-xl border border-dashed border-white/25 hover:border-[#e85d2a] text-xs font-medium text-[#e4e4e7] flex items-center gap-1.5 whitespace-nowrap"
+                          >
+                            <Upload className="w-3.5 h-3.5 text-[#e85d2a]" />
+                            Load file
+                          </button>
+                        </HorizontalScroller>
+                      </div>
+                    )}
+
+                    {/* Pixel 4-Tile Quick Controls Grid */}
+                    <div className="space-y-2 pt-3 border-t border-white/[0.08]">
+                      <span className="text-xs font-medium text-[#e4e4e7]">Quick controls</span>
+                      <div className="grid grid-cols-4 gap-2">
+                        <button
+                          type="button"
+                          onClick={cycleFlash}
+                          aria-label={`Flash mode: ${flashLabel}`}
+                          className={`min-h-[68px] p-2 rounded-2xl flex flex-col items-center justify-center gap-1.5 text-[11px] font-medium transition-colors ${
+                            flashMode !== 'off'
+                              ? 'bg-[#f6b73c]/20 text-[#f6b73c] border border-[#f6b73c]/40'
+                              : 'bg-white/[0.06] text-[#e4e4e7] hover:bg-white/[0.11] border border-transparent'
+                          }`}
+                        >
+                          {flashIcon}
+                          <span className="leading-none">{flashLabel}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={cycleTimer}
+                          aria-label={`Timer: ${timerMode === 0 ? 'Off' : `${timerMode} seconds`}`}
+                          className={`min-h-[68px] p-2 rounded-2xl flex flex-col items-center justify-center gap-1.5 text-[11px] font-medium tabular-nums transition-colors ${
+                            timerMode > 0
+                              ? 'bg-[#e85d2a]/20 text-[#f4f4f5] border border-[#e85d2a]/50'
+                              : 'bg-white/[0.06] text-[#e4e4e7] hover:bg-white/[0.11] border border-transparent'
+                          }`}
+                        >
+                          <Timer className="w-[18px] h-[18px]" />
+                          <span className="leading-none">
+                            {timerMode === 0 ? 'Off' : `${timerMode}s`}
+                          </span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={cycleGrid}
+                          aria-label={`Grid: ${gridLabel}`}
+                          className={`min-h-[68px] p-2 rounded-2xl flex flex-col items-center justify-center gap-1.5 text-[11px] font-medium transition-colors ${
+                            gridMode !== 'off'
+                              ? 'bg-[#e85d2a]/20 text-[#f4f4f5] border border-[#e85d2a]/50'
+                              : 'bg-white/[0.06] text-[#e4e4e7] hover:bg-white/[0.11] border border-transparent'
+                          }`}
+                        >
+                          <Grid3X3 className="w-[18px] h-[18px]" />
+                          <span className="leading-none">{gridLabel}</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={cycleFormat}
+                          aria-label={`Capture format: ${formatLabel}`}
+                          className={`min-h-[68px] p-2 rounded-2xl flex flex-col items-center justify-center gap-1.5 text-[11px] font-medium transition-colors ${
+                            captureFormat !== 'jpg'
+                              ? 'bg-[#f6b73c]/20 text-[#f6b73c] border border-[#f6b73c]/40'
+                              : 'bg-white/[0.06] text-[#e4e4e7] hover:bg-white/[0.11] border border-transparent'
+                          }`}
+                        >
+                          <span className="font-mono text-xs font-semibold leading-none">
+                            {captureFormat === 'raw+jpg' ? 'R+J' : captureFormat.toUpperCase()}
+                          </span>
+                          <span className="leading-none text-[10px] opacity-80">Format</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Quick Summary Row: jump directly to Exposure / Compute / Film */}
+                    <div className="grid grid-cols-3 gap-2 pt-3 border-t border-white/[0.08]">
+                      <button
+                        type="button"
+                        onClick={() => setOptionsTab('exposure')}
+                        className="min-h-[44px] px-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] text-left transition-colors"
+                      >
+                        <span className="block text-[10px] text-[#8a8a93]">Exposure</span>
+                        <span className="block text-xs font-medium text-[#f4f4f5] truncate">
+                          {manualSettings.mode === 'manual' ? 'Manual' : 'Auto'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setOptionsTab('compute')}
+                        className="min-h-[44px] px-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] text-left transition-colors"
+                      >
+                        <span className="block text-[10px] text-[#8a8a93]">Compute</span>
+                        <span className="block text-xs font-medium text-[#f4f4f5] truncate">
+                          {compEnabledCount > 0 ? `${compEnabledCount} on` : 'All off'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setOptionsTab('film')}
+                        className="min-h-[44px] px-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] text-left transition-colors"
+                      >
+                        <span className="block text-[10px] text-[#8a8a93]">Film look</span>
+                        <span className="block text-xs font-medium text-[#f4f4f5] truncate">
+                          {activeFilmProfile?.shortName || 'None'}
+                        </span>
+                      </button>
+                    </div>
+
+                    {/* Library Import shortcut */}
+                    <div className="pt-2 border-t border-white/[0.08] flex items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setOptionsOpen(false);
+                          onOpenGallery();
+                        }}
+                        className="min-h-[40px] px-3 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] text-xs font-medium text-[#f4f4f5] flex items-center gap-2 transition-colors"
+                      >
+                        <ImagePlus className="w-4 h-4 text-[#e85d2a]" />
+                        Import photos or RAW
+                      </button>
+                      {activePresetObj && captureMode === 'final' && (
+                        <span className="text-[11px] text-[#8a8a93] truncate">
+                          Active: {activePresetObj.name}
+                        </span>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                {/* TAB 2: EXPOSURE (Manual ISO, Shutter, EV, Focus, WB) */}
+                {optionsTab === 'exposure' && (() => {
+                  const caps = capabilities ?? DEFAULT_CAPS;
+                  const isoList = ISO_STOPS.filter((v) => v >= caps.isoMin && v <= caps.isoMax);
+                  const usableIso = isoList.length > 0 ? isoList : [100, 200, 400, 800, 1600];
+                  const shutterList = SHUTTER_STOPS_NS.filter(
+                    (ns) => ns >= caps.expMinNs && ns <= caps.expMaxNs,
+                  );
+                  const usableShutter =
+                    shutterList.length > 0
+                      ? shutterList
+                      : [1_000_000, 4_000_000, 16_666_667, 66_666_667, 250_000_000];
+                  const isoIdx = manualSettings.iso
+                    ? Math.max(
+                        0,
+                        usableIso.findIndex((v) => v >= (manualSettings.iso ?? 0)),
+                      )
+                    : -1;
+                  const shutterIdx = manualSettings.exposureTimeNs
+                    ? Math.max(
+                        0,
+                        usableShutter.findIndex((v) => v >= (manualSettings.exposureTimeNs ?? 0)),
+                      )
+                    : -1;
+                  return (
+                    <div className="space-y-3.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1 p-1 rounded-xl bg-white/[0.06]">
+                          <button
+                            type="button"
+                            onClick={() => updateManual({ mode: 'auto' })}
+                            aria-pressed={manualSettings.mode !== 'manual'}
+                            className={`min-h-[32px] px-3 rounded-lg text-xs font-medium transition-colors ${
+                              manualSettings.mode !== 'manual'
+                                ? 'bg-white text-[#09090b]'
+                                : 'text-[#a1a1aa] hover:text-white'
+                            }`}
+                          >
+                            Auto
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => updateManual({ mode: 'manual' })}
+                            aria-pressed={manualSettings.mode === 'manual'}
+                            className={`min-h-[32px] px-3 rounded-lg text-xs font-medium transition-colors ${
+                              manualSettings.mode === 'manual'
+                                ? 'bg-[#e85d2a] text-white'
+                                : 'text-[#a1a1aa] hover:text-white'
+                            }`}
+                          >
+                            Manual
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={resetManual}
+                          className="min-h-[32px] px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-[#d4d4d8] flex items-center gap-1.5 text-[11px] font-medium"
+                        >
+                          <RotateCcw className="w-3.5 h-3.5" />
+                          Reset
+                        </button>
+                      </div>
+
+                      {/* ISO */}
+                      <div className="space-y-1">
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-[#a1a1aa]">ISO</span>
+                          <span className="text-white tabular-nums">
+                            {manualSettings.iso ? manualSettings.iso : 'Auto'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => updateManual({ iso: null })}
+                            className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-mono ${
+                              manualSettings.iso === null
+                                ? 'bg-[#e85d2a] text-white'
+                                : 'bg-white/10 text-[#d4d4d8]'
+                            }`}
+                          >
+                            A
+                          </button>
+                          <input
+                            type="range"
+                            min={0}
+                            max={usableIso.length - 1}
+                            step={1}
+                            value={isoIdx >= 0 ? isoIdx : 0}
+                            onChange={(e) => {
+                              const nextIso = usableIso[Number(e.target.value)];
+                              updateManual({ mode: 'manual', iso: nextIso });
+                            }}
+                            className="flex-1 accent-[#e85d2a]"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Shutter Speed */}
+                      <div className="space-y-1">
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-[#a1a1aa]">Shutter</span>
+                          <span className="text-white tabular-nums">
+                            {manualSettings.exposureTimeNs
+                              ? formatShutterNs(manualSettings.exposureTimeNs)
+                              : 'Auto'}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => updateManual({ exposureTimeNs: null })}
+                            className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-mono ${
+                              manualSettings.exposureTimeNs === null
+                                ? 'bg-[#e85d2a] text-white'
+                                : 'bg-white/10 text-[#d4d4d8]'
+                            }`}
+                          >
+                            A
+                          </button>
+                          <input
+                            type="range"
+                            min={0}
+                            max={usableShutter.length - 1}
+                            step={1}
+                            value={shutterIdx >= 0 ? shutterIdx : Math.min(4, usableShutter.length - 1)}
+                            onChange={(e) => {
+                              const nextNs = usableShutter[Number(e.target.value)];
+                              updateManual({ mode: 'manual', exposureTimeNs: nextNs });
+                            }}
+                            className="flex-1 accent-[#e85d2a]"
+                          />
+                        </div>
+                      </div>
+
+                      {/* EV Compensation */}
+                      <div className="space-y-1">
+                        <div className="flex justify-between font-mono text-[11px]">
+                          <span className="text-[#a1a1aa]">
+                            EV Comp{isManualAe ? ' (Auto AE)' : ''}
+                          </span>
+                          <span className="text-white tabular-nums">
+                            {isManualAe
+                              ? 'Off'
+                              : manualSettings.evComp > 0
+                                ? `+${manualSettings.evComp.toFixed(1)}`
+                                : manualSettings.evComp.toFixed(1)}
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={-2}
+                          max={2}
+                          step={0.3}
+                          value={manualSettings.evComp}
+                          onChange={(e) => updateManual({ evComp: Number(e.target.value) })}
+                          className={`w-full accent-[#e85d2a] ${isManualAe ? 'opacity-50' : ''}`}
+                        />
+                        {isManualAe && (
+                          <p className="text-[11px] text-[#f6b73c]/90">
+                            Manual ISO or shutter turns off EV compensation and rear strobe flash.
+                          </p>
+                        )}
+                      </div>
+
+                      {/* Manual Focus */}
+                      {caps.minFocusDist > 0 && (
+                        <div className="space-y-1">
+                          <div className="flex justify-between font-mono text-[11px]">
+                            <span className="text-[#a1a1aa]">Focus</span>
+                            <span className="text-white tabular-nums">
+                              {manualSettings.focusDistance === null
+                                ? 'AF'
+                                : manualSettings.focusDistance <= 0.1
+                                  ? '∞'
+                                  : `${manualSettings.focusDistance.toFixed(1)}D`}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => updateManual({ focusDistance: null })}
+                              className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-mono ${
+                                manualSettings.focusDistance === null
+                                  ? 'bg-[#e85d2a] text-white'
+                                  : 'bg-white/10 text-[#d4d4d8]'
+                              }`}
+                            >
+                              AF
+                            </button>
+                            <input
+                              type="range"
+                              min={0}
+                              max={caps.minFocusDist}
+                              step={0.1}
+                              value={manualSettings.focusDistance ?? 0}
+                              onChange={(e) =>
+                                updateManual({ focusDistance: Number(e.target.value) })
+                              }
+                              className="flex-1 accent-[#e85d2a]"
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {/* White Balance */}
+                      <div className="space-y-1.5">
+                        <span className="font-mono text-[11px] text-[#a1a1aa] block">
+                          White balance
+                        </span>
+                        <div className="grid grid-cols-3 sm:grid-cols-6 gap-1.5">
+                          {WB_OPTIONS.map((wb) => (
+                            <button
+                              key={wb.id}
+                              type="button"
+                              onClick={() => updateManual({ wbMode: wb.id })}
+                              className={`min-h-[34px] rounded-lg text-[11px] font-medium transition-colors ${
+                                manualSettings.wbMode === wb.id
+                                  ? 'bg-[#e85d2a] text-white'
+                                  : 'bg-white/[0.08] text-[#d4d4d8] hover:bg-white/[0.14]'
+                              }`}
+                            >
+                              {wb.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* TAB 3: COMPUTATIONAL PHOTOGRAPHY */}
+                {optionsTab === 'compute' && (
+                  <div className="space-y-3 text-xs">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <span className="font-medium block">Computational capture</span>
+                        <span className="text-[11px] text-[#8a8a93]">All turned off by default</span>
+                      </div>
+                      {hasAnyCompEnabled(compOptions) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCompOptions((prev) => ({
+                              ...DEFAULT_COMP_OPTIONS,
+                              burstCount: prev.burstCount,
+                            }))
+                          }
+                          className="min-h-[32px] px-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-medium text-[#e4e4e7]"
+                        >
+                          Turn all off
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="space-y-1.5">
+                      {COMP_ITEMS.map((item) => {
+                        const on = compOptions[item.key];
+                        const isBurst =
+                          item.key === 'hdr' || item.key === 'denoise' || item.key === 'antiBlur';
+                        const desc =
+                          item.key === 'hdr'
+                            ? `${compOptions.burstCount}-exposure dynamic range fusion`
+                            : item.key === 'antiBlur'
+                              ? `${compOptions.burstCount}-frame burst, keeps sharpest shot`
+                              : item.key === 'denoise'
+                                ? `${compOptions.burstCount}-frame noise reduction`
+                                : item.desc;
+                        return (
+                          <button
+                            key={item.key}
+                            type="button"
+                            onClick={() => toggleComp(item.key)}
+                            aria-pressed={on}
+                            className={`w-full px-3.5 py-2.5 rounded-2xl flex items-center justify-between gap-3 text-left transition-colors border ${
+                              on
+                                ? 'bg-[#e85d2a]/18 border-[#e85d2a]/55 text-white'
+                                : 'bg-white/[0.05] border-white/[0.06] text-[#d4d4d8] hover:bg-white/[0.09]'
+                            }`}
+                          >
+                            <div className="min-w-0">
+                              <span className="font-medium block">
+                                {item.label}
+                                {isBurst && (
+                                  <span className="ml-1.5 text-[11px] text-[#8a8a93]">
+                                    · {compOptions.burstCount} shots
+                                  </span>
+                                )}
+                              </span>
+                              <span className="text-[11px] text-[#a1a1aa] block truncate">
+                                {desc}
+                              </span>
+                            </div>
+                            <span
+                              className={`shrink-0 px-2 py-1 rounded-lg font-mono text-[10px] font-semibold ${
+                                on ? 'bg-[#e85d2a] text-white' : 'bg-white/10 text-[#a1a1aa]'
+                              }`}
+                            >
+                              {on ? 'On' : 'Off'}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <div className="pt-2.5 border-t border-white/[0.08] space-y-2">
+                      <div className="flex items-center justify-between font-mono text-[11px]">
+                        <span className="text-[#a1a1aa]">Burst frame count</span>
+                        <span className="text-white tabular-nums">
+                          {compOptions.burstCount} shots
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-4 gap-1.5">
+                        {BURST_COUNT_OPTIONS.map((count: BurstCount) => {
+                          const selected = compOptions.burstCount === count;
+                          return (
+                            <button
+                              key={count}
+                              type="button"
+                              aria-pressed={selected}
+                              onClick={() =>
+                                setCompOptions((prev) => ({ ...prev, burstCount: count }))
+                              }
+                              className={`min-h-[38px] rounded-xl font-mono text-xs font-semibold tabular-nums transition-colors ${
+                                selected
+                                  ? 'bg-[#e85d2a] text-white'
+                                  : 'bg-white/[0.08] text-[#d4d4d8] hover:bg-white/[0.14]'
+                              }`}
+                            >
+                              {count}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <p className="text-[11px] text-[#8a8a93] leading-snug">
+                      One burst mode runs per shot and requires JPEG format.
+                    </p>
+                  </div>
+                )}
+
+                {/* TAB 4: FILM LOOK */}
+                {optionsTab === 'film' && (
+                  <div className="space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-medium text-[#e4e4e7]">Live film look</span>
+                      <span className="text-[11px] text-[#8a8a93]">
+                        {activeFilmProfile?.name || 'Natural'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                      {FILM_PROFILES.map((p) => {
+                        const isActive = p.id === selectedProfileId;
+                        return (
+                          <button
+                            key={p.id}
+                            type="button"
+                            onClick={() => onSelectProfile(p.id)}
+                            aria-pressed={isActive}
+                            className={`min-h-[48px] px-3 py-2 rounded-2xl text-xs font-medium flex items-center gap-2.5 transition-colors border text-left ${
+                              isActive
+                                ? 'bg-[#e85d2a]/20 border-[#e85d2a] text-white'
+                                : 'bg-white/[0.05] border-white/[0.08] text-[#e4e4e7] hover:bg-white/[0.1]'
+                            }`}
+                          >
+                            <span
+                              className="w-4 h-4 rounded-md border border-white/25 shrink-0"
+                              style={{
+                                background: `linear-gradient(135deg, ${p.swatch[0]}, ${p.swatch[1]})`,
+                              }}
+                            />
+                            <span className="truncate">{p.shortName}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </>
+      )}
 
       {/* Main Live Viewfinder Canvas */}
       <div
@@ -2477,9 +3162,17 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
               </div>
             )}
 
+            {/* Transient background Final processing indicator (hidden when idle) */}
+            {ready && !captureStatus && finalJobStatus.pending > 0 && (
+              <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full bg-black/75 backdrop-blur-md text-xs font-medium text-white flex items-center gap-2 whitespace-nowrap tabular-nums">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#e85d2a]" />
+                <span>Saving {finalJobStatus.pending}…</span>
+              </div>
+            )}
+
             {/* Live capture / burst / RAW status badge */}
             {captureStatus && (
-              <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-xl bg-black/80 backdrop-blur-md border border-[#e85d2a]/40 text-xs font-medium text-white flex items-center gap-2 whitespace-nowrap">
+              <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full bg-black/80 backdrop-blur-md text-xs font-medium text-white flex items-center gap-2 whitespace-nowrap">
                 <span className="w-2 h-2 rounded-full bg-[#e85d2a] animate-pulse" />
                 {captureStatus}
               </div>
@@ -2503,611 +3196,56 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
               </div>
             )}
 
-            {/* Bottom Controls Stack (Drawer -> Film Tray -> Pro Strip -> mm Lens Selector) */}
+            {/* Minimal Persistent Bottom Overlay: ONLY Focal Length selector (+ transient zoom when zoomed) */}
             {ready && (
               <div
                 data-vf-controls="true"
-                className="absolute bottom-3 left-0 right-0 px-3 flex flex-col items-center gap-2 z-20 pointer-events-none"
+                className="absolute bottom-4 left-0 right-0 px-3 flex flex-col items-center gap-2 z-20 pointer-events-none"
                 onPointerDown={(e) => e.stopPropagation()}
                 onPointerUp={(e) => e.stopPropagation()}
               >
-                {/* Live Film Stock Tray */}
-                {showFilmTray && (
-                  <HorizontalScroller
-                    showArrows
-                    showScrollbar
-                    arrowVariant="overlay"
-                    stepPx={200}
-                    ariaLabel="Live film looks"
-                    className="pointer-events-auto max-w-full rounded-2xl bg-black/80 backdrop-blur-md border border-white/15"
-                    scrollerClassName="flex items-center gap-1.5 p-1.5"
-                  >
-                    {FILM_PROFILES.map((p) => {
-                      const isActive = p.id === selectedProfileId;
-                      return (
-                        <button
-                          key={p.id}
-                          type="button"
-                          onClick={() => onSelectProfile(p.id)}
-                          className={`shrink-0 px-3 py-2 rounded-xl text-xs font-medium flex items-center gap-2 transition-colors whitespace-nowrap ${
-                            isActive
-                              ? 'bg-[#e85d2a] text-white'
-                              : 'text-[#e4e4e7] hover:bg-white/10'
-                          }`}
-                        >
-                          <span
-                            className="w-3 h-3 rounded-sm border border-white/25 shrink-0"
-                            style={{
-                              background: `linear-gradient(135deg, ${p.swatch[0]}, ${p.swatch[1]})`,
-                            }}
-                          />
-                          {p.shortName}
-                        </button>
-                      );
-                    })}
-                  </HorizontalScroller>
-                )}
-
-                {/* Manual Camera Controls Drawer */}
-                {activeDrawer === 'manual' && (() => {
-                  const caps = capabilities ?? DEFAULT_CAPS;
-                  const isoList = ISO_STOPS.filter((v) => v >= caps.isoMin && v <= caps.isoMax);
-                  const usableIso = isoList.length > 0 ? isoList : [100, 200, 400, 800, 1600];
-                  const shutterList = SHUTTER_STOPS_NS.filter(
-                    (ns) => ns >= caps.expMinNs && ns <= caps.expMaxNs,
-                  );
-                  const usableShutter =
-                    shutterList.length > 0 ? shutterList : [1_000_000, 4_000_000, 16_666_667, 66_666_667, 250_000_000];
-                  const isoIdx = manualSettings.iso
-                    ? Math.max(
-                        0,
-                        usableIso.findIndex((v) => v >= (manualSettings.iso ?? 0)),
-                      )
-                    : -1;
-                  const shutterIdx = manualSettings.exposureTimeNs
-                    ? Math.max(
-                        0,
-                        usableShutter.findIndex((v) => v >= (manualSettings.exposureTimeNs ?? 0)),
-                      )
-                    : -1;
-                  return (
-                    <div className="pointer-events-auto w-full max-w-md rounded-2xl bg-black/82 backdrop-blur-lg border border-white/15 p-3.5 space-y-3 text-xs text-[#f4f4f5]">
-                      <div className="flex items-center justify-between">
-                        <div className="flex items-center gap-2">
-                          <span className="font-medium tracking-tight">Manual Exposure</span>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              updateManual({
-                                mode: manualSettings.mode === 'manual' ? 'auto' : 'manual',
-                              })
-                            }
-                            className={`px-2 py-0.5 rounded-lg font-mono text-[10px] font-semibold transition-colors ${
-                              manualSettings.mode === 'manual'
-                                ? 'bg-[#e85d2a] text-white'
-                                : 'bg-white/10 text-[#a1a1aa]'
-                            }`}
-                          >
-                            {manualSettings.mode === 'manual' ? 'MANUAL' : 'AUTO'}
-                          </button>
-                        </div>
-                        <div className="flex items-center gap-1">
-                          <button
-                            type="button"
-                            onClick={resetManual}
-                            className="p-1.5 rounded-lg text-[#a1a1aa] hover:text-white hover:bg-white/10"
-                            title="Reset manual controls"
-                          >
-                            <RotateCcw className="w-3.5 h-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setActiveDrawer('none')}
-                            className="p-1.5 rounded-lg text-[#a1a1aa] hover:text-white hover:bg-white/10"
-                            aria-label="Close manual controls"
-                          >
-                            <X className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-
-                      {/* ISO */}
-                      <div className="space-y-1">
-                        <div className="flex justify-between font-mono text-[11px]">
-                          <span className="text-[#a1a1aa]">ISO</span>
-                          <span className="text-white tabular-nums">
-                            {manualSettings.iso ? manualSettings.iso : 'Auto'}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => updateManual({ iso: null })}
-                            className={`px-2 py-1 rounded-lg text-[10px] font-mono ${
-                              manualSettings.iso === null
-                                ? 'bg-[#e85d2a] text-white'
-                                : 'bg-white/10 text-[#d4d4d8]'
-                            }`}
-                          >
-                            A
-                          </button>
-                          <input
-                            type="range"
-                            min={0}
-                            max={usableIso.length - 1}
-                            step={1}
-                            value={isoIdx >= 0 ? isoIdx : 0}
-                            onChange={(e) => {
-                              const nextIso = usableIso[Number(e.target.value)];
-                              updateManual({ mode: 'manual', iso: nextIso });
-                            }}
-                            className="flex-1 accent-[#e85d2a]"
-                          />
-                        </div>
-                      </div>
-
-                      {/* Shutter Speed */}
-                      <div className="space-y-1">
-                        <div className="flex justify-between font-mono text-[11px]">
-                          <span className="text-[#a1a1aa]">Shutter</span>
-                          <span className="text-white tabular-nums">
-                            {manualSettings.exposureTimeNs
-                              ? formatShutterNs(manualSettings.exposureTimeNs)
-                              : 'Auto'}
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => updateManual({ exposureTimeNs: null })}
-                            className={`px-2 py-1 rounded-lg text-[10px] font-mono ${
-                              manualSettings.exposureTimeNs === null
-                                ? 'bg-[#e85d2a] text-white'
-                                : 'bg-white/10 text-[#d4d4d8]'
-                            }`}
-                          >
-                            A
-                          </button>
-                          <input
-                            type="range"
-                            min={0}
-                            max={usableShutter.length - 1}
-                            step={1}
-                            value={shutterIdx >= 0 ? shutterIdx : Math.min(4, usableShutter.length - 1)}
-                            onChange={(e) => {
-                              const nextNs = usableShutter[Number(e.target.value)];
-                              updateManual({ mode: 'manual', exposureTimeNs: nextNs });
-                            }}
-                            className="flex-1 accent-[#e85d2a]"
-                          />
-                        </div>
-                      </div>
-
-                      {/* EV Compensation */}
-                      <div className="space-y-1">
-                        <div className="flex justify-between font-mono text-[11px]">
-                          <span className="text-[#a1a1aa]">
-                            EV Comp{isManualAe ? ' (Auto AE)' : ''}
-                          </span>
-                          <span className="text-white tabular-nums">
-                            {isManualAe
-                              ? 'Off'
-                              : manualSettings.evComp > 0
-                                ? `+${manualSettings.evComp.toFixed(1)}`
-                                : manualSettings.evComp.toFixed(1)}
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min={-2}
-                          max={2}
-                          step={0.3}
-                          value={manualSettings.evComp}
-                          onChange={(e) => updateManual({ evComp: Number(e.target.value) })}
-                          className={`w-full accent-[#e85d2a] ${isManualAe ? 'opacity-50' : ''}`}
-                        />
-                        {isManualAe && (
-                          <p className="text-[10px] text-[#f6b73c]/90">
-                            Manual ISO/Shutter turns off EV Comp &amp; rear auto strobe flash.
-                          </p>
-                        )}
-                      </div>
-
-                      {/* Manual Focus (when lens supports focus distance) */}
-                      {caps.minFocusDist > 0 && (
-                        <div className="space-y-1">
-                          <div className="flex justify-between font-mono text-[11px]">
-                            <span className="text-[#a1a1aa]">Focus</span>
-                            <span className="text-white tabular-nums">
-                              {manualSettings.focusDistance === null
-                                ? 'AF'
-                                : manualSettings.focusDistance <= 0.1
-                                  ? '∞'
-                                  : `${manualSettings.focusDistance.toFixed(1)}D`}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-2">
-                            <button
-                              type="button"
-                              onClick={() => updateManual({ focusDistance: null })}
-                              className={`px-2 py-1 rounded-lg text-[10px] font-mono ${
-                                manualSettings.focusDistance === null
-                                  ? 'bg-[#e85d2a] text-white'
-                                  : 'bg-white/10 text-[#d4d4d8]'
-                              }`}
-                            >
-                              AF
-                            </button>
-                            <input
-                              type="range"
-                              min={0}
-                              max={caps.minFocusDist}
-                              step={0.1}
-                              value={manualSettings.focusDistance ?? 0}
-                              onChange={(e) =>
-                                updateManual({ focusDistance: Number(e.target.value) })
-                              }
-                              className="flex-1 accent-[#e85d2a]"
-                            />
-                          </div>
-                        </div>
-                      )}
-
-                      {/* White Balance Presets */}
-                      <div className="space-y-1.5">
-                        <span className="font-mono text-[11px] text-[#a1a1aa] block">White Balance</span>
-                        <div className="grid grid-cols-6 gap-1">
-                          {WB_OPTIONS.map((wb) => (
-                            <button
-                              key={wb.id}
-                              type="button"
-                              onClick={() => updateManual({ wbMode: wb.id })}
-                              className={`py-1.5 rounded-lg text-[10px] font-medium transition-colors ${
-                                manualSettings.wbMode === wb.id
-                                  ? 'bg-[#e85d2a] text-white'
-                                  : 'bg-white/[0.08] text-[#d4d4d8] hover:bg-white/[0.15]'
-                              }`}
-                            >
-                              {wb.label}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })()}
-
-                {/* Computational Photography Drawer (ALL OFF by default) */}
-                {activeDrawer === 'comp' && (
-                  <div className="pointer-events-auto w-full max-w-md rounded-2xl bg-black/82 backdrop-blur-lg border border-white/15 p-3.5 space-y-2.5 text-xs text-[#f4f4f5]">
-                    <div className="flex items-center justify-between">
-                      <div>
-                        <span className="font-medium tracking-tight block">Computational Photo</span>
-                        <span className="text-[10px] text-[#8a8a93]">All turned off by default</span>
-                      </div>
-                      <div className="flex items-center gap-1">
-                        {hasAnyCompEnabled(compOptions) && (
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setCompOptions((prev) => ({
-                                ...DEFAULT_COMP_OPTIONS,
-                                burstCount: prev.burstCount,
-                              }))
-                            }
-                            className="px-2 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-[10px] font-medium text-[#e4e4e7]"
-                          >
-                            All off
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setActiveDrawer('none')}
-                          className="p-1.5 rounded-lg text-[#a1a1aa] hover:text-white hover:bg-white/10"
-                          aria-label="Close computational controls"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="space-y-1.5">
-                      {COMP_ITEMS.map((item) => {
-                        const on = compOptions[item.key];
-                        const isBurst = item.key === 'hdr' || item.key === 'denoise' || item.key === 'antiBlur';
-                        const desc =
-                          item.key === 'hdr'
-                            ? `${compOptions.burstCount}-exposure dynamic range fusion`
-                            : item.key === 'antiBlur'
-                              ? `${compOptions.burstCount}-frame burst, keeps sharpest shot`
-                              : item.key === 'denoise'
-                                ? `${compOptions.burstCount}-frame noise reduction + HQ NR`
-                                : item.desc;
-                        return (
-                          <button
-                            key={item.key}
-                            type="button"
-                            onClick={() => toggleComp(item.key)}
-                            aria-pressed={on}
-                            className={`w-full px-3 py-2 rounded-xl flex items-center justify-between gap-3 text-left transition-colors border ${
-                              on
-                                ? 'bg-[#e85d2a]/20 border-[#e85d2a]/60 text-white'
-                                : 'bg-white/[0.05] border-white/[0.08] text-[#d4d4d8] hover:bg-white/[0.1]'
-                            }`}
-                          >
-                            <div className="min-w-0">
-                              <span className="font-medium block">
-                                {item.label}
-                                {isBurst && (
-                                  <span className="ml-1.5 text-[9px] font-mono text-[#a1a1aa] uppercase">
-                                    {compOptions.burstCount}× Burst
-                                  </span>
-                                )}
-                              </span>
-                              <span className="text-[10px] text-[#a1a1aa] block truncate">
-                                {desc}
-                              </span>
-                            </div>
-                            <span
-                              className={`shrink-0 px-2 py-0.5 rounded-md font-mono text-[10px] font-semibold ${
-                                on ? 'bg-[#e85d2a] text-white' : 'bg-white/10 text-[#a1a1aa]'
-                              }`}
-                            >
-                              {on ? 'ON' : 'OFF'}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    {/* Burst Frame Count Selector */}
-                    <div className="pt-1.5 border-t border-white/10 space-y-1.5">
-                      <div className="flex items-center justify-between font-mono text-[11px]">
-                        <span className="text-[#a1a1aa]">Burst Frames (HDR / Denoise / Anti-Blur)</span>
-                        <span className="text-white tabular-nums">{compOptions.burstCount} shots</span>
-                      </div>
-                      <div className="grid grid-cols-4 gap-1.5">
-                        {BURST_COUNT_OPTIONS.map((count: BurstCount) => {
-                          const selected = compOptions.burstCount === count;
-                          return (
-                            <button
-                              key={count}
-                              type="button"
-                              aria-pressed={selected}
-                              onClick={() =>
-                                setCompOptions((prev) => ({ ...prev, burstCount: count }))
-                              }
-                              className={`py-1.5 rounded-lg font-mono text-xs font-semibold tabular-nums transition-colors ${
-                                selected
-                                  ? 'bg-[#e85d2a] text-white'
-                                  : 'bg-white/[0.08] text-[#d4d4d8] hover:bg-white/[0.15]'
-                              }`}
-                            >
-                              {count}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    <p className="text-[10px] text-[#8a8a93]">
-                      Only one burst mode (HDR, Denoise, or Anti-Blur) runs per shot, and bursts require JPG mode.
-                    </p>
-                  </div>
-                )}
-
-                {/* Final Mode Preset Selector & Background Processing Status */}
-                {captureMode === 'final' && (
-                  <div className="pointer-events-auto w-full max-w-md rounded-2xl bg-black/72 backdrop-blur-md border border-[#e85d2a]/35 px-2.5 py-2 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
-                      <span className="text-[#f6b73c] font-semibold uppercase tracking-wide">
-                        Auto-Apply Preset
-                      </span>
-                      <div className="flex items-center gap-2 min-w-0">
-                        {finalJobStatus.pending > 0 && (
-                          <span className="flex items-center gap-1 text-[#f4f4f5] tabular-nums">
-                            <Loader2 className="w-3 h-3 animate-spin text-[#e85d2a]" />
-                            {finalJobStatus.pending} processing
-                          </span>
-                        )}
-                        {finalJobStatus.pending === 0 && finalJobStatus.done > 0 && (
-                          <span className="flex items-center gap-1 text-emerald-300 tabular-nums">
-                            <Check className="w-3 h-3" />
-                            {finalJobStatus.done} saved
-                          </span>
-                        )}
-                        {hasDesktopNativeSave() && (
-                          <button
-                            type="button"
-                            onClick={onPickFinalOutputDir}
-                            title={
-                              finalOutputDir
-                                ? `Saving final photos to: ${finalOutputDir}`
-                                : 'Choose output folder for final photos'
-                            }
-                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#e4e4e7] max-w-[130px]"
-                          >
-                            <FolderOpen className="w-3 h-3 shrink-0 text-[#e85d2a]" />
-                            <span className="truncate">
-                              {finalOutputDir
-                                ? finalOutputDir.split(/[\\/]/).filter(Boolean).pop() || 'Folder'
-                                : 'Folder'}
-                            </span>
-                          </button>
-                        )}
-                      </div>
-                    </div>
-
-                    <HorizontalScroller
-                      showArrows
-                      arrowVariant="overlay"
-                      stepPx={160}
-                      ariaLabel="Final mode presets"
-                      scrollerClassName="flex items-center gap-1.5 pb-0.5"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => onChangeFinalPreset(null)}
-                        aria-pressed={finalPresetId === null}
-                        className={`shrink-0 px-2.5 py-1.5 rounded-xl text-[11px] font-medium whitespace-nowrap transition-colors ${
-                          finalPresetId === null
-                            ? 'bg-[#e85d2a] text-white'
-                            : 'bg-white/[0.08] text-[#e4e4e7] hover:bg-white/[0.16]'
-                        }`}
-                      >
-                        Film look only
-                      </button>
-                      {userPresets.map((preset) => {
-                        const activePreset = finalPresetId === preset.id;
-                        const maskCount = preset.recipe.masks?.length ?? 0;
-                        return (
-                          <button
-                            key={preset.id}
-                            type="button"
-                            onClick={() => onChangeFinalPreset(preset.id)}
-                            aria-pressed={activePreset}
-                            className={`shrink-0 px-2.5 py-1.5 rounded-xl text-[11px] font-medium whitespace-nowrap transition-colors ${
-                              activePreset
-                                ? 'bg-[#e85d2a] text-white'
-                                : 'bg-white/[0.08] text-[#e4e4e7] hover:bg-white/[0.16]'
-                            }`}
-                          >
-                            {preset.name}
-                            {maskCount > 0 ? ` · ${maskCount}m` : ''}
-                          </button>
-                        );
-                      })}
-                      <button
-                        type="button"
-                        onClick={onImportPresetFile}
-                        title="Load preset file from File Explorer"
-                        className="shrink-0 px-2.5 py-1.5 rounded-xl border border-dashed border-white/25 hover:border-[#e85d2a] text-[11px] font-medium text-[#e4e4e7] flex items-center gap-1 whitespace-nowrap"
-                      >
-                        <Upload className="w-3 h-3 text-[#e85d2a]" />
-                        Load
-                      </button>
-                    </HorizontalScroller>
-                  </div>
-                )}
-
-                {/* Compact Zoom Pill (- / 1.0x / +) for touch & Windows mouse users */}
-                <div className="pointer-events-auto inline-flex items-center gap-0.5 px-1 py-0.5 rounded-full bg-black/60 backdrop-blur-md border border-white/15">
-                  <button
-                    type="button"
-                    onClick={() => applyViewfinderZoom(vfZoomRef.current / 1.25)}
-                    disabled={vfZoom <= 1.01}
-                    aria-label="Zoom out camera"
-                    title="Zoom out (scroll down or pinch in)"
-                    className="w-7 h-7 rounded-full flex items-center justify-center text-[#e4e4e7] hover:bg-white/15 disabled:opacity-35 disabled:hover:bg-transparent transition-colors"
-                  >
-                    <Minus className="w-3.5 h-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={resetViewfinderZoom}
-                    aria-label="Reset camera zoom"
-                    title={vfZoom > 1.02 ? 'Reset zoom to 1.0×' : 'Pinch or scroll to zoom'}
-                    className={`min-w-[44px] h-7 px-1.5 rounded-full font-mono text-[11px] font-medium tabular-nums transition-colors ${
-                      vfZoom > 1.02 || vfPinching
-                        ? 'text-[#f6b73c] hover:bg-white/15'
-                        : 'text-[#d4d4d8] hover:bg-white/10'
-                    }`}
-                  >
-                    {vfZoom.toFixed(1)}×
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => applyViewfinderZoom(vfZoomRef.current * 1.25)}
-                    disabled={vfZoom >= (useNativeLive ? 7.99 : 4.99)}
-                    aria-label="Zoom in camera"
-                    title="Zoom in (scroll up or pinch out)"
-                    className="w-7 h-7 rounded-full flex items-center justify-center text-[#e4e4e7] hover:bg-white/15 disabled:opacity-35 disabled:hover:bg-transparent transition-colors"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-
-                {/* Compact Mode Switcher (Queue | Final) + Pro Strip (Manual, Comp) */}
-                <div className="pointer-events-auto inline-flex items-center gap-1.5 flex-wrap justify-center">
-                  <div
-                    className="inline-flex items-center gap-0.5 p-1 rounded-2xl bg-black/65 backdrop-blur-md border border-white/15"
-                    role="group"
-                    aria-label="Camera capture mode"
-                  >
+                {/* Transient zoom indicator — appears ONLY while zoomed in or actively pinching */}
+                {(vfZoom > 1.02 || vfPinching) && (
+                  <div className="pointer-events-auto inline-flex items-center gap-0.5 px-1 py-0.5 rounded-full bg-black/65 backdrop-blur-md border border-white/15">
                     <button
                       type="button"
-                      onClick={() => onChangeCaptureMode('queue')}
-                      aria-pressed={captureMode === 'queue'}
-                      title="Queue to Editor: snap photos into your editing queue"
-                      className={`min-h-[34px] px-3 rounded-xl font-mono text-[11px] font-medium transition-colors whitespace-nowrap ${
-                        captureMode === 'queue'
-                          ? 'bg-white text-[#09090b]'
-                          : 'text-[#d4d4d8] hover:bg-white/[0.12]'
-                      }`}
+                      onClick={() => applyViewfinderZoom(vfZoomRef.current / 1.25)}
+                      disabled={vfZoom <= 1.01}
+                      aria-label="Zoom out camera"
+                      className="w-8 h-8 rounded-full flex items-center justify-center text-[#e4e4e7] hover:bg-white/15 disabled:opacity-35 transition-colors"
                     >
-                      Queue
+                      <Minus className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="button"
-                      onClick={() => onChangeCaptureMode('final')}
-                      aria-pressed={captureMode === 'final'}
-                      title="Final Mode: apply selected preset and save automatically in background"
-                      className={`min-h-[34px] px-3 rounded-xl font-mono text-[11px] font-medium transition-colors whitespace-nowrap ${
-                        captureMode === 'final'
-                          ? 'bg-[#e85d2a] text-white'
-                          : 'text-[#d4d4d8] hover:bg-white/[0.12]'
-                      }`}
+                      onClick={resetViewfinderZoom}
+                      aria-label="Reset camera zoom"
+                      title="Reset zoom to 1.0×"
+                      className="min-w-[46px] h-8 px-1.5 rounded-full font-mono text-[11px] font-medium text-[#f6b73c] hover:bg-white/15 tabular-nums transition-colors"
                     >
-                      Final
+                      {vfZoom.toFixed(1)}×
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => applyViewfinderZoom(vfZoomRef.current * 1.25)}
+                      disabled={vfZoom >= (useNativeLive ? 7.99 : 4.99)}
+                      aria-label="Zoom in camera"
+                      className="w-8 h-8 rounded-full flex items-center justify-center text-[#e4e4e7] hover:bg-white/15 disabled:opacity-35 transition-colors"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
                     </button>
                   </div>
+                )}
 
-                  <div className="inline-flex items-center gap-1 p-1 rounded-2xl bg-black/65 backdrop-blur-md border border-white/15">
-                  <button
-                    type="button"
-                    onClick={() => toggleDrawer('manual')}
-                    aria-pressed={activeDrawer === 'manual'}
-                    className={`min-h-[34px] px-3 rounded-xl font-mono text-[11px] font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-                      activeDrawer === 'manual' || manualSettings.mode === 'manual'
-                        ? 'bg-[#e85d2a] text-white'
-                        : 'text-[#e4e4e7] hover:bg-white/[0.12]'
-                    }`}
-                  >
-                    <span>{manualSettings.mode === 'manual' ? 'M' : 'Auto'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => toggleDrawer('comp')}
-                    aria-pressed={activeDrawer === 'comp'}
-                    className={`min-h-[34px] px-3 rounded-xl font-mono text-[11px] font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-                      activeDrawer === 'comp'
-                        ? 'bg-[#e85d2a] text-white'
-                        : countCompEnabled(compOptions) > 0
-                          ? 'bg-white/[0.16] text-[#f6b73c]'
-                          : 'text-[#e4e4e7] hover:bg-white/[0.12]'
-                    }`}
-                  >
-                    <Sparkles className="w-3.5 h-3.5" />
-                    <span>Comp</span>
-                    {countCompEnabled(compOptions) > 0 && (
-                      <span className="px-1.5 py-0.2 rounded bg-[#e85d2a] text-white text-[10px] leading-tight tabular-nums">
-                        {countCompEnabled(compOptions)}
-                      </span>
-                    )}
-                  </button>
-                  </div>
-                </div>
-
-                {/* Focal Length Sensor Selector (mm) */}
+                {/* Focal Length Sensor Selector (mm) — the ONLY persistent viewfinder control */}
                 {visibleLenses.length > 0 && (
                   <HorizontalScroller
                     showArrows
                     arrowVariant="overlay"
                     stepPx={160}
                     ariaLabel="Camera focal length selector"
-                    className="pointer-events-auto max-w-full rounded-2xl bg-black/65 backdrop-blur-md border border-white/15"
-                    scrollerClassName="inline-flex items-center gap-1 p-1"
+                    className="pointer-events-auto max-w-full rounded-full bg-black/55 backdrop-blur-md border border-white/15"
+                    scrollerClassName="inline-flex items-center gap-0.5 p-1"
                   >
                     {visibleLenses.map((lens) => {
                       const isActive =
@@ -3120,10 +3258,10 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                           onClick={() => handleSelectLens(lens)}
                           aria-pressed={isActive}
                           title={lens.rawLabel}
-                          className={`min-h-[38px] min-w-[54px] px-2.5 rounded-xl font-mono text-xs font-medium tabular-nums transition-colors whitespace-nowrap ${
+                          className={`min-h-[38px] min-w-[54px] px-3 rounded-full font-mono text-xs font-medium tabular-nums transition-colors whitespace-nowrap ${
                             isActive
-                              ? 'bg-[#e85d2a] text-white'
-                              : 'text-[#e4e4e7] hover:bg-white/[0.12]'
+                              ? 'bg-white text-[#09090b]'
+                              : 'text-[#e4e4e7] hover:bg-white/[0.14]'
                           }`}
                         >
                           {lens.mmLabel}
@@ -3254,13 +3392,21 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           </button>
         )}
 
-        {/* Center: Mechanical Shutter Button */}
+        {/* Center: Mechanical Shutter Button (subtle accent ring in Final mode) */}
         <button
           type="button"
           onClick={handleShutterPress}
           disabled={!ready || Boolean(error) || isCapturing}
-          aria-label={countdown !== null ? 'Cancel timer' : 'Take photo'}
-          className="w-[74px] h-[74px] rounded-full border-[3.5px] border-[#f4f4f5] p-1 flex items-center justify-center active:scale-95 transition-transform disabled:opacity-35 shrink-0"
+          aria-label={
+            countdown !== null
+              ? 'Cancel timer'
+              : captureMode === 'final'
+                ? 'Take photo (auto-saves with preset)'
+                : 'Take photo (adds to editor queue)'
+          }
+          className={`w-[76px] h-[76px] rounded-full border-[3.5px] p-1 flex items-center justify-center active:scale-95 transition-transform disabled:opacity-35 shrink-0 ${
+            captureMode === 'final' ? 'border-[#e85d2a]' : 'border-[#f4f4f5]'
+          }`}
         >
           <span
             className={`w-full h-full rounded-full block transition-colors ${
@@ -3268,7 +3414,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 ? 'bg-[#e85d2a] animate-pulse'
                 : countdown !== null
                   ? 'bg-[#e85d2a]'
-                  : 'bg-[#f4f4f5]'
+                  : captureMode === 'final'
+                    ? 'bg-[#f4f4f5] ring-2 ring-[#e85d2a]/40'
+                    : 'bg-[#f4f4f5]'
             }`}
           />
         </button>
