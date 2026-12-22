@@ -7,7 +7,18 @@ export interface FilmsimNativeBridge {
   isDesktop: boolean;
   platform: string;
   maxEdgePx?: number;
-  saveFile?: (filename: string, data: Uint8Array, mimeType?: string) => Promise<{ saved: boolean; path?: string }>;
+  saveFile?: (
+    filename: string,
+    data: Uint8Array,
+    mimeType?: string,
+  ) => Promise<{ saved: boolean; cancelled?: boolean; path?: string; filename?: string; error?: string }>;
+  chooseSaveDir?: () => Promise<string | null>;
+  saveFileToDir?: (
+    dir: string,
+    filename: string,
+    data: Uint8Array,
+    mimeType?: string,
+  ) => Promise<{ saved: boolean; path?: string; filename?: string; error?: string }>;
   openFiles?: () => Promise<Array<{ name: string; data: Uint8Array; mimeType: string }>>;
 }
 

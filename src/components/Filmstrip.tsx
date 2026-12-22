@@ -1,6 +1,7 @@
 import React from 'react';
 import { Plus, Trash2, X } from 'lucide-react';
 import { PhotoItem, PhotoStatus } from '../engine/types';
+import { HorizontalScroller } from './HorizontalScroller';
 
 interface FilmstripProps {
   photos: PhotoItem[];
@@ -49,7 +50,14 @@ export const Filmstrip: React.FC<FilmstripProps> = ({
         <Plus className="w-5 h-5" />
       </button>
 
-      <div className="flex-1 min-w-0 flex items-center gap-2 overflow-x-auto no-scrollbar py-1.5">
+      <HorizontalScroller
+        showArrows
+        showScrollbar
+        stepPx={220}
+        ariaLabel="Loaded photos"
+        className="flex-1 min-w-0"
+        scrollerClassName="flex items-center gap-2 py-1.5"
+      >
         {photos.map((photo, idx) => {
           const isActive = photo.id === activeId;
           const badge = statusLabel(photo.status);
@@ -107,7 +115,7 @@ export const Filmstrip: React.FC<FilmstripProps> = ({
             </div>
           );
         })}
-      </div>
+      </HorizontalScroller>
 
       <div className="shrink-0 flex items-center gap-1.5 pl-1 border-l border-white/[0.08]">
         <span className="font-mono text-[11px] text-[#8a8a93] tabular-nums hidden sm:inline px-1">

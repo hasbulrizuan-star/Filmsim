@@ -1,7 +1,9 @@
 {
-  "name": "react-example",
+  "name": "filmsim-pocket",
   "private": true,
-  "version": "0.0.0",
+  "version": "1.0.0",
+  "description": "Camera-first film simulation studio with linear-light WebGL shaders, RAW support, and batch export.",
+  "main": "electron/main.cjs",
   "type": "module",
   "scripts": {
     "dev": "vite --port=3000 --host=0.0.0.0",

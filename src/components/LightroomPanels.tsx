@@ -9,9 +9,11 @@ import {
   FlipHorizontal2,
   FlipVertical2,
   Images,
+  LayoutGrid,
   Pipette,
   RotateCcw,
   RotateCw,
+  Rows3,
   Share2,
   Trash2,
   X,
@@ -35,6 +37,7 @@ import {
 import { warmthToKelvin, WB_PRESETS } from '../engine/whiteBalance';
 import { ColorWheel } from './ColorWheel';
 import { DarkroomSlider } from './DarkroomSlider';
+import { HorizontalScroller } from './HorizontalScroller';
 import { ToneCurveEditor } from './ToneCurveEditor';
 
 const TEMP_GRADIENT =
@@ -84,6 +87,7 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
 }) => {
   const [creating, setCreating] = useState(false);
   const [presetName, setPresetName] = useState('');
+  const [gridView, setGridView] = useState(false);
   const activeLut = luts.find((l) => l.id === photo.recipe.lutId) ?? null;
 
   const submitPreset = (e: React.FormEvent) => {
@@ -94,59 +98,105 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
     setCreating(false);
   };
 
+  const profileButtons = (
+    <>
+      {FILM_PROFILES.map((profile) => {
+        const active = photo.recipe.profileId === profile.id;
+        return (
+          <button
+            key={profile.id}
+            type="button"
+            onClick={() => onSelectProfile(profile.id)}
+            aria-pressed={active}
+            className={`shrink-0 min-h-[54px] px-3 py-2 rounded-xl border text-left flex flex-col justify-between gap-1.5 transition-colors whitespace-nowrap ${
+              active
+                ? 'bg-[#1c1c1f] border-[#e85d2a] text-[#f4f4f5]'
+                : 'bg-[#111113] border-white/[0.08] text-[#a1a1aa] hover:border-white/20 hover:text-[#f4f4f5]'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-3 w-full">
+              <span
+                className="w-5 h-1.5 rounded-sm block"
+                style={{
+                  background: `linear-gradient(90deg, ${profile.swatch[0]} 0%, ${profile.swatch[1]} 100%)`,
+                }}
+              />
+              <span className="font-mono text-[10px] text-[#8a8a93] tabular-nums">
+                {profile.iso}
+              </span>
+            </div>
+            <span className="text-[12px] font-medium leading-none truncate">
+              {profile.shortName}
+            </span>
+          </button>
+        );
+      })}
+
+      <button
+        type="button"
+        onClick={onImportLut}
+        className="shrink-0 min-h-[54px] px-3.5 py-2 rounded-xl border border-dashed border-white/20 hover:border-[#e85d2a] text-[#d4d4d8] hover:text-white flex flex-col items-center justify-center gap-1 transition-colors whitespace-nowrap"
+      >
+        <FilePlus2 className="w-4 h-4 text-[#e85d2a]" />
+        <span className="text-[11px] font-medium leading-none">.cube LUT</span>
+      </button>
+
+      <button
+        type="button"
+        onClick={() => setCreating((v) => !v)}
+        className="shrink-0 min-h-[54px] px-3.5 py-2 rounded-xl border border-dashed border-white/20 hover:border-[#e85d2a] text-[#d4d4d8] hover:text-white flex flex-col items-center justify-center gap-1 transition-colors whitespace-nowrap"
+      >
+        <BookmarkPlus className="w-4 h-4 text-[#e85d2a]" />
+        <span className="text-[11px] font-medium leading-none">Save preset</span>
+      </button>
+    </>
+  );
+
   return (
     <div className="space-y-3.5">
-      {/* Film stocks */}
-      <div className="flex items-stretch gap-2 overflow-x-auto no-scrollbar pb-1 -mx-1 px-1">
-        {FILM_PROFILES.map((profile) => {
-          const active = photo.recipe.profileId === profile.id;
-          return (
-            <button
-              key={profile.id}
-              type="button"
-              onClick={() => onSelectProfile(profile.id)}
-              aria-pressed={active}
-              className={`shrink-0 min-h-[54px] px-3 py-2 rounded-xl border text-left flex flex-col justify-between gap-1.5 transition-colors whitespace-nowrap ${
-                active
-                  ? 'bg-[#1c1c1f] border-[#e85d2a] text-[#f4f4f5]'
-                  : 'bg-[#111113] border-white/[0.08] text-[#a1a1aa] hover:border-white/20 hover:text-[#f4f4f5]'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-3 w-full">
-                <span
-                  className="w-5 h-1.5 rounded-sm block"
-                  style={{
-                    background: `linear-gradient(90deg, ${profile.swatch[0]} 0%, ${profile.swatch[1]} 100%)`,
-                  }}
-                />
-                <span className="font-mono text-[10px] text-[#8a8a93] tabular-nums">
-                  {profile.iso}
-                </span>
-              </div>
-              <span className="text-[12px] font-medium leading-none">
-                {profile.shortName}
-              </span>
-            </button>
-          );
-        })}
+      {/* Film stocks header with Row / Grid view switch for easy Windows browsing */}
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] font-medium text-[#8a8a93]">
+            Filters &amp; film stocks
+          </span>
+          <button
+            type="button"
+            onClick={() => setGridView((v) => !v)}
+            aria-pressed={gridView}
+            title={gridView ? 'Switch to horizontal scroll row' : 'Show all filters in a grid'}
+            className="min-h-[26px] px-2 rounded-md bg-[#111113] hover:bg-[#1c1c1f] border border-white/[0.08] text-[10px] font-medium text-[#a1a1aa] hover:text-[#f4f4f5] flex items-center gap-1 transition-colors"
+          >
+            {gridView ? (
+              <>
+                <Rows3 className="w-3 h-3" />
+                Row
+              </>
+            ) : (
+              <>
+                <LayoutGrid className="w-3 h-3" />
+                Grid
+              </>
+            )}
+          </button>
+        </div>
 
-        <button
-          type="button"
-          onClick={onImportLut}
-          className="shrink-0 min-h-[54px] px-3.5 py-2 rounded-xl border border-dashed border-white/20 hover:border-[#e85d2a] text-[#d4d4d8] hover:text-white flex flex-col items-center justify-center gap-1 transition-colors whitespace-nowrap"
-        >
-          <FilePlus2 className="w-4 h-4 text-[#e85d2a]" />
-          <span className="text-[11px] font-medium leading-none">.cube LUT</span>
-        </button>
-
-        <button
-          type="button"
-          onClick={() => setCreating((v) => !v)}
-          className="shrink-0 min-h-[54px] px-3.5 py-2 rounded-xl border border-dashed border-white/20 hover:border-[#e85d2a] text-[#d4d4d8] hover:text-white flex flex-col items-center justify-center gap-1 transition-colors whitespace-nowrap"
-        >
-          <BookmarkPlus className="w-4 h-4 text-[#e85d2a]" />
-          <span className="text-[11px] font-medium leading-none">Save preset</span>
-        </button>
+        {gridView ? (
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-2 gap-1.5">
+            {profileButtons}
+          </div>
+        ) : (
+          <HorizontalScroller
+            showArrows
+            showScrollbar
+            stepPx={220}
+            ariaLabel="Film stocks and filters"
+            className="-mx-1"
+            scrollerClassName="flex items-stretch gap-2 pb-1.5 px-1"
+          >
+            {profileButtons}
+          </HorizontalScroller>
+        )}
       </div>
 
       {/* Inline save custom preset form */}
@@ -183,7 +233,13 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
       {userPresets.length > 0 && (
         <div className="space-y-1.5">
           <p className="text-[11px] font-medium text-[#8a8a93]">Saved presets</p>
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+          <HorizontalScroller
+            showArrows
+            showScrollbar
+            stepPx={180}
+            ariaLabel="Saved presets"
+            scrollerClassName="flex items-center gap-1.5 pb-1"
+          >
             {userPresets.map((preset) => (
               <div
                 key={preset.id}
@@ -206,7 +262,7 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
                 </button>
               </div>
             ))}
-          </div>
+          </HorizontalScroller>
         </div>
       )}
 
@@ -575,7 +631,12 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+          <HorizontalScroller
+            showArrows
+            stepPx={160}
+            ariaLabel="White balance presets"
+            scrollerClassName="flex items-center gap-1.5 pb-0.5"
+          >
             {WB_PRESETS.map((preset) => {
               const active =
                 Math.abs(adjustments.warmth - preset.warmth) <= 1 &&
@@ -595,7 +656,7 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
                 </button>
               );
             })}
-          </div>
+          </HorizontalScroller>
 
           <DarkroomSlider
             id={`${prefix}-warmth`}
@@ -657,7 +718,12 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
 
       {sub === 'mix' && (
         <div className="space-y-2.5">
-          <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-1">
+          <HorizontalScroller
+            showArrows
+            stepPx={160}
+            ariaLabel="Color mix channels"
+            scrollerClassName="flex items-center gap-1.5 pb-1"
+          >
             {HSL_CHANNELS.map((c) => {
               const active = hslChannel === c.id;
               return (
@@ -678,7 +744,7 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
                 </button>
               );
             })}
-          </div>
+          </HorizontalScroller>
           <p className="text-xs font-medium text-[#e4e4e7]">{chMeta.label} channel</p>
           <DarkroomSlider
             id={`${prefix}-hsl-h`}
@@ -980,7 +1046,12 @@ export const CropPanel: React.FC<CropPanelProps> = ({
 
   return (
     <div className="space-y-3">
-      <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+      <HorizontalScroller
+        showArrows
+        stepPx={160}
+        ariaLabel="Crop aspect ratios"
+        scrollerClassName="flex items-center gap-1.5 pb-0.5"
+      >
         {ASPECT_RATIO_OPTIONS.map((opt) => (
           <button
             key={opt.id}
@@ -996,7 +1067,7 @@ export const CropPanel: React.FC<CropPanelProps> = ({
             {opt.label}
           </button>
         ))}
-      </div>
+      </HorizontalScroller>
 
       <DarkroomSlider
         id={`${prefix}-straighten`}

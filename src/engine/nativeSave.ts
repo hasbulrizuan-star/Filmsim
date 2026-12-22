@@ -15,7 +15,9 @@ declare global {
 
 export interface SaveBlobResult {
   saved: boolean;
-  /** Human-readable folder path on Android (e.g. "DCIM/FilmSim") */
+  /** True when the user cancelled the native OS Save dialog */
+  cancelled?: boolean;
+  /** Human-readable folder path (e.g. "DCIM/FilmSim" or chosen Windows folder) */
   folder?: string;
   /** Final saved filename (may be sanitized) */
   filename: string;
@@ -50,6 +52,52 @@ function browserDownload(blob: Blob, filename: string): void {
  */
 export function hasAndroidNativeSave(): boolean {
   return typeof window !== 'undefined' && Boolean(window.AndroidFilmSim);
+}
+
+/**
+ * Checks whether the Electron Windows/desktop native save & folder-picker bridge is active.
+ */
+export function hasDesktopNativeSave(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    Boolean(window.filmsimNative?.isDesktop && window.filmsimNative?.saveFile)
+  );
+}
+
+export async function chooseDesktopSaveDir(): Promise<string | null> {
+  const picker = typeof window !== 'undefined' ? window.filmsimNative?.chooseSaveDir : undefined;
+  if (!picker) return null;
+  return picker();
+}
+
+export async function saveBlobToDesktopDir(
+  dir: string,
+  blob: Blob,
+  filename: string,
+  onProgress?: (percent: number) => void,
+): Promise<SaveBlobResult> {
+  const writer = typeof window !== 'undefined' ? window.filmsimNative?.saveFileToDir : undefined;
+  if (!writer) {
+    return { saved: false, filename, error: 'Desktop folder writer unavailable.' };
+  }
+  const mimeType = blob.type || (filename.toLowerCase().endsWith('.png') ? 'image/png' : 'image/jpeg');
+  try {
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    const res = await writer(dir, filename, buf, mimeType);
+    onProgress?.(100);
+    return {
+      saved: res.saved,
+      filename: res.filename || filename,
+      folder: res.path || dir,
+      error: res.error,
+    };
+  } catch (err) {
+    return {
+      saved: false,
+      filename,
+      error: err instanceof Error ? err.message : 'Failed to write file.',
+    };
+  }
 }
 
 /**
@@ -142,16 +190,28 @@ export async function saveBlobWithProgress(
     }
   }
 
-  // 2. Other native bridge fallback (if present)
+  // 2. Desktop native bridge (Electron Windows 11 Save dialog)
   const nativeSave = typeof window !== 'undefined' ? window.filmsimNative?.saveFile : undefined;
   if (nativeSave) {
     try {
       const buf = new Uint8Array(await blob.arrayBuffer());
       const res = await nativeSave(filename, buf, mimeType);
+      if (res.cancelled) {
+        return { saved: false, cancelled: true, filename };
+      }
       onProgress?.(100);
-      return { saved: res.saved, filename, folder: res.path };
-    } catch {
-      // Fall back to browser download
+      return {
+        saved: res.saved,
+        filename: res.filename || filename,
+        folder: res.path,
+        error: res.error,
+      };
+    } catch (err) {
+      return {
+        saved: false,
+        filename,
+        error: err instanceof Error ? err.message : 'Could not save file.',
+      };
     }
   }
 

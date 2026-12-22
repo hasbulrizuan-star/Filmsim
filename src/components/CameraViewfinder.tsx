@@ -58,6 +58,7 @@ import {
 import { FILM_PROFILES } from '../engine/profiles';
 import { loadCameraSettings, saveCameraSettings } from '../engine/settings';
 import { FilmProfileId, PhotoItem } from '../engine/types';
+import { HorizontalScroller } from './HorizontalScroller';
 
 interface CameraViewfinderProps {
   active: boolean;
@@ -2320,7 +2321,15 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
               >
                 {/* Live Film Stock Tray */}
                 {showFilmTray && (
-                  <div className="pointer-events-auto flex items-center gap-1.5 p-1.5 rounded-2xl bg-black/80 backdrop-blur-md border border-white/15 max-w-full overflow-x-auto no-scrollbar">
+                  <HorizontalScroller
+                    showArrows
+                    showScrollbar
+                    arrowVariant="overlay"
+                    stepPx={200}
+                    ariaLabel="Live film looks"
+                    className="pointer-events-auto max-w-full rounded-2xl bg-black/80 backdrop-blur-md border border-white/15"
+                    scrollerClassName="flex items-center gap-1.5 p-1.5"
+                  >
                     {FILM_PROFILES.map((p) => {
                       const isActive = p.id === selectedProfileId;
                       return (
@@ -2344,7 +2353,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                         </button>
                       );
                     })}
-                  </div>
+                  </HorizontalScroller>
                 )}
 
                 {/* Manual Camera Controls Drawer */}
@@ -2823,7 +2832,14 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
 
                 {/* Focal Length Sensor Selector (mm) */}
                 {visibleLenses.length > 0 && (
-                  <div className="pointer-events-auto inline-flex items-center gap-1 p-1 rounded-2xl bg-black/65 backdrop-blur-md border border-white/15 max-w-full overflow-x-auto no-scrollbar">
+                  <HorizontalScroller
+                    showArrows
+                    arrowVariant="overlay"
+                    stepPx={160}
+                    ariaLabel="Camera focal length selector"
+                    className="pointer-events-auto max-w-full rounded-2xl bg-black/65 backdrop-blur-md border border-white/15"
+                    scrollerClassName="inline-flex items-center gap-1 p-1"
+                  >
                     {visibleLenses.map((lens) => {
                       const isActive =
                         activeLensId === lens.id ||
@@ -2845,7 +2861,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                         </button>
                       );
                     })}
-                  </div>
+                  </HorizontalScroller>
                 )}
               </div>
             )}

@@ -31,6 +31,7 @@ import { CropOverlay } from './components/CropOverlay';
 import { ExportModal } from './components/ExportModal';
 import { Filmstrip } from './components/Filmstrip';
 import { HistogramView } from './components/HistogramView';
+import { HorizontalScroller } from './components/HorizontalScroller';
 import {
   ColorPanel,
   CropPanel,
@@ -46,7 +47,13 @@ import { ToastStack } from './components/ToastStack';
 import { computeAutoEdit } from './engine/autoEdit';
 import { buildCroppedCanvas, getRotatedDimensions } from './engine/cropGeometry';
 import { parseCubeLut } from './engine/cubeLut';
-import { hasAndroidNativeSave, saveBlobWithProgress } from './engine/nativeSave';
+import {
+  chooseDesktopSaveDir,
+  hasAndroidNativeSave,
+  hasDesktopNativeSave,
+  saveBlobToDesktopDir,
+  saveBlobWithProgress,
+} from './engine/nativeSave';
 import {
   createUserPresetFromRecipe,
   loadUserPresets,
@@ -1242,6 +1249,7 @@ export function App() {
         setActivity({ active: true, title: saveTargetLabel, detail: filename, percent: pct });
       });
       if (!saveRes.saved) {
+        if (saveRes.cancelled) return;
         pushToast(saveRes.error || 'Could not save photo.', 'error');
         return;
       }
@@ -1287,6 +1295,8 @@ export function App() {
             saveRes.folder ? `Saved to ${saveRes.folder}/${saveRes.filename}` : 'Saved photo.',
             'success',
           );
+        } else if (!saveRes.cancelled) {
+          pushToast(saveRes.error || 'Could not save photo.', 'error');
         }
       }
     } catch (err) {
@@ -1301,6 +1311,11 @@ export function App() {
 
   const handleExportBatch = async () => {
     if (photos.length === 0 || exportProgress.active) return;
+    let desktopDir: string | null = null;
+    if (hasDesktopNativeSave()) {
+      desktopDir = await chooseDesktopSaveDir();
+      if (!desktopDir) return;
+    }
     const queue = [...photos];
     cancelBatchRef.current = false;
     setExportProgress({
@@ -1353,19 +1368,34 @@ export function App() {
         }
         usedNames.add(name);
 
-        const saveRes = await saveBlobWithProgress(blob, name, (pct) => {
-          setExportProgress((p) => ({
-            ...p,
-            stage: 'saving',
-            currentName: name,
-            percent: Math.round(basePct + slicePct * (0.5 + (pct / 100) * 0.5)),
-          }));
-        });
-        if (!saveRes.saved) throw new Error(saveRes.error || 'Could not save image.');
+        const saveRes = desktopDir
+          ? await saveBlobToDesktopDir(desktopDir, blob, name, (pct) => {
+              setExportProgress((p) => ({
+                ...p,
+                stage: 'saving',
+                currentName: name,
+                percent: Math.round(basePct + slicePct * (0.5 + (pct / 100) * 0.5)),
+              }));
+            })
+          : await saveBlobWithProgress(blob, name, (pct) => {
+              setExportProgress((p) => ({
+                ...p,
+                stage: 'saving',
+                currentName: name,
+                percent: Math.round(basePct + slicePct * (0.5 + (pct / 100) * 0.5)),
+              }));
+            });
+        if (!saveRes.saved) {
+          if (saveRes.cancelled) {
+            cancelBatchRef.current = true;
+            break;
+          }
+          throw new Error(saveRes.error || 'Could not save image.');
+        }
         if (saveRes.folder) savedFolder = saveRes.folder;
         succeeded++;
         setPhotos((prev) => prev.map((p) => (p.id === item.id ? { ...p, status: 'done' } : p)));
-        if (!hasAndroidNativeSave() && i < queue.length - 1) {
+        if (!hasAndroidNativeSave() && !desktopDir && i < queue.length - 1) {
           await new Promise((r) => setTimeout(r, 120));
         }
       } catch (err) {
@@ -1924,30 +1954,34 @@ export function App() {
                 {renderActiveToolPanel('m')}
               </div>
 
-              <nav
-                className="flex items-center overflow-x-auto no-scrollbar border-t border-white/[0.08] bg-[#101012] px-1"
-                aria-label="Editing tools"
-              >
-                {EDITOR_TOOLS.map(({ id, label, icon: Icon }) => {
-                  const active = activeTool === id;
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => {
-                        setActiveTool(id);
-                        if (id !== 'color') setWbPickMode(false);
-                      }}
-                      aria-current={active ? 'page' : undefined}
-                      className={`shrink-0 min-w-[60px] h-14 flex flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors whitespace-nowrap ${
-                        active ? 'text-[#e85d2a]' : 'text-[#8a8a93]'
-                      }`}
-                    >
-                      <Icon className="w-[18px] h-[18px]" />
-                      <span>{label}</span>
-                    </button>
-                  );
-                })}
+              <nav className="border-t border-white/[0.08] bg-[#101012]" aria-label="Editing tools">
+                <HorizontalScroller
+                  showArrows
+                  stepPx={180}
+                  ariaLabel="Editing tools"
+                  scrollerClassName="flex items-center px-1"
+                >
+                  {EDITOR_TOOLS.map(({ id, label, icon: Icon }) => {
+                    const active = activeTool === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => {
+                          setActiveTool(id);
+                          if (id !== 'color') setWbPickMode(false);
+                        }}
+                        aria-current={active ? 'page' : undefined}
+                        className={`shrink-0 min-w-[60px] h-14 flex flex-col items-center justify-center gap-1 text-[10px] font-medium transition-colors whitespace-nowrap ${
+                          active ? 'text-[#e85d2a]' : 'text-[#8a8a93]'
+                        }`}
+                      >
+                        <Icon className="w-[18px] h-[18px]" />
+                        <span>{label}</span>
+                      </button>
+                    );
+                  })}
+                </HorizontalScroller>
               </nav>
             </section>
           </div>

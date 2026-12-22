@@ -46,6 +46,37 @@
   scrollbar-width: none;
 }
 
+/* Sleek darkroom scrollbar shown on desktop / Windows 11 mouse devices */
+.desktop-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.desktop-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .desktop-scrollbar {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(255, 255, 255, 0.24) transparent;
+    -ms-overflow-style: auto;
+  }
+  .desktop-scrollbar::-webkit-scrollbar {
+    display: block;
+    height: 6px;
+    width: 6px;
+  }
+  .desktop-scrollbar::-webkit-scrollbar-track {
+    background: transparent;
+  }
+  .desktop-scrollbar::-webkit-scrollbar-thumb {
+    background-color: rgba(255, 255, 255, 0.22);
+    border-radius: 999px;
+  }
+  .desktop-scrollbar::-webkit-scrollbar-thumb:hover {
+    background-color: rgba(232, 93, 42, 0.85);
+  }
+}
+
 .pb-safe {
   padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
 }
