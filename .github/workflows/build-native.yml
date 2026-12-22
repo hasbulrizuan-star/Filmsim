@@ -97,6 +97,7 @@ jobs:
               import android.content.pm.PackageManager;
               import android.graphics.Bitmap;
               import android.graphics.BitmapFactory;
+              import android.graphics.BitmapRegionDecoder;
               import android.graphics.Color;
               import android.graphics.ColorMatrix;
               import android.graphics.ColorMatrixColorFilter;
@@ -106,6 +107,7 @@ jobs:
               import android.graphics.Rect;
               import android.graphics.RectF;
               import android.graphics.SurfaceTexture;
+              import android.graphics.YuvImage;
               import android.hardware.Sensor;
               import android.hardware.SensorEvent;
               import android.hardware.SensorEventListener;
@@ -871,271 +873,868 @@ jobs:
                       return ExifInterface.ORIENTATION_NORMAL;
                   }
 
-                  private Bitmap decodeAndOrient(byte[] bytes, int maxEdge) {
+                  private int readExifOrientation(byte[] bytes) {
+                      try {
+                          ExifInterface exif = new ExifInterface(new ByteArrayInputStream(bytes));
+                          return exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
+                      } catch (Exception ignored) {
+                          return ExifInterface.ORIENTATION_NORMAL;
+                      }
+                  }
+
+                  private int rotationDegreesFromExif(int ori) {
+                      if (ori == ExifInterface.ORIENTATION_ROTATE_90 || ori == ExifInterface.ORIENTATION_TRANSPOSE) return 90;
+                      if (ori == ExifInterface.ORIENTATION_ROTATE_180) return 180;
+                      if (ori == ExifInterface.ORIENTATION_ROTATE_270 || ori == ExifInterface.ORIENTATION_TRANSVERSE) return 270;
+                      return 0;
+                  }
+
+                  private byte[] copyExifTags(byte[] srcJpeg, byte[] dstJpeg, int orientationTag) {
+                      File tmpFile = null;
+                      try {
+                          ExifInterface src = new ExifInterface(new ByteArrayInputStream(srcJpeg));
+                          tmpFile = File.createTempFile("filmsim_exif_", ".jpg", getCacheDir());
+                          FileOutputStream fos = new FileOutputStream(tmpFile);
+                          fos.write(dstJpeg);
+                          fos.flush();
+                          fos.close();
+
+                          ExifInterface dst = new ExifInterface(tmpFile.getAbsolutePath());
+                          String[] tags = new String[] {
+                              ExifInterface.TAG_MAKE,
+                              ExifInterface.TAG_MODEL,
+                              ExifInterface.TAG_DATETIME,
+                              ExifInterface.TAG_DATETIME_ORIGINAL,
+                              ExifInterface.TAG_EXPOSURE_TIME,
+                              ExifInterface.TAG_F_NUMBER,
+                              ExifInterface.TAG_ISO_SPEED_RATINGS,
+                              ExifInterface.TAG_FOCAL_LENGTH,
+                              ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
+                              ExifInterface.TAG_WHITE_BALANCE,
+                              ExifInterface.TAG_FLASH,
+                              ExifInterface.TAG_APERTURE_VALUE,
+                              ExifInterface.TAG_SHUTTER_SPEED_VALUE,
+                              ExifInterface.TAG_EXPOSURE_BIAS_VALUE
+                          };
+                          for (String tag : tags) {
+                              String val = src.getAttribute(tag);
+                              if (val != null) dst.setAttribute(tag, val);
+                          }
+                          dst.setAttribute(ExifInterface.TAG_ORIENTATION, String.valueOf(orientationTag));
+                          dst.saveAttributes();
+
+                          byte[] outBytes = new byte[(int) tmpFile.length()];
+                          java.io.FileInputStream fis = new java.io.FileInputStream(tmpFile);
+                          int read = 0;
+                          while (read < outBytes.length) {
+                              int r = fis.read(outBytes, read, outBytes.length - read);
+                              if (r <= 0) break;
+                              read += r;
+                          }
+                          fis.close();
+                          return read == outBytes.length ? outBytes : dstJpeg;
+                      } catch (Exception ignored) {
+                          return dstJpeg;
+                      } finally {
+                          if (tmpFile != null) {
+                              try { tmpFile.delete(); } catch (Exception ignored) {}
+                          }
+                      }
+                  }
+
+                  private static class FrameProxy {
+                      int w;
+                      int h;
+                      float[] luma;
+                      float mean;
+                      float std;
+                      double sharpness;
+                      float noiseSigma;
+                  }
+
+                  private Bitmap decodeProxyBitmap(byte[] bytes, int maxEdge) {
                       BitmapFactory.Options bounds = new BitmapFactory.Options();
                       bounds.inJustDecodeBounds = true;
                       BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
-                      int w = bounds.outWidth;
-                      int h = bounds.outHeight;
                       int sample = 1;
-                      int longest = Math.max(w, h);
+                      int longest = Math.max(bounds.outWidth, bounds.outHeight);
                       while (longest / sample > maxEdge) {
                           sample *= 2;
                       }
                       BitmapFactory.Options opts = new BitmapFactory.Options();
                       opts.inSampleSize = sample;
                       opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
-                      Bitmap bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
-                      if (bmp == null) return null;
-
-                      int rotDeg = 0;
-                      try {
-                          ExifInterface exif = new ExifInterface(new ByteArrayInputStream(bytes));
-                          int ori = exif.getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL);
-                          if (ori == ExifInterface.ORIENTATION_ROTATE_90) rotDeg = 90;
-                          else if (ori == ExifInterface.ORIENTATION_ROTATE_180) rotDeg = 180;
-                          else if (ori == ExifInterface.ORIENTATION_ROTATE_270) rotDeg = 270;
-                      } catch (Exception ignored) {}
-
-                      if (rotDeg != 0) {
-                          Matrix m = new Matrix();
-                          m.postRotate(rotDeg);
-                          Bitmap rotated = Bitmap.createBitmap(bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), m, true);
-                          if (rotated != bmp) bmp.recycle();
-                          return rotated;
-                      }
-                      return bmp;
+                      return BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
                   }
 
-                  private double scoreJpegSharpness(byte[] jpegBytes) {
+                  private FrameProxy analyzeFrameProxy(byte[] bytes) {
                       Bitmap bmp = null;
                       try {
-                          bmp = decodeAndOrient(jpegBytes, 320);
-                          if (bmp == null) return 0.0;
+                          bmp = decodeProxyBitmap(bytes, 256);
+                          if (bmp == null) return null;
                           int w = bmp.getWidth();
                           int h = bmp.getHeight();
-                          if (w < 3 || h < 3) return 0.0;
-                          int[] px = new int[w * h];
+                          if (w < 8 || h < 8) return null;
+                          int n = w * h;
+                          int[] px = new int[n];
                           bmp.getPixels(px, 0, w, 0, 0, w, h);
-                          double sum = 0.0;
-                          double sumSq = 0.0;
+                          float[] luma = new float[n];
+                          double meanSum = 0.0;
+                          for (int i = 0; i < n; i++) {
+                              int p = px[i];
+                              float y = 0.299f * ((p >> 16) & 255) + 0.587f * ((p >> 8) & 255) + 0.114f * (p & 255);
+                              luma[i] = y;
+                              meanSum += y;
+                          }
+                          float mean = (float) (meanSum / Math.max(1, n));
+                          double varSum = 0.0;
+                          for (int i = 0; i < n; i++) {
+                              float d = luma[i] - mean;
+                              varSum += d * d;
+                          }
+                          float std = (float) Math.max(1.0, Math.sqrt(varSum / Math.max(1, n)));
+
+                          double tenenSum = 0.0;
+                          double lapSum = 0.0;
+                          double lapSq = 0.0;
                           int count = 0;
+                          List<Float> absLaps = new ArrayList<>((w * h) / 16 + 4);
                           for (int y = 1; y < h - 1; y++) {
                               int row = y * w;
                               for (int x = 1; x < w - 1; x++) {
                                   int idx = row + x;
-                                  int c = px[idx];
-                                  int l = px[idx - 1];
-                                  int r = px[idx + 1];
-                                  int u = px[idx - w];
-                                  int d = px[idx + w];
-                                  int yc = (77 * ((c >> 16) & 255) + 150 * ((c >> 8) & 255) + 29 * (c & 255)) >> 8;
-                                  int yl = (77 * ((l >> 16) & 255) + 150 * ((l >> 8) & 255) + 29 * (l & 255)) >> 8;
-                                  int yr = (77 * ((r >> 16) & 255) + 150 * ((r >> 8) & 255) + 29 * (r & 255)) >> 8;
-                                  int yu = (77 * ((u >> 16) & 255) + 150 * ((u >> 8) & 255) + 29 * (u & 255)) >> 8;
-                                  int yd = (77 * ((d >> 16) & 255) + 150 * ((d >> 8) & 255) + 29 * (d & 255)) >> 8;
-                                  double lap = (yl + yr + yu + yd) - 4.0 * yc;
-                                  sum += lap;
-                                  sumSq += lap * lap;
+                                  float gx = luma[idx + 1] - luma[idx - 1];
+                                  float gy = luma[idx + w] - luma[idx - w];
+                                  tenenSum += gx * gx + gy * gy;
+                                  float lap = luma[idx - w] + luma[idx + w] + luma[idx - 1] + luma[idx + 1] - 4f * luma[idx];
+                                  lapSum += lap;
+                                  lapSq += lap * lap;
+                                  if ((x & 3) == 0 && (y & 3) == 0) absLaps.add(Math.abs(lap));
                                   count++;
                               }
                           }
-                          if (count == 0) return 0.0;
-                          double mean = sum / count;
-                          return (sumSq / count) - (mean * mean);
+                          double lapMean = count > 0 ? lapSum / count : 0.0;
+                          double lapVar = count > 0 ? Math.max(0.0, (lapSq / count) - (lapMean * lapMean)) : 0.0;
+                          double tenen = count > 0 ? tenenSum / count : 0.0;
+                          float noiseSigma = 3.5f;
+                          if (absLaps.size() > 16) {
+                              java.util.Collections.sort(absLaps);
+                              float q = absLaps.get((int) (absLaps.size() * 0.35f));
+                              noiseSigma = Math.max(2.0f, Math.min(20.0f, q * 0.85f));
+                          }
+
+                          FrameProxy fp = new FrameProxy();
+                          fp.w = w;
+                          fp.h = h;
+                          fp.luma = luma;
+                          fp.mean = mean;
+                          fp.std = std;
+                          fp.sharpness = tenen * 0.6 + lapVar * 0.4;
+                          fp.noiseSigma = noiseSigma;
+                          return fp;
                       } catch (Exception e) {
-                          return 0.0;
+                          return null;
                       } finally {
-                          if (bmp != null) bmp.recycle();
+                          if (bmp != null && !bmp.isRecycled()) bmp.recycle();
                       }
                   }
 
-                  private Bitmap applyUnsharpMask(Bitmap src, float amount) {
-                      int w = src.getWidth();
-                      int h = src.getHeight();
-                      int[] in = new int[w * h];
-                      int[] out = new int[w * h];
-                      src.getPixels(in, 0, w, 0, 0, w, h);
-                      System.arraycopy(in, 0, out, 0, in.length);
+                  private double scoreJpegSharpness(byte[] jpegBytes) {
+                      FrameProxy fp = analyzeFrameProxy(jpegBytes);
+                      return fp != null ? fp.sharpness : 0.0;
+                  }
+
+                  private float[] downsampleLuma(float[] src, int w, int h, int[] outSize) {
+                      int nw = Math.max(8, w >> 1);
+                      int nh = Math.max(8, h >> 1);
+                      outSize[0] = nw;
+                      outSize[1] = nh;
+                      float[] out = new float[nw * nh];
+                      for (int y = 0; y < nh; y++) {
+                          int sy = Math.min(h - 2, y * 2);
+                          for (int x = 0; x < nw; x++) {
+                              int sx = Math.min(w - 2, x * 2);
+                              int i = sy * w + sx;
+                              out[y * nw + x] = (src[i] + src[i + 1] + src[i + w] + src[i + w + 1]) * 0.25f;
+                          }
+                      }
+                      return out;
+                  }
+
+                  private int[] findBestShift(float[] ref, float[] mov, int w, int h, int cdx, int cdy, int radius) {
+                      int x0 = Math.max(2, (int) (w * 0.14f));
+                      int x1 = Math.min(w - 2, (int) (w * 0.86f));
+                      int y0 = Math.max(2, (int) (h * 0.14f));
+                      int y1 = Math.min(h - 2, (int) (h * 0.86f));
+                      int bestDx = cdx;
+                      int bestDy = cdy;
+                      float bestErr = Float.MAX_VALUE;
+                      for (int dy = cdy - radius; dy <= cdy + radius; dy++) {
+                          for (int dx = cdx - radius; dx <= cdx + radius; dx++) {
+                              float err = 0f;
+                              int count = 0;
+                              for (int y = y0; y < y1; y += 2) {
+                                  int my = y + dy;
+                                  if (my < 1 || my >= h - 1) continue;
+                                  int rRow = y * w;
+                                  int mRow = my * w;
+                                  for (int x = x0; x < x1; x += 2) {
+                                      int mx = x + dx;
+                                      if (mx < 1 || mx >= w - 1) continue;
+                                      err += Math.abs(ref[rRow + x] - mov[mRow + mx]);
+                                      count++;
+                                  }
+                              }
+                              if (count > 24) {
+                                  float avg = err / count;
+                                  if (avg < bestErr) {
+                                      bestErr = avg;
+                                      bestDx = dx;
+                                      bestDy = dy;
+                                  }
+                              }
+                          }
+                      }
+                      return new int[] { bestDx, bestDy };
+                  }
+
+                  private float[] normalizeLuma(float[] src, float mean, float std) {
+                      float[] out = new float[src.length];
+                      float inv = 1f / Math.max(4f, std);
+                      for (int i = 0; i < src.length; i++) {
+                          out[i] = (src[i] - mean) * inv;
+                      }
+                      return out;
+                  }
+
+                  private int[] estimateFullShift(FrameProxy ref, FrameProxy mov, int fullW, int fullH, boolean gainNormalize) {
+                      if (ref == null || mov == null || ref.w != mov.w || ref.h != mov.h) {
+                          return new int[] { 0, 0 };
+                      }
+                      float[] rArr = gainNormalize ? normalizeLuma(ref.luma, ref.mean, ref.std) : ref.luma;
+                      float[] mArr = gainNormalize ? normalizeLuma(mov.luma, mov.mean, mov.std) : mov.luma;
+                      int[] rHalfSize = new int[2];
+                      int[] mHalfSize = new int[2];
+                      float[] rHalf = downsampleLuma(rArr, ref.w, ref.h, rHalfSize);
+                      float[] mHalf = downsampleLuma(mArr, mov.w, mov.h, mHalfSize);
+                      int[] coarse = findBestShift(rHalf, mHalf, rHalfSize[0], rHalfSize[1], 0, 0, 10);
+                      int[] fine = findBestShift(rArr, mArr, ref.w, ref.h, coarse[0] * 2, coarse[1] * 2, 4);
+                      int dxFull = Math.round(fine[0] * ((float) fullW / Math.max(1, ref.w)));
+                      int dyFull = Math.round(fine[1] * ((float) fullH / Math.max(1, ref.h)));
+                      int maxShiftX = Math.max(4, Math.min(280, fullW / 12));
+                      int maxShiftY = Math.max(4, Math.min(280, fullH / 12));
+                      dxFull = Math.max(-maxShiftX, Math.min(maxShiftX, dxFull));
+                      dyFull = Math.max(-maxShiftY, Math.min(maxShiftY, dyFull));
+                      return new int[] { dxFull, dyFull };
+                  }
+
+                  private int[] refineFullShift(BitmapRegionDecoder refDec, BitmapRegionDecoder movDec, int w, int h, int estDx, int estDy, boolean gainNormalize, float refMean, float movMean) {
+                      Bitmap rPatch = null;
+                      Bitmap mPatch = null;
+                      try {
+                          int pSize = Math.min(256, Math.min(w, h) / 3);
+                          if (pSize < 64) return new int[] { estDx, estDy };
+                          int cx = (w - pSize) / 2;
+                          int cy = (h - pSize) / 2;
+                          int rad = 6;
+                          int ml = Math.max(0, cx + estDx - rad);
+                          int mt = Math.max(0, cy + estDy - rad);
+                          int mr = Math.min(w, cx + estDx + pSize + rad);
+                          int mb = Math.min(h, cy + estDy + pSize + rad);
+                          if (mr - ml < 32 || mb - mt < 32) return new int[] { estDx, estDy };
+
+                          BitmapFactory.Options opts = new BitmapFactory.Options();
+                          opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                          rPatch = refDec.decodeRegion(new Rect(cx, cy, cx + pSize, cy + pSize), opts);
+                          mPatch = movDec.decodeRegion(new Rect(ml, mt, mr, mb), opts);
+                          if (rPatch == null || mPatch == null) return new int[] { estDx, estDy };
+
+                          int rw = rPatch.getWidth(), rh = rPatch.getHeight();
+                          int mw = mPatch.getWidth(), mh = mPatch.getHeight();
+                          int[] rp = new int[rw * rh];
+                          int[] mp = new int[mw * mh];
+                          rPatch.getPixels(rp, 0, rw, 0, 0, rw, rh);
+                          mPatch.getPixels(mp, 0, mw, 0, 0, mw, mh);
+
+                          float gain = (gainNormalize && movMean > 8f) ? (refMean / movMean) : 1f;
+                          int bestDx = estDx, bestDy = estDy;
+                          float bestErr = Float.MAX_VALUE;
+                          for (int dy = -rad; dy <= rad; dy++) {
+                              for (int dx = -rad; dx <= rad; dx++) {
+                                  float err = 0f;
+                                  int cnt = 0;
+                                  for (int y = 0; y < rh; y += 2) {
+                                      int my = (cy + y + estDy + dy) - mt;
+                                      if (my < 0 || my >= mh) continue;
+                                      for (int x = 0; x < rw; x += 2) {
+                                          int mx = (cx + x + estDx + dx) - ml;
+                                          if (mx < 0 || mx >= mw) continue;
+                                          int rc = rp[y * rw + x];
+                                          int mc = mp[my * mw + mx];
+                                          float ry = 0.299f * ((rc >> 16) & 255) + 0.587f * ((rc >> 8) & 255) + 0.114f * (rc & 255);
+                                          float myv = (0.299f * ((mc >> 16) & 255) + 0.587f * ((mc >> 8) & 255) + 0.114f * (mc & 255)) * gain;
+                                          err += Math.abs(ry - myv);
+                                          cnt++;
+                                      }
+                                  }
+                                  if (cnt > 64) {
+                                      float avg = err / cnt;
+                                      if (avg < bestErr) {
+                                          bestErr = avg;
+                                          bestDx = estDx + dx;
+                                          bestDy = estDy + dy;
+                                      }
+                                  }
+                              }
+                          }
+                          return new int[] { bestDx, bestDy };
+                      } catch (Exception ignored) {
+                          return new int[] { estDx, estDy };
+                      } finally {
+                          if (rPatch != null && !rPatch.isRecycled()) rPatch.recycle();
+                          if (mPatch != null && !mPatch.isRecycled()) mPatch.recycle();
+                      }
+                  }
+
+                  /** Luma-only noise-cored, halo-clamped Sabre-style sharpening on a strip in-place. */
+                  private void sharpenStripLumaInPlace(int[] buf, int w, int h, float strength) {
+                      if (strength <= 0.01f || w < 3 || h < 3) return;
+                      float[] luma = new float[w * h];
+                      for (int i = 0; i < w * h; i++) {
+                          int c = buf[i];
+                          luma[i] = 0.299f * ((c >> 16) & 255) + 0.587f * ((c >> 8) & 255) + 0.114f * (c & 255);
+                      }
                       for (int y = 1; y < h - 1; y++) {
                           int row = y * w;
                           for (int x = 1; x < w - 1; x++) {
                               int idx = row + x;
-                              int c = in[idx];
-                              int l = in[idx - 1];
-                              int r = in[idx + 1];
-                              int u = in[idx - w];
-                              int d = in[idx + w];
-                              int cr = (c >> 16) & 255, cg = (c >> 8) & 255, cb = c & 255;
-                              int ar = (((l >> 16) & 255) + ((r >> 16) & 255) + ((u >> 16) & 255) + ((d >> 16) & 255)) >> 2;
-                              int ag = (((l >> 8) & 255) + ((r >> 8) & 255) + ((u >> 8) & 255) + ((d >> 8) & 255)) >> 2;
-                              int ab = ((l & 255) + (r & 255) + (u & 255) + (d & 255)) >> 2;
-                              int nr = Math.max(0, Math.min(255, Math.round(cr + amount * (cr - ar))));
-                              int ng = Math.max(0, Math.min(255, Math.round(cg + amount * (cg - ag))));
-                              int nb = Math.max(0, Math.min(255, Math.round(cb + amount * (cb - ab))));
-                              out[idx] = 0xFF000000 | (nr << 16) | (ng << 8) | nb;
+                              float yc = luma[idx];
+                              float blur =
+                                  (luma[idx - w] + luma[idx + w] + luma[idx - 1] + luma[idx + 1]) * 0.15f +
+                                  (luma[idx - w - 1] + luma[idx - w + 1] + luma[idx + w - 1] + luma[idx + w + 1]) * 0.05f +
+                                  yc * 0.20f;
+                              float detail = yc - blur;
+                              float absD = Math.abs(detail);
+                              float thresh = yc < 65f ? 3.2f : 1.6f;
+                              if (absD <= thresh) continue;
+                              float cored = detail > 0f ? (detail - thresh) : (detail + thresh);
+                              float delta = (cored / (1f + absD * 0.042f)) * strength;
+                              int c = buf[idx];
+                              int nr = Math.max(0, Math.min(255, Math.round(((c >> 16) & 255) + delta)));
+                              int ng = Math.max(0, Math.min(255, Math.round(((c >> 8) & 255) + delta)));
+                              int nb = Math.max(0, Math.min(255, Math.round((c & 255) + delta)));
+                              buf[idx] = 0xFF000000 | (nr << 16) | (ng << 8) | nb;
                           }
                       }
-                      Bitmap res = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                      res.setPixels(out, 0, w, 0, 0, w, h);
-                      return res;
                   }
 
-                  private int computeBurstMaxEdge(int bitmapSlots) {
-                      long maxHeap = Runtime.getRuntime().maxMemory();
-                      long budgetBytes = Math.max(64L * 1024L * 1024L, (long) (maxHeap * 0.55));
-                      long safeSlots = Math.max(2L, bitmapSlots);
-                      long maxPixels = budgetBytes / (4L * safeSlots);
-                      int estEdge = (int) Math.sqrt(Math.max(1.0, maxPixels * 1.3333));
-                      return Math.max(3200, Math.min(12288, estEdge));
-                  }
-
-                  private byte[] mergeHdrFrames(List<byte[]> frames, boolean applyDetail) throws Exception {
-                      List<Bitmap> bitmaps = new ArrayList<>();
-                      Bitmap out = null;
-                      try {
-                          int extraSlots = applyDetail ? 3 : 1;
-                          int maxEdge = computeBurstMaxEdge(frames.size() + extraSlots);
-                          for (byte[] b : frames) {
-                              Bitmap bmp = decodeAndOrient(b, maxEdge);
-                              if (bmp != null) bitmaps.add(bmp);
-                          }
-                          if (bitmaps.isEmpty()) throw new Exception("No valid HDR frames");
-                          int w = bitmaps.get(0).getWidth();
-                          int h = bitmaps.get(0).getHeight();
-                          for (Bitmap bmp : bitmaps) {
-                              w = Math.min(w, bmp.getWidth());
-                              h = Math.min(h, bmp.getHeight());
-                          }
-                          int n = bitmaps.size();
-                          int[][] rows = new int[n][w];
-                          int[] outRow = new int[w];
-                          out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                          final float invTwoSigmaSq = 1f / (2f * 0.22f * 0.22f);
-                          for (int y = 0; y < h; y++) {
-                              for (int i = 0; i < n; i++) {
-                                  bitmaps.get(i).getPixels(rows[i], 0, w, 0, y, w, 1);
-                              }
-                              for (int x = 0; x < w; x++) {
-                                  float wSum = 0f, rSum = 0f, gSum = 0f, bSum = 0f;
-                                  for (int i = 0; i < n; i++) {
-                                      int p = rows[i][x];
-                                      float r = ((p >> 16) & 255) / 255f;
-                                      float g = ((p >> 8) & 255) / 255f;
-                                      float b = (p & 255) / 255f;
-                                      float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-                                      float d = lum - 0.5f;
-                                      float wt = (float) Math.exp(-(d * d) * invTwoSigmaSq) + 0.02f;
-                                      wSum += wt;
-                                      rSum += r * wt;
-                                      gSum += g * wt;
-                                      bSum += b * wt;
+                  /** Gentle dark-region edge-preserving chroma cleanup on a strip in-place. */
+                  private void cleanShadowChromaInPlace(int[] buf, int w, int h) {
+                      if (w < 3 || h < 3) return;
+                      int[] copy = buf.clone();
+                      for (int y = 1; y < h - 1; y++) {
+                          int row = y * w;
+                          for (int x = 1; x < w - 1; x++) {
+                              int idx = row + x;
+                              int c = copy[idx];
+                              int cr0 = (c >> 16) & 255, cg0 = (c >> 8) & 255, cb0 = c & 255;
+                              float yc = 0.299f * cr0 + 0.587f * cg0 + 0.114f * cb0;
+                              if (yc > 110f) continue;
+                              float darkFactor = (1f - yc / 110f) * 0.42f;
+                              float cbC = cb0 - yc;
+                              float crC = cr0 - yc;
+                              float cbS = cbC, crS = crC, wt = 1f;
+                              int[] nbrIdx = new int[] { idx - 1, idx + 1, idx - w, idx + w };
+                              for (int k = 0; k < 4; k++) {
+                                  int nc = copy[nbrIdx[k]];
+                                  int nr0 = (nc >> 16) & 255, ng0 = (nc >> 8) & 255, nb0 = nc & 255;
+                                  float ny = 0.299f * nr0 + 0.587f * ng0 + 0.114f * nb0;
+                                  float dy = Math.abs(ny - yc);
+                                  if (dy < 26f) {
+                                      float nw = 1f - dy / 26f;
+                                      cbS += (nb0 - ny) * nw;
+                                      crS += (nr0 - ny) * nw;
+                                      wt += nw;
                                   }
-                                  int nr = Math.max(0, Math.min(255, Math.round((rSum / wSum) * 255f)));
-                                  int ng = Math.max(0, Math.min(255, Math.round((gSum / wSum) * 255f)));
-                                  int nb = Math.max(0, Math.min(255, Math.round((bSum / wSum) * 255f)));
-                                  outRow[x] = 0xFF000000 | (nr << 16) | (ng << 8) | nb;
                               }
-                              out.setPixels(outRow, 0, w, 0, y, w, 1);
+                              float ncb = cbC + (cbS / wt - cbC) * darkFactor;
+                              float ncr = crC + (crS / wt - crC) * darkFactor;
+                              int nr = Math.max(0, Math.min(255, Math.round(yc + ncr)));
+                              int nb = Math.max(0, Math.min(255, Math.round(yc + ncb)));
+                              int ng = Math.max(0, Math.min(255, Math.round((yc - 0.299f * nr - 0.114f * nb) / 0.587f)));
+                              buf[idx] = 0xFF000000 | (nr << 16) | (ng << 8) | nb;
                           }
-                          if (applyDetail) {
-                              Bitmap sharp = applyUnsharpMask(out, 0.35f);
-                              out.recycle();
-                              out = sharp;
-                          }
-                          ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                          out.compress(Bitmap.CompressFormat.JPEG, 98, baos);
-                          return baos.toByteArray();
-                      } finally {
-                          for (Bitmap b : bitmaps) {
-                              if (b != null && !b.isRecycled()) b.recycle();
-                          }
-                          if (out != null && !out.isRecycled()) out.recycle();
                       }
                   }
 
-                  private byte[] mergeDenoiseFrames(List<byte[]> frames, boolean applyDetail) throws Exception {
-                      List<Bitmap> bitmaps = new ArrayList<>();
-                      Bitmap out = null;
-                      try {
-                          int extraSlots = applyDetail ? 3 : 1;
-                          int maxEdge = computeBurstMaxEdge(frames.size() + extraSlots);
-                          for (byte[] b : frames) {
-                              Bitmap bmp = decodeAndOrient(b, maxEdge);
-                              if (bmp != null) bitmaps.add(bmp);
+                  /** Writes a full-resolution strip into ARGB Bitmap or NV21 buffer (zero downscaling). */
+                  private static class FullResStripWriter {
+                      final int w;
+                      final int h;
+                      final boolean flipX;
+                      final boolean flipY;
+                      Bitmap bitmap;
+                      byte[] nv21;
+
+                      FullResStripWriter(int w, int h, boolean mirrorSelfie, int rotDeg) {
+                          this.w = w;
+                          this.h = h;
+                          this.flipX = mirrorSelfie && (rotDeg == 0 || rotDeg == 180);
+                          this.flipY = mirrorSelfie && (rotDeg == 90 || rotDeg == 270);
+                          try {
+                              this.bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                          } catch (OutOfMemoryError oom) {
+                              // Massive 50-108MP sensor fallback: NV21 uses only 1.5 bytes/px at 100% full resolution!
+                              int uvH = (h + 1) / 2;
+                              int uvW = (w + 1) / 2;
+                              this.nv21 = new byte[w * h + uvW * uvH * 2];
                           }
-                          if (bitmaps.isEmpty()) throw new Exception("No valid denoise frames");
-                          int refIdx = bitmaps.size() / 2;
-                          int w = bitmaps.get(0).getWidth();
-                          int h = bitmaps.get(0).getHeight();
-                          for (Bitmap bmp : bitmaps) {
-                              w = Math.min(w, bmp.getWidth());
-                              h = Math.min(h, bmp.getHeight());
-                          }
-                          int n = bitmaps.size();
-                          int[][] rows = new int[n][w];
-                          int[] outRow = new int[w];
-                          out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                          for (int y = 0; y < h; y++) {
-                              for (int i = 0; i < n; i++) {
-                                  bitmaps.get(i).getPixels(rows[i], 0, w, 0, y, w, 1);
+                      }
+
+                      void writeRow(int srcY, int[] rowPx) {
+                          int dstY = flipY ? (h - 1 - srcY) : srcY;
+                          if (dstY < 0 || dstY >= h) return;
+                          if (bitmap != null) {
+                              if (flipX) {
+                                  int[] flipped = new int[w];
+                                  for (int x = 0; x < w; x++) flipped[x] = rowPx[w - 1 - x];
+                                  bitmap.setPixels(flipped, 0, w, 0, dstY, w, 1);
+                              } else {
+                                  bitmap.setPixels(rowPx, 0, w, 0, dstY, w, 1);
                               }
+                          } else if (nv21 != null) {
+                              int yOff = dstY * w;
+                              int uvOff = w * h + (dstY >> 1) * (((w + 1) / 2) * 2);
                               for (int x = 0; x < w; x++) {
-                                  int rp = rows[refIdx][x];
-                                  int rr = (rp >> 16) & 255, rg = (rp >> 8) & 255, rb = rp & 255;
-                                  float wSum = 1f, rSum = rr, gSum = rg, bSum = rb;
-                                  for (int i = 0; i < n; i++) {
-                                      if (i == refIdx) continue;
-                                      int p = rows[i][x];
-                                      int r = (p >> 16) & 255, g = (p >> 8) & 255, b = p & 255;
-                                      int diff = Math.abs(r - rr) + Math.abs(g - rg) + Math.abs(b - rb);
-                                      if (diff <= 96) {
-                                          float wt = diff <= 32 ? 1f : (1f - (diff - 32f) / 64f);
-                                          wSum += wt;
-                                          rSum += r * wt;
-                                          gSum += g * wt;
-                                          bSum += b * wt;
+                                  int c = rowPx[flipX ? (w - 1 - x) : x];
+                                  int r = (c >> 16) & 255;
+                                  int g = (c >> 8) & 255;
+                                  int b = c & 255;
+                                  int y = Math.max(0, Math.min(255, ((66 * r + 129 * g + 25 * b + 128) >> 8) + 16));
+                                  nv21[yOff + x] = (byte) y;
+                                  if ((dstY & 1) == 0 && (x & 1) == 0) {
+                                      int v = Math.max(0, Math.min(255, ((112 * r - 94 * g - 18 * b + 128) >> 8) + 128));
+                                      int u = Math.max(0, Math.min(255, ((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128));
+                                      int idx = uvOff + x;
+                                      if (idx + 1 < nv21.length) {
+                                          nv21[idx] = (byte) v;
+                                          nv21[idx + 1] = (byte) u;
                                       }
                                   }
-                                  int nr = Math.max(0, Math.min(255, Math.round(rSum / wSum)));
-                                  int ng = Math.max(0, Math.min(255, Math.round(gSum / wSum)));
-                                  int nb = Math.max(0, Math.min(255, Math.round(bSum / wSum)));
-                                  outRow[x] = 0xFF000000 | (nr << 16) | (ng << 8) | nb;
                               }
-                              out.setPixels(outRow, 0, w, 0, y, w, 1);
                           }
-                          if (applyDetail) {
-                              Bitmap sharp = applyUnsharpMask(out, 0.35f);
-                              out.recycle();
-                              out = sharp;
-                          }
+                      }
+
+                      byte[] compressJpeg(int quality) {
                           ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                          out.compress(Bitmap.CompressFormat.JPEG, 98, baos);
-                          return baos.toByteArray();
-                      } finally {
-                          for (Bitmap b : bitmaps) {
-                              if (b != null && !b.isRecycled()) b.recycle();
+                          if (bitmap != null) {
+                              bitmap.compress(Bitmap.CompressFormat.JPEG, quality, baos);
+                          } else if (nv21 != null) {
+                              YuvImage yuv = new YuvImage(nv21, ImageFormat.NV21, w, h, null);
+                              yuv.compressToJpeg(new Rect(0, 0, w, h), quality, baos);
                           }
-                          if (out != null && !out.isRecycled()) out.recycle();
+                          return baos.toByteArray();
+                      }
+
+                      void recycle() {
+                          if (bitmap != null && !bitmap.isRecycled()) bitmap.recycle();
+                          bitmap = null;
+                          nv21 = null;
                       }
                   }
 
-                  private byte[] sharpenJpegBytes(byte[] bytes) {
-                      Bitmap bmp = null;
-                      Bitmap sharp = null;
+                  /**
+                   * Full-resolution GCam HDR+-style Mertens exposure fusion using BitmapRegionDecoder strips.
+                   * Zero downscaling even for 7-frame 50MP bursts.
+                   */
+                  private byte[] mergeHdrFrames(List<byte[]> frames, boolean applyDetail, boolean mirrorSelfie) throws Exception {
+                      int n = frames.size();
+                      if (n == 0) throw new Exception("No valid HDR frames");
+                      if (n == 1) return processSingleJpegBytes(frames.get(0), applyDetail, mirrorSelfie);
+
+                      List<FrameProxy> proxies = new ArrayList<>(n);
+                      int refIdx = 0;
+                      double bestAnchor = -1.0;
+                      for (int i = 0; i < n; i++) {
+                          FrameProxy fp = analyzeFrameProxy(frames.get(i));
+                          proxies.add(fp);
+                          if (fp != null) {
+                              double expScore = Math.exp(-Math.pow((fp.mean - 122.0) / 68.0, 2.0));
+                              double score = fp.sharpness * (0.35 + 0.65 * expScore);
+                              if (score > bestAnchor) {
+                                  bestAnchor = score;
+                                  refIdx = i;
+                              }
+                          }
+                      }
+
+                      int oriTag = readExifOrientation(frames.get(refIdx));
+                      int rotDeg = rotationDegreesFromExif(oriTag);
+                      BitmapRegionDecoder[] decoders = new BitmapRegionDecoder[n];
+                      FullResStripWriter writer = null;
                       try {
-                          int maxEdge = computeBurstMaxEdge(4);
-                          bmp = decodeAndOrient(bytes, maxEdge);
-                          if (bmp == null) return bytes;
-                          sharp = applyUnsharpMask(bmp, 0.38f);
-                          ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                          sharp.compress(Bitmap.CompressFormat.JPEG, 98, baos);
-                          return baos.toByteArray();
+                          int w = Integer.MAX_VALUE;
+                          int h = Integer.MAX_VALUE;
+                          for (int i = 0; i < n; i++) {
+                              decoders[i] = BitmapRegionDecoder.newInstance(frames.get(i), 0, frames.get(i).length, false);
+                              w = Math.min(w, decoders[i].getWidth());
+                              h = Math.min(h, decoders[i].getHeight());
+                          }
+
+                          int[][] shifts = new int[n][2];
+                          FrameProxy refProxy = proxies.get(refIdx);
+                          for (int i = 0; i < n; i++) {
+                              if (i == refIdx) continue;
+                              int[] est = estimateFullShift(refProxy, proxies.get(i), w, h, true);
+                              shifts[i] = refineFullShift(
+                                  decoders[refIdx], decoders[i], w, h, est[0], est[1], true,
+                                  refProxy != null ? refProxy.mean : 128f,
+                                  proxies.get(i) != null ? proxies.get(i).mean : 128f
+                              );
+                          }
+
+                          writer = new FullResStripWriter(w, h, mirrorSelfie, rotDeg);
+                          final int stripH = 256;
+                          final int pad = 2;
+                          final float invTwoSigmaSq = 1f / (2f * 0.21f * 0.21f);
+                          BitmapFactory.Options opts = new BitmapFactory.Options();
+                          opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                          float sharpenStrength = applyDetail ? 0.46f : 0.22f;
+
+                          for (int y0 = 0; y0 < h; y0 += stripH) {
+                              int y1 = Math.min(h, y0 + stripH);
+                              int py0 = Math.max(0, y0 - pad);
+                              int py1 = Math.min(h, y1 + pad);
+                              int ph = py1 - py0;
+                              int nPx = w * ph;
+
+                              float[] rAcc = new float[nPx];
+                              float[] gAcc = new float[nPx];
+                              float[] bAcc = new float[nPx];
+                              float[] wAcc = new float[nPx];
+
+                              for (int i = 0; i < n; i++) {
+                                  int dx = shifts[i][0];
+                                  int dy = shifts[i][1];
+                                  int rl = Math.max(0, dx);
+                                  int rt = Math.max(0, py0 + dy);
+                                  int rr = Math.min(w, w + dx);
+                                  int rb = Math.min(h, py1 + dy);
+                                  if (rr <= rl || rb <= rt) continue;
+
+                                  Bitmap strip = decoders[i].decodeRegion(new Rect(rl, rt, rr, rb), opts);
+                                  if (strip == null) continue;
+                                  int sw = strip.getWidth();
+                                  int sh = strip.getHeight();
+                                  int[] spx = new int[sw * sh];
+                                  strip.getPixels(spx, 0, sw, 0, 0, sw, sh);
+                                  strip.recycle();
+
+                                  float anchorBoost = (i == refIdx) ? 1.15f : 1.0f;
+                                  for (int sy = 0; sy < ph; sy++) {
+                                      int my = (py0 + sy + dy) - rt;
+                                      if (my < 0 || my >= sh) continue;
+                                      int mRow = my * sw;
+                                      int oRow = sy * w;
+                                      for (int sx = 0; sx < w; sx++) {
+                                          int mx = (sx + dx) - rl;
+                                          if (mx < 0 || mx >= sw) continue;
+                                          int c = spx[mRow + mx];
+                                          int rv = (c >> 16) & 255;
+                                          int gv = (c >> 8) & 255;
+                                          int bv = c & 255;
+                                          float r = rv / 255f;
+                                          float g = gv / 255f;
+                                          float b = bv / 255f;
+                                          float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                                          float d = lum - 0.48f;
+                                          float wellExp = (float) Math.exp(-(d * d) * invTwoSigmaSq) + 0.006f;
+
+                                          // Local contrast weight (fast 2px gradient)
+                                          int mL = mx > 1 ? spx[mRow + mx - 2] : c;
+                                          int mR = mx < sw - 2 ? spx[mRow + mx + 2] : c;
+                                          int mU = my > 1 ? spx[(my - 2) * sw + mx] : c;
+                                          int mD = my < sh - 2 ? spx[(my + 2) * sw + mx] : c;
+                                          float lL = 0.299f * ((mL >> 16) & 255) + 0.587f * ((mL >> 8) & 255) + 0.114f * (mL & 255);
+                                          float lR = 0.299f * ((mR >> 16) & 255) + 0.587f * ((mR >> 8) & 255) + 0.114f * (mR & 255);
+                                          float lU = 0.299f * ((mU >> 16) & 255) + 0.587f * ((mU >> 8) & 255) + 0.114f * (mU & 255);
+                                          float lD = 0.299f * ((mD >> 16) & 255) + 0.587f * ((mD >> 8) & 255) + 0.114f * (mD & 255);
+                                          float contrastW = 0.35f + ((Math.abs(lR - lL) + Math.abs(lD - lU)) / 510f) * 1.4f;
+
+                                          float mxC = Math.max(r, Math.max(g, b));
+                                          float mnC = Math.min(r, Math.min(g, b));
+                                          float satW = 0.55f + (mxC - mnC) * 0.65f;
+
+                                          float wt = wellExp * contrastW * satW * anchorBoost;
+                                          int oi = oRow + sx;
+                                          rAcc[oi] += rv * wt;
+                                          gAcc[oi] += gv * wt;
+                                          bAcc[oi] += bv * wt;
+                                          wAcc[oi] += wt;
+                                      }
+                                  }
+                              }
+
+                              int[] merged = new int[nPx];
+                              for (int k = 0; k < nPx; k++) {
+                                  float inv = wAcc[k] > 0f ? (1f / wAcc[k]) : 1f;
+                                  float r = Math.max(0f, Math.min(1f, (rAcc[k] * inv) / 255f));
+                                  float g = Math.max(0f, Math.min(1f, (gAcc[k] * inv) / 255f));
+                                  float b = Math.max(0f, Math.min(1f, (bAcc[k] * inv) / 255f));
+                                  // Soft GCam filmic tone curve (recovers shadows gently, protects highlights)
+                                  r = 0.5f * r + 0.5f * (r / (r + (1f - r) * 0.88f));
+                                  g = 0.5f * g + 0.5f * (g / (g + (1f - g) * 0.88f));
+                                  b = 0.5f * b + 0.5f * (b / (b + (1f - b) * 0.88f));
+                                  int nr = Math.max(0, Math.min(255, Math.round(r * 255f)));
+                                  int ng = Math.max(0, Math.min(255, Math.round(g * 255f)));
+                                  int nb = Math.max(0, Math.min(255, Math.round(b * 255f)));
+                                  merged[k] = 0xFF000000 | (nr << 16) | (ng << 8) | nb;
+                              }
+
+                              sharpenStripLumaInPlace(merged, w, ph, sharpenStrength);
+
+                              int[] rowOut = new int[w];
+                              for (int y = y0; y < y1; y++) {
+                                  System.arraycopy(merged, (y - py0) * w, rowOut, 0, w);
+                                  writer.writeRow(y, rowOut);
+                              }
+                          }
+
+                          byte[] rawOut = writer.compressJpeg(98);
+                          return copyExifTags(frames.get(refIdx), rawOut, oriTag);
+                      } finally {
+                          for (BitmapRegionDecoder d : decoders) {
+                              if (d != null) try { d.recycle(); } catch (Exception ignored) {}
+                          }
+                          if (writer != null) writer.recycle();
+                      }
+                  }
+
+                  /**
+                   * Full-resolution GCam HDR+-style temporal YCbCr denoising using BitmapRegionDecoder strips.
+                   * Zero downscaling even for 7-frame 50MP low-light bursts.
+                   */
+                  private byte[] mergeDenoiseFrames(List<byte[]> frames, boolean applyDetail, boolean mirrorSelfie) throws Exception {
+                      int n = frames.size();
+                      if (n == 0) throw new Exception("No valid denoise frames");
+                      if (n == 1) return processSingleJpegBytes(frames.get(0), applyDetail, mirrorSelfie);
+
+                      List<FrameProxy> proxies = new ArrayList<>(n);
+                      int refIdx = 0;
+                      double bestSharp = -1.0;
+                      for (int i = 0; i < n; i++) {
+                          FrameProxy fp = analyzeFrameProxy(frames.get(i));
+                          proxies.add(fp);
+                          if (fp != null && fp.sharpness > bestSharp) {
+                              bestSharp = fp.sharpness;
+                              refIdx = i;
+                          }
+                      }
+
+                      int oriTag = readExifOrientation(frames.get(refIdx));
+                      int rotDeg = rotationDegreesFromExif(oriTag);
+                      FrameProxy refProxy = proxies.get(refIdx);
+                      float baseSigma = Math.max(4.5f, (refProxy != null ? refProxy.noiseSigma : 4.0f) * 1.45f);
+                      double maxSharp = Math.max(1e-3, bestSharp);
+
+                      BitmapRegionDecoder[] decoders = new BitmapRegionDecoder[n];
+                      FullResStripWriter writer = null;
+                      try {
+                          int w = Integer.MAX_VALUE;
+                          int h = Integer.MAX_VALUE;
+                          for (int i = 0; i < n; i++) {
+                              decoders[i] = BitmapRegionDecoder.newInstance(frames.get(i), 0, frames.get(i).length, false);
+                              w = Math.min(w, decoders[i].getWidth());
+                              h = Math.min(h, decoders[i].getHeight());
+                          }
+
+                          int[][] shifts = new int[n][2];
+                          float[] sharpRatios = new float[n];
+                          for (int i = 0; i < n; i++) {
+                              FrameProxy fp = proxies.get(i);
+                              sharpRatios[i] = (i == refIdx) ? 1f : (float) Math.max(0.35, Math.min(1.0, (fp != null ? fp.sharpness : 0.0) / maxSharp));
+                              if (i == refIdx) continue;
+                              int[] est = estimateFullShift(refProxy, fp, w, h, false);
+                              shifts[i] = refineFullShift(
+                                  decoders[refIdx], decoders[i], w, h, est[0], est[1], false,
+                                  refProxy != null ? refProxy.mean : 128f,
+                                  fp != null ? fp.mean : 128f
+                              );
+                          }
+
+                          writer = new FullResStripWriter(w, h, mirrorSelfie, rotDeg);
+                          final int stripH = 256;
+                          final int pad = 2;
+                          BitmapFactory.Options opts = new BitmapFactory.Options();
+                          opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                          float sharpenStrength = applyDetail ? 0.48f : 0.24f;
+
+                          for (int y0 = 0; y0 < h; y0 += stripH) {
+                              int y1 = Math.min(h, y0 + stripH);
+                              int py0 = Math.max(0, y0 - pad);
+                              int py1 = Math.min(h, y1 + pad);
+                              int ph = py1 - py0;
+                              int nPx = w * ph;
+
+                              float[] yAcc = new float[nPx];
+                              float[] cbAcc = new float[nPx];
+                              float[] crAcc = new float[nPx];
+                              float[] wyAcc = new float[nPx];
+                              float[] wcAcc = new float[nPx];
+
+                              // Seed accumulators with the sharpest base frame
+                              Bitmap refStrip = decoders[refIdx].decodeRegion(new Rect(0, py0, w, py1), opts);
+                              if (refStrip == null) continue;
+                              int[] rpx = new int[nPx];
+                              refStrip.getPixels(rpx, 0, w, 0, 0, w, ph);
+                              refStrip.recycle();
+                              for (int k = 0; k < nPx; k++) {
+                                  int c = rpx[k];
+                                  int rv = (c >> 16) & 255;
+                                  int gv = (c >> 8) & 255;
+                                  int bv = c & 255;
+                                  float y = 0.299f * rv + 0.587f * gv + 0.114f * bv;
+                                  yAcc[k] = y;
+                                  cbAcc[k] = bv - y;
+                                  crAcc[k] = rv - y;
+                                  wyAcc[k] = 1f;
+                                  wcAcc[k] = 1f;
+                              }
+
+                              // Robust Cauchy temporal merge in YCbCr (separate luma/chroma weights)
+                              for (int i = 0; i < n; i++) {
+                                  if (i == refIdx) continue;
+                                  int dx = shifts[i][0];
+                                  int dy = shifts[i][1];
+                                  int rl = Math.max(0, dx);
+                                  int rt = Math.max(0, py0 + dy);
+                                  int rr = Math.min(w, w + dx);
+                                  int rb = Math.min(h, py1 + dy);
+                                  if (rr <= rl || rb <= rt) continue;
+
+                                  Bitmap strip = decoders[i].decodeRegion(new Rect(rl, rt, rr, rb), opts);
+                                  if (strip == null) continue;
+                                  int sw = strip.getWidth();
+                                  int sh = strip.getHeight();
+                                  int[] spx = new int[sw * sh];
+                                  strip.getPixels(spx, 0, sw, 0, 0, sw, sh);
+                                  strip.recycle();
+
+                                  float sRatio = sharpRatios[i];
+                                  for (int sy = 0; sy < ph; sy++) {
+                                      int my = (py0 + sy + dy) - rt;
+                                      if (my < 0 || my >= sh) continue;
+                                      int mRow = my * sw;
+                                      int oRow = sy * w;
+                                      for (int sx = 0; sx < w; sx++) {
+                                          int mx = (sx + dx) - rl;
+                                          if (mx < 0 || mx >= sw) continue;
+                                          int c = spx[mRow + mx];
+                                          int rv = (c >> 16) & 255;
+                                          int gv = (c >> 8) & 255;
+                                          int bv = c & 255;
+                                          float ym = 0.299f * rv + 0.587f * gv + 0.114f * bv;
+                                          float cbm = bv - ym;
+                                          float crm = rv - ym;
+
+                                          int oi = oRow + sx;
+                                          float baseY = yAcc[oi] / wyAcc[oi];
+                                          float baseCb = cbAcc[oi] / wcAcc[oi];
+                                          float baseCr = crAcc[oi] / wcAcc[oi];
+
+                                          float kY = baseSigma * (0.65f + 0.95f * (1f - baseY / 255f));
+                                          float kC = kY * 1.75f;
+                                          float nY = (ym - baseY) / kY;
+                                          float nC = (Math.abs(cbm - baseCb) + Math.abs(crm - baseCr)) / kC;
+                                          float wY = sRatio / (1f + nY * nY);
+                                          float wC = sRatio / (1f + nC * nC);
+
+                                          yAcc[oi] += ym * wY;
+                                          wyAcc[oi] += wY;
+                                          cbAcc[oi] += cbm * wC;
+                                          crAcc[oi] += crm * wC;
+                                          wcAcc[oi] += wC;
+                                      }
+                                  }
+                              }
+
+                              int[] merged = new int[nPx];
+                              for (int k = 0; k < nPx; k++) {
+                                  float y = yAcc[k] / wyAcc[k];
+                                  float cb = cbAcc[k] / wcAcc[k];
+                                  float cr = crAcc[k] / wcAcc[k];
+                                  float r = y + cr;
+                                  float b = y + cb;
+                                  float g = (y - 0.299f * r - 0.114f * b) / 0.587f;
+                                  int nr = Math.max(0, Math.min(255, Math.round(r)));
+                                  int ng = Math.max(0, Math.min(255, Math.round(g)));
+                                  int nb = Math.max(0, Math.min(255, Math.round(b)));
+                                  merged[k] = 0xFF000000 | (nr << 16) | (ng << 8) | nb;
+                              }
+
+                              cleanShadowChromaInPlace(merged, w, ph);
+                              sharpenStripLumaInPlace(merged, w, ph, sharpenStrength);
+
+                              int[] rowOut = new int[w];
+                              for (int y = y0; y < y1; y++) {
+                                  System.arraycopy(merged, (y - py0) * w, rowOut, 0, w);
+                                  writer.writeRow(y, rowOut);
+                              }
+                          }
+
+                          byte[] rawOut = writer.compressJpeg(98);
+                          return copyExifTags(frames.get(refIdx), rawOut, oriTag);
+                      } finally {
+                          for (BitmapRegionDecoder d : decoders) {
+                              if (d != null) try { d.recycle(); } catch (Exception ignored) {}
+                          }
+                          if (writer != null) writer.recycle();
+                      }
+                  }
+
+                  /** Full-resolution single-frame selfie mirror and/or luma-only crisp sharpening with EXIF preserved. */
+                  private byte[] processSingleJpegBytes(byte[] bytes, boolean applyDetail, boolean mirrorSelfie) {
+                      if (!applyDetail && !mirrorSelfie) return bytes;
+                      BitmapRegionDecoder dec = null;
+                      FullResStripWriter writer = null;
+                      try {
+                          int oriTag = readExifOrientation(bytes);
+                          int rotDeg = rotationDegreesFromExif(oriTag);
+                          dec = BitmapRegionDecoder.newInstance(bytes, 0, bytes.length, false);
+                          int w = dec.getWidth();
+                          int h = dec.getHeight();
+                          writer = new FullResStripWriter(w, h, mirrorSelfie, rotDeg);
+                          BitmapFactory.Options opts = new BitmapFactory.Options();
+                          opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                          final int stripH = 256;
+                          final int pad = applyDetail ? 2 : 0;
+
+                          for (int y0 = 0; y0 < h; y0 += stripH) {
+                              int y1 = Math.min(h, y0 + stripH);
+                              int py0 = Math.max(0, y0 - pad);
+                              int py1 = Math.min(h, y1 + pad);
+                              int ph = py1 - py0;
+                              Bitmap strip = dec.decodeRegion(new Rect(0, py0, w, py1), opts);
+                              if (strip == null) continue;
+                              int[] buf = new int[w * ph];
+                              strip.getPixels(buf, 0, w, 0, 0, w, ph);
+                              strip.recycle();
+                              if (applyDetail) {
+                                  sharpenStripLumaInPlace(buf, w, ph, 0.44f);
+                              }
+                              int[] rowOut = new int[w];
+                              for (int y = y0; y < y1; y++) {
+                                  System.arraycopy(buf, (y - py0) * w, rowOut, 0, w);
+                                  writer.writeRow(y, rowOut);
+                              }
+                          }
+                          byte[] rawOut = writer.compressJpeg(98);
+                          return copyExifTags(bytes, rawOut, oriTag);
                       } catch (Exception e) {
                           return bytes;
                       } finally {
-                          if (bmp != null && !bmp.isRecycled()) bmp.recycle();
-                          if (sharp != null && !sharp.isRecycled()) sharp.recycle();
+                          if (dec != null) try { dec.recycle(); } catch (Exception ignored) {}
+                          if (writer != null) writer.recycle();
                       }
                   }
 
@@ -1234,7 +1833,8 @@ jobs:
                                   saveCopyToDcim(dngBytes, dngName, "image/x-adobe-dng");
 
                                   if ("raw+jpg".equals(format) && jpgBytes != null) {
-                                      byte[] finalJpg = wantDetail ? sharpenJpegBytes(jpgBytes) : jpgBytes;
+                                      boolean isSelfie = "user".equals(curFacing);
+                                      byte[] finalJpg = processSingleJpegBytes(jpgBytes, wantDetail, isSelfie);
                                       writeCaptureResult(reqId, finalJpg, jpgName, "image/jpeg");
                                   } else {
                                       writeCaptureResult(reqId, dngBytes, dngName, "image/x-adobe-dng");
@@ -1626,12 +2226,13 @@ jobs:
                                           }
                                       }
 
+                                      final boolean isSelfieShot = "user".equals(curFacing);
                                       if (readyFrames == null) {
                                           procExec.execute(new Runnable() {
                                               @Override
                                               public void run() {
                                                   try {
-                                                      byte[] finalBytes = wantDetail ? sharpenJpegBytes(bytes) : bytes;
+                                                      byte[] finalBytes = processSingleJpegBytes(bytes, wantDetail, isSelfieShot);
                                                       String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
                                                       String name = "IMG_" + stamp + "_" + curEquiv35mm + "mm.jpg";
                                                       writeCaptureResult(reqId, finalBytes, name, "image/jpeg");
@@ -1649,11 +2250,11 @@ jobs:
                                                   try {
                                                       byte[] outBytes;
                                                       if ("hdr".equals(procMode)) {
-                                                          notifyCaptureStatus(reqId, "Merging " + readyFrames.size() + " HDR frames…");
-                                                          outBytes = mergeHdrFrames(readyFrames, wantDetail);
+                                                          notifyCaptureStatus(reqId, "Merging " + readyFrames.size() + " HDR+ frames…");
+                                                          outBytes = mergeHdrFrames(readyFrames, wantDetail, isSelfieShot);
                                                       } else if ("denoise".equals(procMode)) {
-                                                          notifyCaptureStatus(reqId, "Reducing noise (" + readyFrames.size() + " frames)…");
-                                                          outBytes = mergeDenoiseFrames(readyFrames, wantDetail);
+                                                          notifyCaptureStatus(reqId, "Aligning & fusing " + readyFrames.size() + " frames…");
+                                                          outBytes = mergeDenoiseFrames(readyFrames, wantDetail, isSelfieShot);
                                                       } else {
                                                           notifyCaptureStatus(reqId, "Picking sharpest of " + readyFrames.size() + " frames…");
                                                           byte[] best = readyFrames.get(0);
@@ -1665,7 +2266,7 @@ jobs:
                                                                   best = frame;
                                                               }
                                                           }
-                                                          outBytes = wantDetail ? sharpenJpegBytes(best) : best;
+                                                          outBytes = processSingleJpegBytes(best, wantDetail, isSelfieShot);
                                                       }
                                                       String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
                                                       String name = "IMG_" + stamp + "_" + curEquiv35mm + "mm.jpg";
@@ -2700,9 +3301,11 @@ jobs:
                                                       Rational evStepRat = cc != null ? cc.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP) : null;
                                                       float evStep = (evStepRat != null && evStepRat.floatValue() > 0f) ? evStepRat.floatValue() : (1f / 3f);
                                                       float baseEv = (float) sJson.optDouble("evComp", 0.0);
+                                                      int[] nrModes = cc != null ? cc.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) : null;
+                                                      int[] edgeModes = cc != null ? cc.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) : null;
                                                       List<CaptureRequest> burst = new ArrayList<>();
                                                       for (int i = 0; i < burstCount; i++) {
-                                                          float stop = (burstCount == 1) ? 0f : (-1.8f + (3.6f * i) / (burstCount - 1));
+                                                          float stop = (burstCount == 1) ? 0f : (-1.6f + (3.2f * i) / (burstCount - 1));
                                                           float mult = (float) Math.pow(2.0, stop);
                                                           CaptureRequest.Builder b = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
                                                           b.addTarget(activeImageReader.getSurface());
@@ -2710,12 +3313,21 @@ jobs:
                                                           b.set(CaptureRequest.JPEG_QUALITY, (byte) 98);
                                                           int evSteps = Math.round((baseEv + stop) / evStep);
                                                           applyControlsToBuilder(b, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, "off", evSteps, mult);
+                                                          // Keep ISP detail un-smeared so our HDR+ merge & Sabre pass deliver crisp textures
+                                                          if (Build.VERSION.SDK_INT >= 23 && intArrayContains(nrModes, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)) {
+                                                              b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL);
+                                                          } else if (intArrayContains(nrModes, CameraMetadata.NOISE_REDUCTION_MODE_FAST)) {
+                                                              b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST);
+                                                          }
+                                                          if (intArrayContains(edgeModes, CameraMetadata.EDGE_MODE_OFF)) {
+                                                              b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF);
+                                                          }
                                                           if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
                                                               applyZoomOnBuilder(b, curOpenChars, curZoomRatio);
                                                           }
                                                           burst.add(b.build());
                                                       }
-                                                      notifyCaptureStatus(requestId, "Frame 1 / " + burstCount + " (HDR)…");
+                                                      notifyCaptureStatus(requestId, "Frame 1 / " + burstCount + " (HDR+)…");
                                                       activeSession.captureBurst(burst, null, camHandler);
                                                       return;
                                                   }
@@ -2723,6 +3335,9 @@ jobs:
                                                   if (wantDenoise || wantAntiBlur) {
                                                       activeBurstMode = wantDenoise ? "denoise" : "antiblur";
                                                       activeBurstExpected = burstCount;
+                                                      CameraCharacteristics cc = curTargetChars != null ? curTargetChars : curOpenChars;
+                                                      int[] nrModes = cc != null ? cc.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) : null;
+                                                      int[] edgeModes = cc != null ? cc.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) : null;
                                                       List<CaptureRequest> burst = new ArrayList<>();
                                                       for (int i = 0; i < burstCount; i++) {
                                                           CaptureRequest.Builder b = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
@@ -2730,6 +3345,17 @@ jobs:
                                                           b.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(curTargetChars));
                                                           b.set(CaptureRequest.JPEG_QUALITY, (byte) 98);
                                                           applyControlsToBuilder(b, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, flashMode, null, null);
+                                                          if (wantDenoise) {
+                                                              // Prevent phone ISP from smearing fine texture before temporal fusion
+                                                              if (Build.VERSION.SDK_INT >= 23 && intArrayContains(nrModes, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL)) {
+                                                                  b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_MINIMAL);
+                                                              } else if (intArrayContains(nrModes, CameraMetadata.NOISE_REDUCTION_MODE_FAST)) {
+                                                                  b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST);
+                                                              }
+                                                              if (intArrayContains(edgeModes, CameraMetadata.EDGE_MODE_OFF)) {
+                                                                  b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_OFF);
+                                                              }
+                                                          }
                                                           if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
                                                               applyZoomOnBuilder(b, curOpenChars, curZoomRatio);
                                                           }

@@ -187,13 +187,82 @@ const FALLBACK_FRONT_ORDER_MM = [24, 18, 32];
 
 interface LiveColorFilterMatrices {
   svgValues: string;
+  svgCurveR: string;
+  svgCurveG: string;
+  svgCurveB: string;
   androidMatrix: number[];
 }
 
+function srgbToLinearScalar(c: number): number {
+  const cl = c < 0 ? 0 : c > 1 ? 1 : c;
+  return cl <= 0.04045 ? cl / 12.92 : Math.pow((cl + 0.055) / 1.055, 2.4);
+}
+
+function linearToSrgbScalar(c: number): number {
+  const cl = c < 0 ? 0 : c > 1 ? 1 : c;
+  return cl <= 0.0031308 ? cl * 12.92 : 1.055 * Math.pow(cl, 1 / 2.4) - 0.055;
+}
+
 /**
- * Builds an accurate 4x5 RGBA color matrix directly from the film stock profile
- * (color matrix, saturation, monochrome weights, gamma contrast, toe lift, and dye balance).
- * Returns null for Natural with neutral EV/WB so zero filter overhead runs.
+ * Exact JavaScript twin of applyHDCurve() in shaderPipeline.ts so the live
+ * viewfinder and final rendered photograph share the identical film curve.
+ */
+function applyHDCurveScalar(
+  x: number,
+  toe: number,
+  gamma: number,
+  shoulder: number,
+  dMin: number,
+  dMax: number,
+): number {
+  const v = x > 0 ? x : 0;
+  const toeLifted = v + toe * 0.075 * Math.exp(-v * 6.5);
+  const g = Math.max(0.2, Math.min(4.0, gamma));
+  const base = toeLifted / 0.18;
+  const pivoted = base <= 0.00025 ? 0 : 0.18 * Math.exp(g * Math.log(base));
+  const sh = Math.max(0, Math.min(1.2, shoulder));
+  let shaped = pivoted;
+  if (sh >= 0.001) {
+    const compressed = pivoted / (1 + sh * Math.max(pivoted - 0.18, 0) * 0.85);
+    const whiteRef = 1 / (1 + sh * 0.82 * 0.85);
+    const denom = 1 + (whiteRef - 1) * 0.58;
+    shaped = compressed / denom;
+  }
+  const out = dMin + shaped * (dMax - dMin);
+  return out > 0 ? out : 0;
+}
+
+/** Solves a tiny 5x5 linear system Ax = b via Gaussian elimination with partial pivoting. */
+function solve5x5(A: number[][], b: number[]): number[] {
+  const n = 5;
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let col = 0; col < n; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < n; r++) {
+      if (Math.abs(M[r][col]) > Math.abs(M[pivot][col])) pivot = r;
+    }
+    if (pivot !== col) {
+      const tmp = M[col];
+      M[col] = M[pivot];
+      M[pivot] = tmp;
+    }
+    const diag = M[col][col];
+    if (Math.abs(diag) < 1e-9) continue;
+    for (let c = col; c <= n; c++) M[col][c] /= diag;
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const factor = M[r][col];
+      for (let c = col; c <= n; c++) M[r][c] -= factor * M[col][c];
+    }
+  }
+  return M.map((row) => row[n]);
+}
+
+/**
+ * Builds an exact shader-matched live filter for Web/Electron (`linearRGB` SVG
+ * `<feColorMatrix>` + 65-point `<feComponentTransfer>` H&D density table) AND a
+ * least-squares optimal 4x5 sRGB matrix fitted directly against shaderPipeline.ts
+ * for Android's Camera2 `ColorMatrixColorFilter`.
  */
 function buildLiveFilterMatrices(
   profileId: FilmProfileId,
@@ -206,79 +275,144 @@ function buildLiveFilterMatrices(
 
   const p = PROFILE_MAP[profileId];
   const m = p.matrix; // 3x3 row-major
-  const baseRows: number[][] = p.isMono
-    ? [
-        [p.monoWeights[0], p.monoWeights[1], p.monoWeights[2]],
-        [p.monoWeights[0], p.monoWeights[1], p.monoWeights[2]],
-        [p.monoWeights[0], p.monoWeights[1], p.monoWeights[2]],
-      ]
-    : (() => {
-        const sat = p.saturation;
-        const lwR = 0.2126;
-        const lwG = 0.7152;
-        const lwB = 0.0722;
-        const satMat = [
-          [lwR * (1 - sat) + sat, lwG * (1 - sat), lwB * (1 - sat)],
-          [lwR * (1 - sat), lwG * (1 - sat) + sat, lwB * (1 - sat)],
-          [lwR * (1 - sat), lwG * (1 - sat), lwB * (1 - sat) + sat],
-        ];
-        return [0, 1, 2].map((r) =>
-          [0, 1, 2].map(
-            (c) =>
-              satMat[r][0] * m[0 * 3 + c] +
-              satMat[r][1] * m[1 * 3 + c] +
-              satMat[r][2] * m[2 * 3 + c],
-          ),
-        );
-      })();
-
   const wbGains: [number, number, number] =
     wbMode === 'daylight'
-      ? [1.02, 1.0, 0.97]
+      ? [1.03, 1.0, 0.96]
       : wbMode === 'cloudy'
-        ? [1.08, 1.02, 0.90]
+        ? [1.14, 1.02, 0.84]
         : wbMode === 'shade'
-          ? [1.12, 1.03, 0.86]
+          ? [1.22, 1.04, 0.78]
           : wbMode === 'incandescent'
-            ? [0.88, 0.96, 1.14]
+            ? [0.79, 0.95, 1.24]
             : wbMode === 'fluorescent'
-              ? [0.96, 1.05, 1.04]
+              ? [0.94, 1.08, 1.06]
               : [1.0, 1.0, 1.0];
 
-  const evGain = hasEv ? Math.pow(2, evComp * 0.45) : 1.0;
+  const evGain = hasEv ? Math.pow(2, Math.max(-4, Math.min(4, evComp))) : 1.0;
 
-  const svgRows: number[] = [];
-  const androidRows: number[] = [];
+  // Step 1: exact linear-RGB 3x3 matrix (emulsion matrix * wb/ev, then mono/saturation)
+  const preSat: number[][] = [0, 1, 2].map((r) =>
+    [0, 1, 2].map((c) => m[r * 3 + c] * evGain * wbGains[c]),
+  );
 
-  for (let r = 0; r < 3; r++) {
-    const isNeutral = profileId === 'natural';
-    const slope = isNeutral ? 1 : Math.max(0.85, Math.min(1.52, 1 + (p.gamma[r] - 1) * 1.15));
-    const dMaxScale = isNeutral ? 1 : 1 + (p.dMax[r] - 1) * 1.45;
-    const gain = slope * dMaxScale * evGain * wbGains[r];
-    const offsetNorm = isNeutral
-      ? 0
-      : Math.max(
-          -0.25,
-          Math.min(
-            0.25,
-            (0.5 * (1 - slope) + p.toe[r] * 0.14 + p.dMin[r] * 1.4) * evGain,
-          ),
-        );
-
-    const c0 = baseRows[r][0] * gain;
-    const c1 = baseRows[r][1] * gain;
-    const c2 = baseRows[r][2] * gain;
-
-    svgRows.push(c0, c1, c2, 0, offsetNorm);
-    androidRows.push(c0, c1, c2, 0, offsetNorm * 255);
+  let linMat: number[][];
+  if (p.isMono) {
+    const mw = p.monoWeights;
+    const monoRow = [0, 1, 2].map(
+      (c) => mw[0] * preSat[0][c] + mw[1] * preSat[1][c] + mw[2] * preSat[2][c],
+    );
+    linMat = [monoRow, monoRow, monoRow];
+  } else {
+    const sat = p.saturation;
+    const lwR = 0.2126;
+    const lwG = 0.7152;
+    const lwB = 0.0722;
+    const satMat = [
+      [lwR * (1 - sat) + sat, lwG * (1 - sat), lwB * (1 - sat)],
+      [lwR * (1 - sat), lwG * (1 - sat) + sat, lwB * (1 - sat)],
+      [lwR * (1 - sat), lwG * (1 - sat), lwB * (1 - sat) + sat],
+    ];
+    linMat = [0, 1, 2].map((r) =>
+      [0, 1, 2].map(
+        (c) =>
+          satMat[r][0] * preSat[0][c] +
+          satMat[r][1] * preSat[1][c] +
+          satMat[r][2] * preSat[2][c],
+      ),
+    );
   }
 
-  svgRows.push(0, 0, 0, 1, 0);
-  androidRows.push(0, 0, 0, 1, 0);
+  // Exact SVG linearRGB feColorMatrix (4x5)
+  const svgRows = [
+    linMat[0][0], linMat[0][1], linMat[0][2], 0, 0,
+    linMat[1][0], linMat[1][1], linMat[1][2], 0, 0,
+    linMat[2][0], linMat[2][1], linMat[2][2], 0, 0,
+    0, 0, 0, 1, 0,
+  ];
+
+  // Exact 65-point linear-RGB H&D density curve tables for SVG feComponentTransfer
+  const makeCurveTable = (ch: 0 | 1 | 2): string => {
+    const vals: string[] = [];
+    const steps = 64;
+    for (let i = 0; i <= steps; i++) {
+      const x = i / steps;
+      const y =
+        profileId === 'natural'
+          ? x
+          : applyHDCurveScalar(x, p.toe[ch], p.gamma[ch], p.shoulder[ch], p.dMin[ch], p.dMax[ch]);
+      vals.push(Math.max(0, Math.min(1, y)).toFixed(4));
+    }
+    return vals.join(' ');
+  };
+
+  // Fit optimal 4x5 sRGB ColorMatrix against exact shaderPipeline output for Android preview
+  const grid = [0, 0.25, 0.5, 0.75, 1.0];
+  const XtX: number[][] = Array.from({ length: 4 }, () => [0, 0, 0, 0]);
+  // Actually fit [r, g, b, 1] (4 params per row) with tiny ridge for stability
+  const XtY: number[][] = [
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+    [0, 0, 0, 0],
+  ];
+  for (const sr of grid) {
+    for (const sg of grid) {
+      for (const sb of grid) {
+        const lr = srgbToLinearScalar(sr);
+        const lg = srgbToLinearScalar(sg);
+        const lb = srgbToLinearScalar(sb);
+        const fr = Math.max(0, linMat[0][0] * lr + linMat[0][1] * lg + linMat[0][2] * lb);
+        const fg = Math.max(0, linMat[1][0] * lr + linMat[1][1] * lg + linMat[1][2] * lb);
+        const fb = Math.max(0, linMat[2][0] * lr + linMat[2][1] * lg + linMat[2][2] * lb);
+        const cr =
+          profileId === 'natural'
+            ? fr
+            : applyHDCurveScalar(fr, p.toe[0], p.gamma[0], p.shoulder[0], p.dMin[0], p.dMax[0]);
+        const cg =
+          profileId === 'natural'
+            ? fg
+            : applyHDCurveScalar(fg, p.toe[1], p.gamma[1], p.shoulder[1], p.dMin[1], p.dMax[1]);
+        const cb =
+          profileId === 'natural'
+            ? fb
+            : applyHDCurveScalar(fb, p.toe[2], p.gamma[2], p.shoulder[2], p.dMin[2], p.dMax[2]);
+        const tr = linearToSrgbScalar(cr);
+        const tg = linearToSrgbScalar(cg);
+        const tb = linearToSrgbScalar(cb);
+        const x = [sr, sg, sb, 1];
+        for (let i = 0; i < 4; i++) {
+          for (let j = 0; j < 4; j++) XtX[i][j] += x[i] * x[j];
+          XtY[0][i] += x[i] * tr;
+          XtY[1][i] += x[i] * tg;
+          XtY[2][i] += x[i] * tb;
+        }
+      }
+    }
+  }
+  const ridge = 1e-3;
+  const A5: number[][] = [
+    [XtX[0][0] + ridge, XtX[0][1], XtX[0][2], XtX[0][3], 0],
+    [XtX[1][0], XtX[1][1] + ridge, XtX[1][2], XtX[1][3], 0],
+    [XtX[2][0], XtX[2][1], XtX[2][2] + ridge, XtX[2][3], 0],
+    [XtX[3][0], XtX[3][1], XtX[3][2], XtX[3][3] + ridge, 0],
+    [0, 0, 0, 0, 1],
+  ];
+  const rowR = solve5x5(A5, [XtY[0][0], XtY[0][1], XtY[0][2], XtY[0][3], 0]);
+  const rowG = solve5x5(A5, [XtY[1][0], XtY[1][1], XtY[1][2], XtY[1][3], 0]);
+  const rowB = solve5x5(A5, [XtY[2][0], XtY[2][1], XtY[2][2], XtY[2][3], 0]);
+
+  const androidMatrix = [
+    rowR[0], rowR[1], rowR[2], 0, rowR[3] * 255,
+    rowG[0], rowG[1], rowG[2], 0, rowG[3] * 255,
+    rowB[0], rowB[1], rowB[2], 0, rowB[3] * 255,
+    0, 0, 0, 1, 0,
+  ];
 
   return {
     svgValues: svgRows.map((n) => n.toFixed(4)).join(' '),
-    androidMatrix: androidRows,
+    svgCurveR: makeCurveTable(0),
+    svgCurveG: makeCurveTable(1),
+    svgCurveB: makeCurveTable(2),
+    androidMatrix,
   };
 }
 
@@ -2361,7 +2495,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         </div>
       </header>
 
-      {/* Inline sRGB SVG color-matrix filter for accurate real-time Web/Electron video preview */}
+      {/* Inline linearRGB SVG filter pipeline matching shaderPipeline.ts exactly */}
       {!useNativeLive && liveFilterMatrices && (
         <svg
           aria-hidden="true"
@@ -2370,8 +2504,13 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           style={{ position: 'absolute', width: 0, height: 0, overflow: 'hidden', pointerEvents: 'none' }}
         >
           <defs>
-            <filter id="filmsim-live-vf-filter" colorInterpolationFilters="sRGB">
+            <filter id="filmsim-live-vf-filter" colorInterpolationFilters="linearRGB">
               <feColorMatrix type="matrix" values={liveFilterMatrices.svgValues} />
+              <feComponentTransfer>
+                <feFuncR type="table" tableValues={liveFilterMatrices.svgCurveR} />
+                <feFuncG type="table" tableValues={liveFilterMatrices.svgCurveG} />
+                <feFuncB type="table" tableValues={liveFilterMatrices.svgCurveB} />
+              </feComponentTransfer>
             </filter>
           </defs>
         </svg>
