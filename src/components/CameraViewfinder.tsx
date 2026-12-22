@@ -55,8 +55,10 @@ import {
   NativeCameraStateEvent,
   openNativeAppSettings,
   requestNativeCameraPermission,
+  setNativeAspectRatio,
   setNativeMirrorFront,
   setNativePreviewFilter,
+  setNativePreviewRect,
   setNativePreviewTorch,
   setNativePreviewZoom,
   setNativeScreenFlashBrightness,
@@ -66,7 +68,13 @@ import {
 } from '../engine/nativeCamera';
 import { FILM_PROFILES, PROFILE_MAP } from '../engine/profiles';
 import { hasDesktopNativeSave } from '../engine/nativeSave';
-import { CameraCaptureMode, loadCameraSettings, saveCameraSettings } from '../engine/settings';
+import {
+  CAMERA_ASPECT_RATIO_OPTIONS,
+  CameraAspectRatio,
+  CameraCaptureMode,
+  loadCameraSettings,
+  saveCameraSettings,
+} from '../engine/settings';
 import { FilmProfileId, PhotoItem, UserPreset } from '../engine/types';
 import { HorizontalScroller } from './HorizontalScroller';
 
@@ -633,9 +641,17 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const [captureFormat, setCaptureFormat] = useState<CaptureFormat>(
     initialCamSettings.captureFormat,
   );
+  const [aspectRatio, setAspectRatio] = useState<CameraAspectRatio>(
+    initialCamSettings.aspectRatio,
+  );
   const [mirrorFrontCamera, setMirrorFrontCamera] = useState<boolean>(
     initialCamSettings.mirrorFrontCamera,
   );
+  const vfFrameRef = useRef<HTMLDivElement | null>(null);
+  const [vfContainerSize, setVfContainerSize] = useState<{ width: number; height: number }>({
+    width: 0,
+    height: 0,
+  });
   const [optionsOpen, setOptionsOpen] = useState(false);
   const [optionsMounted, setOptionsMounted] = useState(false);
   const [optionsTab, setOptionsTab] = useState<OptionsTab>('quick');
@@ -680,6 +696,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       gridMode,
       timerMode,
       captureFormat,
+      aspectRatio,
       captureMode,
       finalPresetId,
       finalOutputDir,
@@ -692,6 +709,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     gridMode,
     timerMode,
     captureFormat,
+    aspectRatio,
     captureMode,
     finalPresetId,
     finalOutputDir,
@@ -1199,16 +1217,45 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     };
   }, [active, clearNativeTimeout]);
 
-  // Push Manual / Comp / Selfie-Mirror controls directly into live Camera2 session
+  // Push Manual / Comp / Selfie-Mirror / Aspect-Ratio controls directly into live Camera2 session
   useEffect(() => {
     if (!active || !ready || !useNativeLive) return;
-    applyNativeControls(manualSettings, compOptions, mirrorFrontCamera);
-  }, [active, ready, useNativeLive, manualSettings, compOptions, mirrorFrontCamera]);
+    applyNativeControls(manualSettings, compOptions, mirrorFrontCamera, aspectRatio);
+  }, [active, ready, useNativeLive, manualSettings, compOptions, mirrorFrontCamera, aspectRatio]);
 
   useEffect(() => {
     if (!active || !useNativeLive) return;
     setNativeMirrorFront(mirrorFrontCamera);
   }, [active, ready, useNativeLive, mirrorFrontCamera]);
+
+  useEffect(() => {
+    if (!active || !useNativeLive) return;
+    setNativeAspectRatio(aspectRatio);
+  }, [active, ready, useNativeLive, aspectRatio]);
+
+  // Measure outer viewfinder container for exact 1:1 WYSIWYG aspect-ratio framing
+  useEffect(() => {
+    const el = vfContainerRef.current;
+    if (!el) return;
+    const update = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        setVfContainerSize((prev) =>
+          Math.abs(prev.width - r.width) < 0.5 && Math.abs(prev.height - r.height) < 0.5
+            ? prev
+            : { width: r.width, height: r.height },
+        );
+      }
+    };
+    update();
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(update);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+    window.addEventListener('resize', update);
+    return () => window.removeEventListener('resize', update);
+  }, [active]);
 
   const liveFilterMatrices = useMemo(
     () => buildLiveFilterMatrices(selectedProfileId, manualSettings.evComp, manualSettings.wbMode),
@@ -1951,10 +1998,12 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   }, [useNativeLive, activeNativeInfo]);
 
   const handleTapFocus = async (clientX: number, clientY: number) => {
-    if (!ready || error || pendingOverride || !vfContainerRef.current) return;
-    const rect = vfContainerRef.current.getBoundingClientRect();
+    const targetEl = vfFrameRef.current || vfContainerRef.current;
+    if (!ready || error || pendingOverride || !targetEl) return;
+    const rect = targetEl.getBoundingClientRect();
     const x = clientX - rect.left;
     const y = clientY - rect.top;
+    if (x < 0 || y < 0 || x > rect.width || y > rect.height) return;
     const normX = x / Math.max(1, rect.width);
     const normY = y / Math.max(1, rect.height);
 
@@ -2056,6 +2105,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             compOptions,
             (label) => setCaptureStatus(label),
             mirrorFrontCamera,
+            aspectRatio,
           );
           onCapture(file, selectedProfileId);
           onToast(
@@ -2141,15 +2191,45 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
 
       const vw = video.videoWidth;
       const vh = video.videoHeight;
-      const cropW = Math.round(vw / previewCropScale);
-      const cropH = Math.round(vh / previewCropScale);
-      const sx = Math.round((vw - cropW) / 2);
-      const sy = Math.round((vh - cropH) / 2);
+      // Compute center-crop matching the EXACT viewfinder aspect ratio frame
+      const targetCaptureAspect = (() => {
+        if (aspectRatio === 'full') return vw / Math.max(1, vh);
+        const map: Record<Exclude<CameraAspectRatio, 'full'>, [number, number]> = {
+          '4:3': [4, 3],
+          '3:2': [3, 2],
+          '16:9': [16, 9],
+          '1:1': [1, 1],
+        };
+        const [a, b] = map[aspectRatio];
+        return vh > vw ? b / a : a / b;
+      })();
 
+      const computeAspectCrop = (srcW: number, srcH: number, zoomDiv: number) => {
+        const zW = srcW / zoomDiv;
+        const zH = srcH / zoomDiv;
+        const srcRatio = zW / Math.max(1, zH);
+        let cw = zW;
+        let ch = zH;
+        if (srcRatio > targetCaptureAspect + 0.005) {
+          cw = zH * targetCaptureAspect;
+        } else if (srcRatio < targetCaptureAspect - 0.005) {
+          ch = zW / targetCaptureAspect;
+        }
+        const cwInt = Math.max(16, Math.round(cw));
+        const chInt = Math.max(16, Math.round(ch));
+        return {
+          cw: cwInt,
+          ch: chInt,
+          sx: Math.max(0, Math.round((srcW - cwInt) / 2)),
+          sy: Math.max(0, Math.round((srcH - chInt) / 2)),
+        };
+      };
+
+      const vCrop = computeAspectCrop(vw, vh, previewCropScale);
       const grabFrame = (evBoost = 0): HTMLCanvasElement | null => {
         const c = document.createElement('canvas');
-        c.width = cropW;
-        c.height = cropH;
+        c.width = vCrop.cw;
+        c.height = vCrop.ch;
         const ctx = c.getContext('2d');
         if (!ctx) return null;
         if (evBoost !== 0) {
@@ -2157,22 +2237,20 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           ctx.filter = `brightness(${factor.toFixed(3)})`;
         }
         if (facingMode === 'user' && mirrorFrontCamera) {
-          ctx.translate(cropW, 0);
+          ctx.translate(vCrop.cw, 0);
           ctx.scale(-1, 1);
         }
-        ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, cropW, cropH);
+        ctx.drawImage(video, vCrop.sx, vCrop.sy, vCrop.cw, vCrop.ch, 0, 0, vCrop.cw, vCrop.ch);
         return c;
       };
 
-      // Fast full-resolution Web ImageCapture path when no computational burst or crop is active
+      // Full-resolution native sensor ImageCapture path for crisp single shots (Web & Windows)
       const track = activeTrackRef.current;
       const canTryImageCapture =
         !compOptions.hdr &&
         !compOptions.denoise &&
         !compOptions.antiBlur &&
-        !compOptions.detail &&
         previewCropScale <= 1.01 &&
-        (facingMode === 'environment' || !mirrorFrontCamera) &&
         Boolean(track) &&
         typeof (window as unknown as { ImageCapture?: unknown }).ImageCapture === 'function';
 
@@ -2188,12 +2266,39 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           const ic = new IC(track);
           const photoBlob = await ic.takePhoto();
           if (photoBlob && photoBlob.size > 0) {
+            let finalBlob: Blob = photoBlob;
+            const needsMirror = facingMode === 'user' && mirrorFrontCamera;
+            const needsCrop = aspectRatio !== 'full';
+            const needsDetail = compOptions.detail;
+            if (needsMirror || needsCrop || needsDetail) {
+              const bmp = await createImageBitmap(photoBlob);
+              const pc = computeAspectCrop(bmp.width, bmp.height, 1);
+              const outC = document.createElement('canvas');
+              outC.width = pc.cw;
+              outC.height = pc.ch;
+              const octx = outC.getContext('2d');
+              if (octx) {
+                if (needsMirror) {
+                  octx.translate(pc.cw, 0);
+                  octx.scale(-1, 1);
+                }
+                octx.drawImage(bmp, pc.sx, pc.sy, pc.cw, pc.ch, 0, 0, pc.cw, pc.ch);
+                if (needsDetail) applyPreCaptureDetail(outC, true);
+                const processed = await new Promise<Blob | null>((res) =>
+                  outC.toBlob(res, 'image/jpeg', 0.98),
+                );
+                if (processed && processed.size > 0) finalBlob = processed;
+              }
+              bmp.close();
+              outC.width = 0;
+              outC.height = 0;
+            }
             setShutterBlink(true);
             window.setTimeout(() => setShutterBlink(false), 140);
             const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
             const safeMm = activeMmLabel.replace(/\s+/g, '');
-            const file = new File([photoBlob], `IMG_${stamp}_${safeMm}.jpg`, {
-              type: photoBlob.type || 'image/jpeg',
+            const file = new File([finalBlob], `IMG_${stamp}_${safeMm}.jpg`, {
+              type: finalBlob.type || 'image/jpeg',
             });
             onCapture(file, selectedProfileId);
             onToast(`Captured ${activeMmLabel}`, 'success');
@@ -2327,6 +2432,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     manualSettings,
     compOptions,
     mirrorFrontCamera,
+    aspectRatio,
     disableTorch,
     enableTorch,
     stopStream,
@@ -2428,10 +2534,68 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     timerMode > 0 ||
     gridMode !== 'off' ||
     captureFormat !== 'jpg' ||
+    aspectRatio !== 'full' ||
     manualSettings.mode === 'manual' ||
     compEnabledCount > 0 ||
     captureMode === 'final' ||
     selectedProfileId !== 'natural';
+
+  // Exact 1:1 WYSIWYG viewfinder frame size inside vfContainerRef
+  const vfFrameRect = useMemo(() => {
+    const cw = vfContainerSize.width;
+    const ch = vfContainerSize.height;
+    if (cw <= 0 || ch <= 0) return null;
+    const isPortraitContainer = ch > cw;
+    let targetRatio: number;
+    if (aspectRatio === 'full') {
+      if (useNativeLive && activeNativeInfo?.jpegWidth && activeNativeInfo?.jpegHeight) {
+        const hi = Math.max(activeNativeInfo.jpegWidth, activeNativeInfo.jpegHeight);
+        const lo = Math.min(activeNativeInfo.jpegWidth, activeNativeInfo.jpegHeight);
+        targetRatio = isPortraitContainer ? lo / hi : hi / lo;
+      } else if (!useNativeLive && webRes && webRes.width > 0 && webRes.height > 0) {
+        targetRatio = webRes.width / webRes.height;
+      } else {
+        targetRatio = isPortraitContainer ? 3 / 4 : 4 / 3;
+      }
+    } else {
+      const map: Record<Exclude<CameraAspectRatio, 'full'>, [number, number]> = {
+        '4:3': [4, 3],
+        '3:2': [3, 2],
+        '16:9': [16, 9],
+        '1:1': [1, 1],
+      };
+      const [a, b] = map[aspectRatio];
+      targetRatio = isPortraitContainer ? b / a : a / b;
+    }
+    const containerRatio = cw / Math.max(1, ch);
+    if (containerRatio > targetRatio) {
+      return { width: Math.round(ch * targetRatio), height: Math.round(ch) };
+    }
+    return { width: Math.round(cw), height: Math.round(cw / targetRatio) };
+  }, [vfContainerSize, aspectRatio, useNativeLive, activeNativeInfo, webRes]);
+
+  // Keep native Camera2 TextureView matrix locked to the exact 1:1 WYSIWYG frame box
+  useEffect(() => {
+    if (!active || !useNativeLive || !ready) return;
+    const syncRect = () => {
+      const el = vfFrameRef.current;
+      if (!el) return;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      if (vw <= 0 || vh <= 0) return;
+      const r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return;
+      setNativePreviewRect(r.left / vw, r.top / vh, r.width / vw, r.height / vh);
+    };
+    const raf = window.requestAnimationFrame(syncRect);
+    const settle = window.setTimeout(syncRect, 240);
+    window.addEventListener('resize', syncRect);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.clearTimeout(settle);
+      window.removeEventListener('resize', syncRect);
+    };
+  }, [active, useNativeLive, ready, vfFrameRect, aspectRatio]);
 
   const formatLabel =
     captureFormat === 'raw+jpg' ? 'RAW+JPG' : captureFormat === 'raw' ? 'RAW' : 'JPG';
@@ -2891,6 +3055,39 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                           />
                         </span>
                       </button>
+
+                      {/* Aspect Ratio Selector */}
+                      <div className="space-y-2 pt-2">
+                        <div className="flex items-center justify-between">
+                          <span className="text-xs font-medium text-[#e4e4e7]">Aspect ratio</span>
+                          <span className="text-[11px] font-mono text-[#8a8a93]">
+                            {aspectRatio === 'full' ? 'Native sensor' : aspectRatio}
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-5 gap-1 p-1 rounded-2xl bg-white/[0.05]">
+                          {CAMERA_ASPECT_RATIO_OPTIONS.map((opt) => {
+                            const activeOpt = aspectRatio === opt.id;
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                onClick={() => {
+                                  setAspectRatio(opt.id);
+                                  showHudPulse(opt.id === 'full' ? 'Full sensor' : `${opt.label} frame`);
+                                }}
+                                aria-pressed={activeOpt}
+                                className={`vf-press min-h-[38px] rounded-xl text-[11px] font-mono font-medium transition-colors ${
+                                  activeOpt
+                                    ? 'bg-[#e85d2a] text-white shadow'
+                                    : 'text-[#a1a1aa] hover:text-white hover:bg-white/[0.08]'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
                     </div>
 
                     {/* Quick Summary Row: jump directly to Exposure / Compute / Film */}
@@ -3527,74 +3724,103 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           </div>
         ) : (
           <>
-            {!useNativeLive && (
-              <video
-                ref={videoRef}
-                playsInline
-                muted
-                autoPlay
-                onLoadedMetadata={() => {
-                  const v = videoRef.current;
-                  if (v) {
-                    v.play().catch(() => {});
-                    if (v.videoWidth > 0 && v.videoHeight > 0) {
+            {/* Exact 1:1 WYSIWYG Aspect-Ratio Frame Box */}
+            <div
+              ref={vfFrameRef}
+              className="relative overflow-hidden flex items-center justify-center transition-[width,height] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)]"
+              style={{
+                ...(vfFrameRect
+                  ? { width: vfFrameRect.width, height: vfFrameRect.height }
+                  : { width: '100%', height: '100%' }),
+                boxShadow: useNativeLive && ready ? '0 0 0 9999px #050506' : undefined,
+              }}
+            >
+              {!useNativeLive && (
+                <video
+                  ref={videoRef}
+                  playsInline
+                  muted
+                  autoPlay
+                  onLoadedMetadata={() => {
+                    const v = videoRef.current;
+                    if (v) {
+                      v.play().catch(() => {});
+                      if (v.videoWidth > 0 && v.videoHeight > 0) {
+                        setWebRes({ width: v.videoWidth, height: v.videoHeight });
+                      }
+                    }
+                  }}
+                  onPlaying={() => {
+                    const v = videoRef.current;
+                    if (v && v.videoWidth > 0 && v.videoHeight > 0) {
                       setWebRes({ width: v.videoWidth, height: v.videoHeight });
                     }
-                  }
-                }}
-                onPlaying={() => {
-                  const v = videoRef.current;
-                  if (v && v.videoWidth > 0 && v.videoHeight > 0) {
-                    setWebRes({ width: v.videoWidth, height: v.videoHeight });
-                  }
-                  setReady(true);
-                  setSwitchingLabel(null);
-                }}
-                className={`vf-video-layer w-full h-full object-cover ${
-                  vfPinching ? '' : 'transition-transform duration-150 ease-[cubic-bezier(0.16,1,0.3,1)]'
-                }`}
-                style={{
-                  filter: liveFilterMatrices ? 'url(#filmsim-live-vf-filter)' : 'none',
-                  transform: `${facingMode === 'user' && mirrorFrontCamera ? 'scaleX(-1) ' : ''}scale(${previewCropScale}) translateZ(0)`,
-                }}
-              />
-            )}
+                    setReady(true);
+                    setSwitchingLabel(null);
+                  }}
+                  className={`vf-video-layer w-full h-full object-cover ${
+                    vfPinching ? '' : 'transition-transform duration-150 ease-[cubic-bezier(0.16,1,0.3,1)]'
+                  }`}
+                  style={{
+                    filter: liveFilterMatrices ? 'url(#filmsim-live-vf-filter)' : 'none',
+                    transform: `${facingMode === 'user' && mirrorFrontCamera ? 'scaleX(-1) ' : ''}scale(${previewCropScale}) translateZ(0)`,
+                  }}
+                />
+              )}
+
+              {/* Subtle crisp border around active capture frame */}
+              {ready && (
+                <div
+                  className="pointer-events-none absolute inset-0 border border-white/[0.12]"
+                  aria-hidden="true"
+                />
+              )}
+
+              {/* Composition Grid (locked to exact capture frame) */}
+              {ready && gridMode !== 'off' && (
+                <div
+                  key={gridMode}
+                  className="vf-grid-enter pointer-events-none absolute inset-0 opacity-25"
+                  aria-hidden="true"
+                >
+                  {gridMode === 'thirds' ? (
+                    <div className="w-full h-full grid grid-cols-3 grid-rows-3">
+                      <div className="border-r border-b border-white/70" />
+                      <div className="border-r border-b border-white/70" />
+                      <div className="border-b border-white/70" />
+                      <div className="border-r border-b border-white/70" />
+                      <div className="border-r border-b border-white/70" />
+                      <div className="border-b border-white/70" />
+                      <div className="border-r border-white/70" />
+                      <div className="border-r border-white/70" />
+                      <div />
+                    </div>
+                  ) : (
+                    <>
+                      <div className="absolute top-0 bottom-0 left-[38.2%] w-px bg-white/70" />
+                      <div className="absolute top-0 bottom-0 left-[61.8%] w-px bg-white/70" />
+                      <div className="absolute left-0 right-0 top-[38.2%] h-px bg-white/70" />
+                      <div className="absolute left-0 right-0 top-[61.8%] h-px bg-white/70" />
+                    </>
+                  )}
+                </div>
+              )}
+
+              {/* Tap-to-focus reticle (mapped to exact capture frame) */}
+              {focusRing && (
+                <div
+                  key={focusRing.key}
+                  className="pointer-events-none absolute w-16 h-16 -translate-x-1/2 -translate-y-1/2 border border-[#f6b73c] rounded-lg filmsim-focus-pop"
+                  style={{ left: focusRing.x, top: focusRing.y }}
+                />
+              )}
+            </div>
 
             {!ready && (
               <ApertureLoader
                 label={switchingLabel || 'Opening camera…'}
                 detail={activeMmLabel}
               />
-            )}
-
-            {/* Composition Grid */}
-            {ready && gridMode !== 'off' && (
-              <div
-                key={gridMode}
-                className="vf-grid-enter pointer-events-none absolute inset-0 opacity-25"
-                aria-hidden="true"
-              >
-                {gridMode === 'thirds' ? (
-                  <div className="w-full h-full grid grid-cols-3 grid-rows-3">
-                    <div className="border-r border-b border-white/70" />
-                    <div className="border-r border-b border-white/70" />
-                    <div className="border-b border-white/70" />
-                    <div className="border-r border-b border-white/70" />
-                    <div className="border-r border-b border-white/70" />
-                    <div className="border-b border-white/70" />
-                    <div className="border-r border-white/70" />
-                    <div className="border-r border-white/70" />
-                    <div />
-                  </div>
-                ) : (
-                  <>
-                    <div className="absolute top-0 bottom-0 left-[38.2%] w-px bg-white/70" />
-                    <div className="absolute top-0 bottom-0 left-[61.8%] w-px bg-white/70" />
-                    <div className="absolute left-0 right-0 top-[38.2%] h-px bg-white/70" />
-                    <div className="absolute left-0 right-0 top-[61.8%] h-px bg-white/70" />
-                  </>
-                )}
-              </div>
             )}
 
             {/* Ultrawide native capture note (only when Android WebView hides 0.5x live stream) */}
@@ -3618,15 +3844,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 <span className="w-2 h-2 rounded-full bg-[#e85d2a] animate-pulse" />
                 {captureStatus}
               </div>
-            )}
-
-            {/* Tap-to-focus reticle */}
-            {focusRing && (
-              <div
-                key={focusRing.key}
-                className="pointer-events-none absolute w-16 h-16 -translate-x-1/2 -translate-y-1/2 border border-[#f6b73c] rounded-lg filmsim-focus-pop"
-                style={{ left: focusRing.x, top: focusRing.y }}
-              />
             )}
 
             {/* Transient feedback HUD cue when changing lens or quick settings */}

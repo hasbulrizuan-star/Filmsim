@@ -141,6 +141,8 @@ export interface AndroidCameraBridge {
   setNativeZoom?: (zoomRatio: number) => number;
   setNativePreviewFilter?: (matrixCsv: string) => void;
   setNativeMirrorFront?: (enabled: boolean) => void;
+  setNativeAspectRatio?: (ratio: string) => void;
+  setNativePreviewRect?: (normL: number, normT: number, normW: number, normH: number) => void;
   focusNativeAt?: (normX: number, normY: number) => void;
   isSceneDark?: () => boolean;
   applyCameraControls?: (controlsJson: string) => void;
@@ -292,16 +294,37 @@ export function setNativeMirrorFront(enabled: boolean): void {
   }
 }
 
+export function setNativeAspectRatio(ratio: string): void {
+  try {
+    window.AndroidFilmSim?.setNativeAspectRatio?.(ratio || 'full');
+  } catch {
+    // Ignore on older bridges / web browsers
+  }
+}
+
+export function setNativePreviewRect(
+  normL: number,
+  normT: number,
+  normW: number,
+  normH: number,
+): void {
+  try {
+    window.AndroidFilmSim?.setNativePreviewRect?.(normL, normT, normW, normH);
+  } catch {
+    // Ignore on older bridges / web browsers
+  }
+}
+
 export function applyNativeControls(
   settings: ManualCameraSettings,
   comp: CompPhotoOptions,
   mirrorFrontCamera?: boolean,
+  aspectRatio?: string,
 ): void {
   try {
-    const payload =
-      typeof mirrorFrontCamera === 'boolean'
-        ? { settings, comp, mirrorSelfie: mirrorFrontCamera }
-        : { settings, comp };
+    const payload: Record<string, unknown> = { settings, comp };
+    if (typeof mirrorFrontCamera === 'boolean') payload.mirrorSelfie = mirrorFrontCamera;
+    if (typeof aspectRatio === 'string' && aspectRatio) payload.aspectRatio = aspectRatio;
     window.AndroidFilmSim?.applyCameraControls?.(JSON.stringify(payload));
   } catch {
     // Ignore on older bridges / web browsers
@@ -454,6 +477,7 @@ export async function captureNativeLiveStill(
   comp: CompPhotoOptions = DEFAULT_COMP_OPTIONS,
   onStatus?: (label: string) => void,
   mirrorFrontCamera?: boolean,
+  aspectRatio?: string,
 ): Promise<File> {
   const bridge = window.AndroidFilmSim;
   if (!bridge?.captureNativeStill && !bridge?.captureNativeStillPro) {
@@ -485,10 +509,9 @@ export async function captureNativeLiveStill(
 
     try {
       if (typeof bridge.captureNativeStillPro === 'function') {
-        const payload =
-          typeof mirrorFrontCamera === 'boolean'
-            ? { settings, comp, mirrorSelfie: mirrorFrontCamera }
-            : { settings, comp };
+        const payload: Record<string, unknown> = { settings, comp };
+        if (typeof mirrorFrontCamera === 'boolean') payload.mirrorSelfie = mirrorFrontCamera;
+        if (typeof aspectRatio === 'string' && aspectRatio) payload.aspectRatio = aspectRatio;
         bridge.captureNativeStillPro(
           flashMode,
           format,

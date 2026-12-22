@@ -305,19 +305,21 @@ export function blendDenoiseFrames(frames: HTMLCanvasElement[]): HTMLCanvasEleme
   const accWY = new Float32Array(nPx);
   const accWC = new Float32Array(nPx);
 
+  // Seed with strong anchor bias (2.2) so the sharpest frame locks fine edges in place
   for (let p = 0, o = 0; p < nPx; p++, o += 4) {
     const r = refData[o];
     const g = refData[o + 1];
     const b = refData[o + 2];
     const y = 0.299 * r + 0.587 * g + 0.114 * b;
-    accY[p] = y;
-    accCb[p] = b - y;
-    accCr[p] = r - y;
-    accWY[p] = 1.0;
-    accWC[p] = 1.0;
+    accY[p] = y * 2.2;
+    accCb[p] = (b - y) * 1.4;
+    accCr[p] = (r - y) * 1.4;
+    accWY[p] = 2.2;
+    accWC[p] = 1.4;
   }
 
-  const baseSigma = Math.max(4.5, refProxy.noiseSigma * 1.45);
+  // Tighter luma sigma preserves crisp texture while wider chroma sigma kills color noise cleanly
+  const baseSigma = Math.max(3.6, refProxy.noiseSigma * 1.12);
   const maxSharp = Math.max(1e-3, bestSharp);
 
   for (let f = 0; f < frames.length; f++) {
@@ -340,8 +342,8 @@ export function blendDenoiseFrames(frames: HTMLCanvasElement[]): HTMLCanvasEleme
       refProxy.mean,
       proxies[f].mean,
     );
-    // Higher prior weight for sharper frames so soft frames never blur crisp detail
-    const sharpRatio = Math.max(0.35, Math.min(1.0, proxies[f].sharpness / maxSharp));
+    const sharpRatio = Math.max(0.25, Math.min(1.0, Math.pow(proxies[f].sharpness / maxSharp, 1.35)));
+    const wStride = w * 4;
 
     for (let y = 0; y < h; y++) {
       const my = y + shift.dy;
@@ -362,23 +364,33 @@ export function blendDenoiseFrames(frames: HTMLCanvasElement[]): HTMLCanvasEleme
         const cbM = b - yM;
         const crM = r - yM;
 
-        const yRef = accY[p]; // base Y before dividing by weight (since accWY starts at 1.0)
-        const baseY = yRef / accWY[p];
-        const baseCb = accCb[p] / accWC[p];
-        const baseCr = accCr[p] / accWC[p];
+        const baseY = 0.299 * refData[ro] + 0.587 * refData[ro + 1] + 0.114 * refData[ro + 2];
+        const baseCb = refData[ro + 2] - baseY;
+        const baseCr = refData[ro] - baseY;
 
-        // Noise-adaptive sigma: stronger merging in noisy shadows, tighter on bright detail
-        const lumNorm = baseY / 255;
-        const kY = baseSigma * (0.65 + 0.95 * (1 - lumNorm));
-        const kC = kY * 1.75;
+        // Edge-aware luma weight: keep anchor edges razor sharp, merge flat noisy shadows strongly
+        let edgeMag = 0;
+        if (x > 0 && x < w - 1 && y > 0 && y < h - 1) {
+          const yL = 0.299 * refData[ro - 4] + 0.587 * refData[ro - 3] + 0.114 * refData[ro - 2];
+          const yR = 0.299 * refData[ro + 4] + 0.587 * refData[ro + 5] + 0.114 * refData[ro + 6];
+          const yU = 0.299 * refData[ro - wStride] + 0.587 * refData[ro - wStride + 1] + 0.114 * refData[ro - wStride + 2];
+          const yD = 0.299 * refData[ro + wStride] + 0.587 * refData[ro + wStride + 1] + 0.114 * refData[ro + wStride + 2];
+          edgeMag = Math.abs(yR - yL) + Math.abs(yD - yU);
+        }
+        const edgeProtect = 1 / (1 + edgeMag * 0.045);
+
+        const lumNorm = baseY * 0.00392157;
+        const kY = baseSigma * (0.55 + 0.9 * (1 - lumNorm));
+        const kC = baseSigma * (1.8 + 1.4 * (1 - lumNorm));
 
         const dY = yM - baseY;
         const dC = Math.abs(cbM - baseCb) + Math.abs(crM - baseCr);
 
         const normY = dY / kY;
         const normC = dC / kC;
-        const wY = sharpRatio / (1 + normY * normY);
-        const wC = sharpRatio / (1 + normC * normC);
+        // Reject ghosting/misaligned luma hard so edges NEVER smear
+        const wY = normY * normY > 9 ? 0 : (sharpRatio * edgeProtect) / (1 + normY * normY * 1.35);
+        const wC = normC * normC > 12 ? 0 : (sharpRatio * 1.2) / (1 + normC * normC);
 
         accY[p] += yM * wY;
         accWY[p] += wY;
@@ -443,8 +455,8 @@ export function blendDenoiseFrames(frames: HTMLCanvasElement[]): HTMLCanvasEleme
   }
 
   outCtx.putImageData(refImg, 0, 0);
-  // Subtle Pixel-style luma-only crispness recovery
-  applyPreCaptureDetailStrength(out, 0.22);
+  // Crisp GCam Sabre-inspired dual-radius luma micro-detail recovery
+  applyPreCaptureDetailStrength(out, 0.55);
   return out;
 }
 
@@ -517,7 +529,9 @@ export function blendHdrFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
       dy = refShift.dy;
     }
 
-    const anchorBoost = f === refIdx ? 1.15 : 1.0;
+    const isAnchor = f === refIdx;
+    const anchorBoost = isAnchor ? 2.15 : 1.0;
+    const gain = !isAnchor && proxies[f].mean > 8 ? refProxy.mean / proxies[f].mean : 1;
     const w8 = w * 8;
     for (let y = 0; y < h; y++) {
       const my = y + dy;
@@ -530,13 +544,30 @@ export function blendHdrFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
         const mx = x + dx;
         if (mx < 0 || mx >= w) continue;
         const p = rRow + x;
+        const ro = p * 4;
         const mo = (mRow + mx) * 4;
         const rv = d[mo];
         const gv = d[mo + 1];
         const bv = d[mo + 2];
 
-        const lumIdx = (0.2126 * rv + 0.7152 * gv + 0.0722 * bv) | 0;
+        const lum = 0.2126 * rv + 0.7152 * gv + 0.0722 * bv;
+        const lumIdx = lum | 0;
         const wellExp = WELL_EXP_LUT[lumIdx > 255 ? 255 : lumIdx];
+
+        // Ghost/misalignment rejection against anchor outside extreme highlight/shadow recovery zones
+        let ghostW = 1.0;
+        if (!isAnchor) {
+          const refLum = 0.2126 * refData[ro] + 0.7152 * refData[ro + 1] + 0.0722 * refData[ro + 2];
+          if (refLum > 55 && refLum < 210) {
+            const diff = Math.abs(lum * gain - refLum);
+            if (diff > 48) continue;
+            if (diff > 20) ghostW = Math.max(0.15, 1 - (diff - 20) / 32);
+          }
+          // Prefer bracketed frames specifically where the anchor is clipped or crushed
+          if (refLum >= 205 && lum < 235) ghostW *= 1.85;
+          else if (refLum <= 62 && lum > 22) ghostW *= 1.75;
+          else ghostW *= 0.6;
+        }
 
         // Local contrast weight via fast 2px luminance gradient
         const mxL = mx > 1 ? mo - 8 : mo;
@@ -548,14 +579,14 @@ export function blendHdrFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
         const lumU = 0.299 * d[myU] + 0.587 * d[myU + 1] + 0.114 * d[myU + 2];
         const lumD = 0.299 * d[myD] + 0.587 * d[myD + 1] + 0.114 * d[myD + 2];
         const grad = (Math.abs(lumR - lumL) + Math.abs(lumD - lumU)) * 0.0019607843;
-        const contrastW = 0.35 + grad * 1.4;
+        const contrastW = 0.35 + grad * 1.8;
 
         // Saturation weight (prefers rich color over clipped grey)
         const mxC = rv > gv ? (rv > bv ? rv : bv) : gv > bv ? gv : bv;
         const mnC = rv < gv ? (rv < bv ? rv : bv) : gv < bv ? gv : bv;
         const satW = 0.55 + (mxC - mnC) * 0.0025490196;
 
-        const wt = wellExp * contrastW * satW * anchorBoost;
+        const wt = wellExp * contrastW * satW * anchorBoost * ghostW;
         accR[p] += rv * wt;
         accG[p] += gv * wt;
         accB[p] += bv * wt;
@@ -577,8 +608,8 @@ export function blendHdrFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
     od[o + 3] = 255;
   }
   outCtx.putImageData(outImg, 0, 0);
-  // Crisp micro-detail recovery
-  applyPreCaptureDetailStrength(out, 0.2);
+  // Crisp micro-detail + local clarity recovery
+  applyPreCaptureDetailStrength(out, 0.52);
   return out;
 }
 
@@ -591,7 +622,7 @@ function applyPreCaptureDetailStrength(canvas: HTMLCanvasElement, strength: numb
   if (!ctx) return;
   const w = canvas.width;
   const h = canvas.height;
-  if (w <= 4 || h <= 4) return;
+  if (w <= 8 || h <= 8) return;
   const img = ctx.getImageData(0, 0, w, h);
   const d = img.data;
   const nPx = w * h;
@@ -600,24 +631,45 @@ function applyPreCaptureDetailStrength(canvas: HTMLCanvasElement, strength: numb
     luma[p] = 0.299 * d[o] + 0.587 * d[o + 1] + 0.114 * d[o + 2];
   }
 
+  const w3 = w * 3;
+  const clarityGain = strength * 0.3;
   for (let y = 1; y < h - 1; y++) {
     const row = y * w;
+    const canWide = y >= 3 && y < h - 3;
     for (let x = 1; x < w - 1; x++) {
       const p = row + x;
       const c = luma[p];
-      const blur =
+      // Fine r=1 micro-texture unsharp mask
+      const blurFine =
         (luma[p - w] + luma[p + w] + luma[p - 1] + luma[p + 1]) * 0.15 +
         (luma[p - w - 1] + luma[p - w + 1] + luma[p + w - 1] + luma[p + w + 1]) * 0.05 +
         c * 0.2;
-      const detail = c - blur;
-      const absD = Math.abs(detail);
-      // Soft noise coring: suppress grain in flat low-light regions
-      const coreThresh = c < 65 ? 3.2 : 1.6;
-      if (absD < coreThresh) continue;
-      const cored = detail > 0 ? detail - coreThresh : detail + coreThresh;
-      // Smooth halo clamp so high-contrast edges stay crisp with zero ringing
-      const clamped = cored / (1 + absD * 0.042);
-      const delta = clamped * strength;
+      const detail = c - blurFine;
+      const absD = detail >= 0 ? detail : -detail;
+      const coreThresh = c < 55 ? 2.6 : 1.1;
+      let delta = 0;
+      if (absD > coreThresh) {
+        const cored = detail > 0 ? detail - coreThresh : detail + coreThresh;
+        delta = (cored / (1 + absD * 0.036)) * strength;
+      }
+
+      // Medium r=3 local clarity pop (stock-camera / GCam crispness)
+      if (canWide && x >= 3 && x < w - 3) {
+        const blurWide =
+          (luma[p - w3] + luma[p + w3] + luma[p - 3] + luma[p + 3]) * 0.16 +
+          (luma[p - w3 - 3] + luma[p - w3 + 3] + luma[p + w3 - 3] + luma[p + w3 + 3]) * 0.09;
+        const cl = c - blurWide;
+        const absCl = cl >= 0 ? cl : -cl;
+        if (absCl > 2.4) {
+          const clCored = cl > 0 ? cl - 2.4 : cl + 2.4;
+          delta += (clCored / (1 + absCl * 0.045)) * clarityGain;
+        }
+      }
+
+      if (delta === 0) continue;
+      // Smooth global clamp prevents hard-edge ringing
+      if (delta > 34) delta = 34;
+      else if (delta < -34) delta = -34;
       const o = p * 4;
       const nr = d[o] + delta;
       const ng = d[o + 1] + delta;
@@ -631,9 +683,9 @@ function applyPreCaptureDetailStrength(canvas: HTMLCanvasElement, strength: numb
 }
 
 /**
- * Applies optional crisp GCam-inspired luma-only detail enhancement onto a captured canvas.
+ * Applies optional crisp GCam-inspired dual-radius luma-only detail enhancement onto a captured canvas.
  */
 export function applyPreCaptureDetail(canvas: HTMLCanvasElement, detail: boolean): void {
   if (!detail) return;
-  applyPreCaptureDetailStrength(canvas, 0.42);
+  applyPreCaptureDetailStrength(canvas, 0.72);
 }

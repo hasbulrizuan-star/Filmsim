@@ -21,6 +21,16 @@ const VALID_BURST: BurstCount[] = [2, 3, 5, 7];
 const VALID_WB = ['auto', 'daylight', 'cloudy', 'shade', 'incandescent', 'fluorescent'] as const;
 const VALID_PROFILES = new Set<string>(FILM_PROFILES.map((p) => p.id));
 
+const VALID_ASPECT_RATIOS = ['full', '4:3', '3:2', '16:9', '1:1'] as const;
+export type CameraAspectRatio = (typeof VALID_ASPECT_RATIOS)[number];
+export const CAMERA_ASPECT_RATIO_OPTIONS: { id: CameraAspectRatio; label: string }[] = [
+  { id: 'full', label: 'Full' },
+  { id: '4:3', label: '4:3' },
+  { id: '3:2', label: '3:2' },
+  { id: '16:9', label: '16:9' },
+  { id: '1:1', label: '1:1' },
+];
+
 export type SavedGridMode = (typeof VALID_GRID)[number];
 export type SavedTimerMode = (typeof VALID_TIMER)[number];
 export type CameraCaptureMode = 'queue' | 'final';
@@ -30,6 +40,7 @@ export interface PersistedCameraSettings {
   gridMode: SavedGridMode;
   timerMode: SavedTimerMode;
   captureFormat: CaptureFormat;
+  aspectRatio: CameraAspectRatio;
   captureMode: CameraCaptureMode;
   finalPresetId: string | null;
   finalOutputDir: string | null;
@@ -50,6 +61,7 @@ export const DEFAULT_CAMERA_SETTINGS: PersistedCameraSettings = {
   gridMode: 'thirds',
   timerMode: 0,
   captureFormat: 'jpg',
+  aspectRatio: 'full',
   captureMode: 'queue',
   finalPresetId: null,
   finalOutputDir: null,
@@ -87,6 +99,11 @@ export function loadCameraSettings(): PersistedCameraSettings {
     const captureFormat = VALID_FORMAT.includes(p.captureFormat as CaptureFormat)
       ? (p.captureFormat as CaptureFormat)
       : 'jpg';
+    const aspectRatio: CameraAspectRatio = VALID_ASPECT_RATIOS.includes(
+      p.aspectRatio as CameraAspectRatio,
+    )
+      ? (p.aspectRatio as CameraAspectRatio)
+      : 'full';
     const captureMode: CameraCaptureMode = p.captureMode === 'final' ? 'final' : 'queue';
     const finalPresetId =
       typeof p.finalPresetId === 'string' && p.finalPresetId.trim() ? p.finalPresetId : null;
@@ -126,6 +143,7 @@ export function loadCameraSettings(): PersistedCameraSettings {
       gridMode,
       timerMode,
       captureFormat,
+      aspectRatio,
       captureMode,
       finalPresetId,
       finalOutputDir,
