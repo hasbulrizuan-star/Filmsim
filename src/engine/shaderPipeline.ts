@@ -12,8 +12,15 @@ import {
   hasAnyToneCurveEdit,
   HSL_CHANNELS,
   LutData,
+  MaskItem,
   Mat3,
 } from './types';
+
+export interface PackedMaskTexData {
+  w: number;
+  h: number;
+  data: Uint8Array;
+}
 
 export interface RenderParams {
   profileId: FilmProfile['id'];
@@ -24,6 +31,12 @@ export interface RenderParams {
   lutStrength: number;
   compareOriginal: boolean;
   showClipping?: boolean;
+  masks?: MaskItem[];
+  maskTex0?: PackedMaskTexData | null;
+  maskTex1?: PackedMaskTexData | null;
+  maskTexToken?: number;
+  maskOverlayIndex?: number; // -1 = off, 0..7 = enabled mask index
+  maskOverlayMode?: 'red' | 'bw';
 }
 
 function toColumnMajor(m: Mat3): Float32Array {
@@ -336,6 +349,16 @@ uniform float uChromaticAberr;
 uniform float uShowClipping;
 uniform vec2 uResolution;
 
+uniform sampler2D uMaskTex0;
+uniform sampler2D uMaskTex1;
+uniform float uMaskCount;
+uniform float uMaskOverlayIdx;
+uniform float uMaskOverlayBw;
+uniform vec4 uMaskA[8]; // (amount, exposureEV, contrast, saturation)
+uniform vec4 uMaskB[8]; // (highlights, shadows, whites, blacks)
+uniform vec4 uMaskC[8]; // (warmth, tint, clarity, dehaze)
+uniform vec4 uMaskD[8]; // (texture, invert, 0, 0)
+
 ${COMMON_MATH_GLSL}
 
 vec3 sampleLutSlice(vec2 rg, float slice) {
@@ -624,6 +647,105 @@ void main() {
     outSrgb = clamp(outSrgb, 0.0, 1.0);
   }
 
+  // Local Masking Adjustments (up to 8 enabled masks packed across 2 RGBA textures)
+  float overlayMaskVal = 0.0;
+  if (uMaskCount > 0.5) {
+    vec2 mUv = vec2(vUv.x, 1.0 - vUv.y);
+    vec4 pack0 = texture2D(uMaskTex0, mUv);
+    vec4 pack1 = uMaskCount > 4.5 ? texture2D(uMaskTex1, mUv) : vec4(0.0);
+
+    // Precompute single cheap local-contrast estimate only when needed
+    vec3 mBlurred = vec3(0.0);
+    bool haveBlur = false;
+    vec2 mStep = texel * clamp(max(uResolution.x, uResolution.y) / 360.0, 1.5, 6.0);
+
+    for (int i = 0; i < 8; i++) {
+      float fi = float(i);
+      if (fi >= uMaskCount) break;
+      float rawM = 0.0;
+      if (i == 0) rawM = pack0.r;
+      else if (i == 1) rawM = pack0.g;
+      else if (i == 2) rawM = pack0.b;
+      else if (i == 3) rawM = pack0.a;
+      else if (i == 4) rawM = pack1.r;
+      else if (i == 5) rawM = pack1.g;
+      else if (i == 6) rawM = pack1.b;
+      else rawM = pack1.a;
+
+      vec4 mD = uMaskD[i];
+      if (mD.y > 0.5) rawM = 1.0 - rawM;
+
+      if (abs(fi - uMaskOverlayIdx) < 0.25) {
+        overlayMaskVal = rawM;
+      }
+
+      vec4 mA = uMaskA[i];
+      float wMask = clamp(rawM * mA.x, 0.0, 1.0);
+      if (wMask < 0.002) continue;
+
+      vec4 mB = uMaskB[i];
+      vec4 mC = uMaskC[i];
+      bool hasLocalAdj =
+        abs(mA.y) > 0.002 || abs(mA.z) > 0.002 || abs(mA.w) > 0.002 ||
+        abs(mB.x) > 0.002 || abs(mB.y) > 0.002 || abs(mB.z) > 0.002 || abs(mB.w) > 0.002 ||
+        abs(mC.x) > 0.002 || abs(mC.y) > 0.002 || abs(mC.z) > 0.002 || abs(mC.w) > 0.002 ||
+        abs(mD.x) > 0.002;
+      if (!hasLocalAdj) continue;
+
+      vec3 ml = srgbToLinear(outSrgb);
+      if (abs(mC.x) > 0.002 || abs(mC.y) > 0.002) {
+        ml = applyWhiteBalance(ml, mC.x, mC.y);
+      }
+      if (abs(mA.y) > 0.002) {
+        ml *= exp2(clamp(mA.y, -4.0, 4.0));
+      }
+      if (abs(mC.w) > 0.002) {
+        float dh = mC.w;
+        if (dh > 0.0) {
+          ml = max(ml - vec3(dh * 0.028), vec3(0.0));
+          ml = 0.18 * safePow3(ml / 0.18, vec3(1.0 + dh * 0.36));
+        } else {
+          ml += vec3(-dh * 0.058);
+          ml = 0.18 * safePow3(ml / 0.18, vec3(1.0 + dh * 0.24));
+        }
+      }
+      if (abs(mB.x) > 0.002 || abs(mB.y) > 0.002) {
+        ml = applyToneZones(ml, mB.x, mB.y);
+      }
+      if (abs(mB.z) > 0.002 || abs(mB.w) > 0.002) {
+        ml = applyWhitesBlacks(ml, mB.z, mB.w);
+      }
+      if (abs(mA.z) > 0.002) {
+        float mg = exp2(clamp(mA.z * 0.65, -2.0, 2.0));
+        ml = 0.18 * safePow3(ml / 0.18, vec3(mg));
+      }
+
+      vec3 ms = linearToSrgb(ml);
+
+      if (abs(mC.z) > 0.002 || abs(mD.x) > 0.002) {
+        if (!haveBlur) {
+          vec3 b0 = sampleLensRgb(vUv + vec2(-mStep.x, 0.0));
+          vec3 b1 = sampleLensRgb(vUv + vec2( mStep.x, 0.0));
+          vec3 b2 = sampleLensRgb(vUv + vec2(0.0, -mStep.y));
+          vec3 b3 = sampleLensRgb(vUv + vec2(0.0,  mStep.y));
+          mBlurred = (b0 + b1 + b2 + b3) * 0.25;
+          haveBlur = true;
+        }
+        float lCur = luma709(src);
+        float lBl = luma709(mBlurred);
+        float dlt = (lCur - lBl) * (mC.z * 1.15 + mD.x * 1.6);
+        ms = clamp(ms + vec3(dlt / (1.0 + abs(dlt) * 2.5)), 0.0, 1.0);
+      }
+
+      if (abs(mA.w) > 0.002) {
+        float lSat = luma709(ms);
+        ms = clamp(mix(vec3(lSat), ms, 1.0 + mA.w), 0.0, 1.0);
+      }
+
+      outSrgb = mix(outSrgb, ms, wMask);
+    }
+  }
+
   // Optical Vignette (amount + midpoint + feather)
   if (uVignette > 0.001) {
     vec2 centered = (vUv - 0.5) * 2.0;
@@ -632,6 +754,16 @@ void main() {
     float feather = max(0.08, mix(0.08, 0.78, uVignetteFeather));
     float mask = smoothstep(inner, inner + feather, dist);
     outSrgb *= clamp(1.0 - mask * uVignette * 0.78, 0.14, 1.0);
+  }
+
+  // Optional Lightroom-style active mask overlay (ruby red or B&W matte)
+  if (uMaskOverlayIdx >= -0.25 && uMaskOverlayIdx < uMaskCount - 0.25) {
+    if (uMaskOverlayBw > 0.5) {
+      outSrgb = vec3(overlayMaskVal);
+    } else {
+      vec3 ruby = vec3(0.95, 0.20, 0.16);
+      outSrgb = mix(outSrgb, ruby, clamp(overlayMaskVal * 0.58, 0.0, 0.65));
+    }
   }
 
   // Optional Lightroom Highlight / Shadow Clipping Indicator
@@ -674,6 +806,9 @@ export class FilmSimEngine {
   private lutTex: WebGLTexture | null = null;
   private curveTex: WebGLTexture | null = null;
   private curveKey: string | null = null;
+  private maskTex0: WebGLTexture | null = null;
+  private maskTex1: WebGLTexture | null = null;
+  private maskTexToken = -1;
   private dummyTex: WebGLTexture | null = null;
   private lutKey: string | null = null;
 
@@ -724,6 +859,9 @@ export class FilmSimEngine {
       this.sourceKey = null;
       this.lutKey = null;
       this.curveKey = null;
+      this.maskTex0 = null;
+      this.maskTex1 = null;
+      this.maskTexToken = -1;
       this.setupAndVerify();
     });
 
@@ -976,6 +1114,38 @@ export class FilmSimEngine {
     return true;
   }
 
+  private uploadMaskTexture(
+    unit: number,
+    existing: WebGLTexture | null,
+    pack: PackedMaskTexData,
+  ): WebGLTexture | null {
+    const gl = this.gl;
+    if (!gl) return null;
+    const tex = existing ?? gl.createTexture();
+    if (!tex) return null;
+    gl.activeTexture(unit);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texImage2D(
+      gl.TEXTURE_2D,
+      0,
+      gl.RGBA,
+      pack.w,
+      pack.h,
+      0,
+      gl.RGBA,
+      gl.UNSIGNED_BYTE,
+      pack.data,
+    );
+    gl.activeTexture(gl.TEXTURE0);
+    return tex;
+  }
+
   private drawQuad(bundle: ProgramBundle): void {
     const gl = this.gl;
     if (!gl || !this.quadVbo) return;
@@ -1084,7 +1254,68 @@ export class FilmSimEngine {
     gl.activeTexture(gl.TEXTURE3);
     gl.bindTexture(gl.TEXTURE_2D, hasCurve && this.curveTex ? this.curveTex : this.dummyTex);
     gl.uniform1i(gl.getUniformLocation(p, 'uCurveTex'), 3);
+
+    // Masking textures (TEXTURE4 & TEXTURE5 hold up to 8 independent 8-bit masks)
+    const activeMasks = (params.masks ?? []).filter((m) => m.enabled).slice(0, 8);
+    const hasMasks = activeMasks.length > 0 && Boolean(params.maskTex0);
+    const incomingToken = params.maskTexToken ?? -1;
+    if (hasMasks && (incomingToken !== this.maskTexToken || incomingToken < 0)) {
+      if (params.maskTex0) {
+        this.maskTex0 = this.uploadMaskTexture(gl.TEXTURE4, this.maskTex0, params.maskTex0);
+      }
+      if (params.maskTex1) {
+        this.maskTex1 = this.uploadMaskTexture(gl.TEXTURE5, this.maskTex1, params.maskTex1);
+      }
+      this.maskTexToken = incomingToken;
+    }
+    gl.activeTexture(gl.TEXTURE4);
+    gl.bindTexture(gl.TEXTURE_2D, hasMasks && this.maskTex0 ? this.maskTex0 : this.dummyTex);
+    gl.uniform1i(gl.getUniformLocation(p, 'uMaskTex0'), 4);
+    gl.activeTexture(gl.TEXTURE5);
+    gl.bindTexture(
+      gl.TEXTURE_2D,
+      hasMasks && activeMasks.length > 4 && this.maskTex1 ? this.maskTex1 : this.dummyTex,
+    );
+    gl.uniform1i(gl.getUniformLocation(p, 'uMaskTex1'), 5);
     gl.activeTexture(gl.TEXTURE0);
+
+    gl.uniform1f(gl.getUniformLocation(p, 'uMaskCount'), hasMasks ? activeMasks.length : 0);
+    gl.uniform1f(
+      gl.getUniformLocation(p, 'uMaskOverlayIdx'),
+      hasMasks && typeof params.maskOverlayIndex === 'number' ? params.maskOverlayIndex : -1,
+    );
+    gl.uniform1f(
+      gl.getUniformLocation(p, 'uMaskOverlayBw'),
+      params.maskOverlayMode === 'bw' ? 1 : 0,
+    );
+    if (hasMasks) {
+      const mA = new Float32Array(32);
+      const mB = new Float32Array(32);
+      const mC = new Float32Array(32);
+      const mD = new Float32Array(32);
+      activeMasks.forEach((m, idx) => {
+        const o = idx * 4;
+        const a = m.adjustments;
+        mA[o] = Math.max(0, Math.min(1, m.amount / 100));
+        mA[o + 1] = a.exposure;
+        mA[o + 2] = a.contrast / 100;
+        mA[o + 3] = a.saturation / 100;
+        mB[o] = a.highlights / 100;
+        mB[o + 1] = a.shadows / 100;
+        mB[o + 2] = a.whites / 100;
+        mB[o + 3] = a.blacks / 100;
+        mC[o] = a.warmth / 100;
+        mC[o + 1] = a.tint / 100;
+        mC[o + 2] = a.clarity / 100;
+        mC[o + 3] = a.dehaze / 100;
+        mD[o] = a.texture / 100;
+        mD[o + 1] = m.inverted ? 1 : 0;
+      });
+      gl.uniform4fv(gl.getUniformLocation(p, 'uMaskA[0]'), mA);
+      gl.uniform4fv(gl.getUniformLocation(p, 'uMaskB[0]'), mB);
+      gl.uniform4fv(gl.getUniformLocation(p, 'uMaskC[0]'), mC);
+      gl.uniform4fv(gl.getUniformLocation(p, 'uMaskD[0]'), mD);
+    }
 
     gl.uniform1f(gl.getUniformLocation(p, 'uCompare'), params.compareOriginal ? 1 : 0);
     gl.uniform1f(gl.getUniformLocation(p, 'uStrength'), adj.strength / 100);
@@ -1202,6 +1433,8 @@ export class FilmSimEngine {
     if (gl) {
       if (this.lutTex) gl.deleteTexture(this.lutTex);
       if (this.curveTex) gl.deleteTexture(this.curveTex);
+      if (this.maskTex0) gl.deleteTexture(this.maskTex0);
+      if (this.maskTex1) gl.deleteTexture(this.maskTex1);
       if (this.dummyTex) gl.deleteTexture(this.dummyTex);
       if (this.quadVbo) gl.deleteBuffer(this.quadVbo);
       if (this.progFilm) gl.deleteProgram(this.progFilm.prog);
@@ -1524,6 +1757,61 @@ export function renderFallback2D(
         sr = Math.max(0, Math.min(1, sr + lOff));
         sg = Math.max(0, Math.min(1, sg + lOff));
         sb = Math.max(0, Math.min(1, sb + lOff));
+      }
+
+      // 2D CPU fallback masking support
+      const activeMasks2d = (params.masks ?? []).filter((m) => m.enabled).slice(0, 8);
+      if (activeMasks2d.length > 0 && params.maskTex0) {
+        const mt0 = params.maskTex0;
+        const mt1 = params.maskTex1;
+        const mx = Math.min(mt0.w - 1, Math.floor((x / Math.max(1, w)) * mt0.w));
+        const my = Math.min(mt0.h - 1, Math.floor((y / Math.max(1, h)) * mt0.h));
+        const mi = (my * mt0.w + mx) * 4;
+        for (let k = 0; k < activeMasks2d.length; k++) {
+          const mk = activeMasks2d[k];
+          const srcBuf = k < 4 ? mt0.data : mt1?.data;
+          if (!srcBuf) continue;
+          let rawM = srcBuf[mi + (k % 4)] / 255;
+          if (mk.inverted) rawM = 1 - rawM;
+          const wm = Math.max(0, Math.min(1, rawM * (mk.amount / 100)));
+          if (wm > 0.004) {
+            const ma = mk.adjustments;
+            const ev = Math.pow(2, ma.exposure);
+            let mr = sr * ev;
+            let mg = sg * ev;
+            let mb = sb * ev;
+            if (Math.abs(ma.contrast) > 0.5) {
+              const cg = Math.pow(2, (ma.contrast / 100) * 0.55);
+              mr = Math.pow(Math.max(0, mr), cg);
+              mg = Math.pow(Math.max(0, mg), cg);
+              mb = Math.pow(Math.max(0, mb), cg);
+            }
+            if (Math.abs(ma.warmth) > 0.5) {
+              mr *= Math.pow(2, ma.warmth * 0.003);
+              mb *= Math.pow(2, -ma.warmth * 0.003);
+            }
+            if (Math.abs(ma.saturation) > 0.5) {
+              const sl = 0.2126 * mr + 0.7152 * mg + 0.0722 * mb;
+              const sf = 1 + ma.saturation / 100;
+              mr = sl + (mr - sl) * sf;
+              mg = sl + (mg - sl) * sf;
+              mb = sl + (mb - sl) * sf;
+            }
+            sr = Math.max(0, Math.min(1, sr + (mr - sr) * wm));
+            sg = Math.max(0, Math.min(1, sg + (mg - sg) * wm));
+            sb = Math.max(0, Math.min(1, sb + (mb - sb) * wm));
+          }
+          if (params.maskOverlayIndex === k) {
+            if (params.maskOverlayMode === 'bw') {
+              sr = sg = sb = rawM;
+            } else {
+              const ov = Math.min(0.65, rawM * 0.58);
+              sr = sr + (0.95 - sr) * ov;
+              sg = sg + (0.20 - sg) * ov;
+              sb = sb + (0.16 - sb) * ov;
+            }
+          }
+        }
       }
 
       if (vigAmt > 0.001) {

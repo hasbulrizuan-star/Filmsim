@@ -23,11 +23,15 @@ import { FILM_PROFILES } from '../engine/profiles';
 import {
   Adjustments,
   AspectPreset,
+  cloneGrading,
+  createDefaultGrading,
   CropData,
   DEFAULT_CROP,
   ExportOptions,
   ExportResizeOption,
   FilmProfileId,
+  GradingPreset,
+  hasAnyGradingEdit,
   HSL_CHANNELS,
   HslChannel,
   LutData,
@@ -535,6 +539,9 @@ interface ColorPanelProps {
   adjustments: Adjustments;
   prefix: string;
   wbPickMode: boolean;
+  gradingPresets: GradingPreset[];
+  onSaveGradingPreset: (name: string) => void;
+  onDeleteGradingPreset: (id: string) => void;
   onToggleWbPick: () => void;
   onApplyWbPreset: (warmth: number, tint: number) => void;
   onAutoWb: () => void;
@@ -548,6 +555,9 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
   adjustments,
   prefix,
   wbPickMode,
+  gradingPresets,
+  onSaveGradingPreset,
+  onDeleteGradingPreset,
   onToggleWbPick,
   onApplyWbPreset,
   onAutoWb,
@@ -557,9 +567,19 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
   const [sub, setSub] = useState<ColorSubView>('basic');
   const [hslChannel, setHslChannel] = useState<HslChannel>('red');
   const [gradeTab, setGradeTab] = useState<'shadows' | 'midtones' | 'highlights'>('shadows');
+  const [savingGrade, setSavingGrade] = useState(false);
+  const [gradeName, setGradeName] = useState('');
 
   const activeHsl = adjustments.hsl[hslChannel];
   const chMeta = HSL_CHANNELS.find((c) => c.id === hslChannel)!;
+
+  const submitGradingPreset = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!gradeName.trim()) return;
+    onSaveGradingPreset(gradeName.trim());
+    setGradeName('');
+    setSavingGrade(false);
+  };
 
   return (
     <div className="space-y-3">
@@ -829,6 +849,124 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
             onChange={(balance) => onChange('grading', { ...adjustments.grading, balance })}
             onCommit={onCommit}
           />
+
+          {/* Color Grading Presets */}
+          <div className="pt-2.5 border-t border-white/[0.08] space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-medium uppercase tracking-wider text-[#8a8a93]">
+                Grading Presets
+              </span>
+              <div className="flex items-center gap-1.5">
+                {hasAnyGradingEdit(adjustments.grading) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onChange('grading', createDefaultGrading());
+                      onCommit();
+                    }}
+                    className="px-2 py-1 rounded-md text-[10px] text-[#a1a1aa] hover:text-white hover:bg-white/10 transition-colors"
+                  >
+                    Reset
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSavingGrade((v) => !v)}
+                  className="px-2 py-1 rounded-lg bg-[#141416] border border-white/10 hover:border-[#e85d2a]/60 text-[11px] text-[#e4e4e7] flex items-center gap-1 transition-colors whitespace-nowrap"
+                >
+                  <BookmarkPlus className="w-3 h-3 text-[#e85d2a]" />
+                  Save Grading
+                </button>
+              </div>
+            </div>
+
+            {savingGrade && (
+              <form
+                onSubmit={submitGradingPreset}
+                className="flex items-center gap-1.5 p-2 rounded-xl bg-[#111113] border border-[#e85d2a]/40"
+              >
+                <input
+                  type="text"
+                  value={gradeName}
+                  onChange={(e) => setGradeName(e.target.value)}
+                  placeholder="Preset name…"
+                  maxLength={32}
+                  autoFocus
+                  className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-[#0b0b0c] border border-white/15 text-xs text-white placeholder:text-[#6e6e77] focus:outline-none focus:border-[#e85d2a]"
+                />
+                <button
+                  type="submit"
+                  disabled={!gradeName.trim()}
+                  className="px-3 py-1.5 rounded-lg bg-[#e85d2a] hover:bg-[#f06d3d] disabled:opacity-40 text-white text-xs font-medium transition-colors"
+                >
+                  Save
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSavingGrade(false)}
+                  aria-label="Cancel saving grading preset"
+                  className="p-1.5 text-[#8a8a93] hover:text-white"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </form>
+            )}
+
+            <HorizontalScroller
+              showArrows
+              showScrollbar
+              arrowVariant="overlay"
+              stepPx={180}
+              ariaLabel="Color grading presets"
+              scrollerClassName="flex items-center gap-1.5 py-0.5"
+            >
+              {gradingPresets.map((gp) => {
+                const sw = (w: { h: number; s: number; l: number }) =>
+                  `hsl(${Math.round(w.h)} ${Math.round(Math.min(85, Math.max(12, w.s * 1.9)))}% ${Math.round(Math.max(25, Math.min(72, 52 + w.l * 0.45)))}%)`;
+                return (
+                  <div
+                    key={gp.id}
+                    className="shrink-0 flex items-center rounded-xl bg-[#111113] border border-white/[0.08] hover:border-[#e85d2a]/50 overflow-hidden transition-colors"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onChange('grading', cloneGrading(gp.grading));
+                        onCommit();
+                      }}
+                      className="px-2.5 py-1.5 flex items-center gap-2 text-left text-[11px] text-[#e4e4e7] hover:text-white whitespace-nowrap"
+                    >
+                      <span className="flex items-center -space-x-1 shrink-0" aria-hidden="true">
+                        <span
+                          className="w-2.5 h-2.5 rounded-full border border-black/60"
+                          style={{ backgroundColor: sw(gp.grading.shadows) }}
+                        />
+                        <span
+                          className="w-2.5 h-2.5 rounded-full border border-black/60"
+                          style={{ backgroundColor: sw(gp.grading.midtones) }}
+                        />
+                        <span
+                          className="w-2.5 h-2.5 rounded-full border border-black/60"
+                          style={{ backgroundColor: sw(gp.grading.highlights) }}
+                        />
+                      </span>
+                      <span>{gp.name}</span>
+                    </button>
+                    {!gp.builtIn && (
+                      <button
+                        type="button"
+                        onClick={() => onDeleteGradingPreset(gp.id)}
+                        aria-label={`Delete grading preset ${gp.name}`}
+                        className="pr-1.5 pl-0.5 py-1.5 text-[#6e6e77] hover:text-red-400 transition-colors"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </HorizontalScroller>
+          </div>
         </div>
       )}
     </div>

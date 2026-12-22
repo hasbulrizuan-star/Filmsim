@@ -1442,7 +1442,7 @@ jobs:
 
                   private void applyZoomOnBuilder(CaptureRequest.Builder builder, CameraCharacteristics cc, float zoomRatio) {
                       if (builder == null || cc == null) return;
-                      if (zoomRatio <= 0.01f || Math.abs(zoomRatio - 1.0f) <= 0.03f) return;
+                      if (zoomRatio <= 0.01f) zoomRatio = 1.0f;
                       if (Build.VERSION.SDK_INT >= 30) {
                           Range<Float> range = cc.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
                           if (range != null) {
@@ -1451,14 +1451,16 @@ jobs:
                               return;
                           }
                       }
-                      if (zoomRatio > 1.0f) {
-                          Rect active = cc.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
-                          if (active != null) {
-                              int cw = Math.round(active.width() / zoomRatio);
-                              int ch = Math.round(active.height() / zoomRatio);
+                      Rect active = cc.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
+                      if (active != null) {
+                          if (zoomRatio > 1.02f) {
+                              int cw = Math.max(1, Math.round(active.width() / zoomRatio));
+                              int ch = Math.max(1, Math.round(active.height() / zoomRatio));
                               int left = active.left + (active.width() - cw) / 2;
                               int top = active.top + (active.height() - ch) / 2;
                               builder.set(CaptureRequest.SCALER_CROP_REGION, new Rect(left, top, left + cw, top + ch));
+                          } else {
+                              builder.set(CaptureRequest.SCALER_CROP_REGION, active);
                           }
                       }
                   }
@@ -2399,7 +2401,7 @@ jobs:
                                               null,
                                               null
                                           );
-                                          if ("zoom".equals(curMode)) {
+                                          if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
                                               applyZoomOnBuilder(activePreviewBuilder, curOpenChars, curZoomRatio);
                                           }
                                           activeSession.setRepeatingRequest(activePreviewBuilder.build(), previewCaptureCallback, camHandler);
@@ -2425,6 +2427,48 @@ jobs:
                                   return false;
                               }
                           }
+                      }
+
+                      @JavascriptInterface
+                      public float setNativeZoom(final float zoomRatio) {
+                          final float safeReq = (Float.isNaN(zoomRatio) || Float.isInfinite(zoomRatio) || zoomRatio <= 0.01f) ? 1.0f : zoomRatio;
+                          final float clamped;
+                          synchronized (camLock) {
+                              float minZ = 1.0f;
+                              float maxZ = 8.0f;
+                              CameraCharacteristics cc = curOpenChars;
+                              if (cc != null) {
+                                  if (Build.VERSION.SDK_INT >= 30) {
+                                      Range<Float> range = cc.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE);
+                                      if (range != null) {
+                                          minZ = range.getLower();
+                                          maxZ = Math.min(10.0f, Math.max(minZ, range.getUpper()));
+                                      }
+                                  } else {
+                                      Float maxDig = cc.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+                                      if (maxDig != null && maxDig > 1.0f) {
+                                          maxZ = Math.min(10.0f, maxDig);
+                                      }
+                                  }
+                              }
+                              clamped = Math.max(minZ, Math.min(maxZ, safeReq));
+                              curZoomRatio = clamped;
+                              if (camHandler != null && activeSession != null && activePreviewBuilder != null && cc != null) {
+                                  camHandler.post(new Runnable() {
+                                      @Override
+                                      public void run() {
+                                          synchronized (camLock) {
+                                              if (activeSession == null || activePreviewBuilder == null || curOpenChars == null) return;
+                                              try {
+                                                  applyZoomOnBuilder(activePreviewBuilder, curOpenChars, curZoomRatio);
+                                                  activeSession.setRepeatingRequest(activePreviewBuilder.build(), previewCaptureCallback, camHandler);
+                                              } catch (Exception ignored) {}
+                                          }
+                                      }
+                                  });
+                              }
+                          }
+                          return clamped;
                       }
 
                       @JavascriptInterface
@@ -2569,7 +2613,7 @@ jobs:
                                                           rawReq.set(CaptureRequest.JPEG_QUALITY, (byte) 98);
                                                       }
                                                       applyControlsToBuilder(rawReq, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, flashMode, null, null);
-                                                      if ("zoom".equals(curMode)) {
+                                                      if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
                                                           applyZoomOnBuilder(rawReq, curOpenChars, curZoomRatio);
                                                       }
                                                       notifyCaptureStatus(requestId, "Capturing RAW DNG…");
@@ -2611,7 +2655,7 @@ jobs:
                                                           b.set(CaptureRequest.JPEG_QUALITY, (byte) 98);
                                                           int evSteps = Math.round((baseEv + stop) / evStep);
                                                           applyControlsToBuilder(b, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, "off", evSteps, mult);
-                                                          if ("zoom".equals(curMode)) {
+                                                          if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
                                                               applyZoomOnBuilder(b, curOpenChars, curZoomRatio);
                                                           }
                                                           burst.add(b.build());
@@ -2631,7 +2675,7 @@ jobs:
                                                           b.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(curTargetChars));
                                                           b.set(CaptureRequest.JPEG_QUALITY, (byte) 98);
                                                           applyControlsToBuilder(b, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, flashMode, null, null);
-                                                          if ("zoom".equals(curMode)) {
+                                                          if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
                                                               applyZoomOnBuilder(b, curOpenChars, curZoomRatio);
                                                           }
                                                           burst.add(b.build());
@@ -2649,7 +2693,7 @@ jobs:
                                                   still.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(curTargetChars));
                                                   still.set(CaptureRequest.JPEG_QUALITY, (byte) 98);
                                                   applyControlsToBuilder(still, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, flashMode, null, null);
-                                                  if ("zoom".equals(curMode)) {
+                                                  if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
                                                       applyZoomOnBuilder(still, curOpenChars, curZoomRatio);
                                                   }
                                                   activeSession.capture(still.build(), null, camHandler);

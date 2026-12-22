@@ -10,6 +10,7 @@ import {
   Eye,
   Film,
   ImagePlus,
+  Layers,
   Maximize2,
   Minimize2,
   Palette,
@@ -42,6 +43,8 @@ import {
   OpticsPanel,
   PresetsPanel,
 } from './components/LightroomPanels';
+import { MaskingPanel } from './components/MaskingPanel';
+import { BrushToolSettings, MaskOverlay } from './components/MaskOverlay';
 import { MeteringOverlay } from './components/MeteringOverlay';
 import { ToastStack } from './components/ToastStack';
 import { computeAutoEdit } from './engine/autoEdit';
@@ -55,10 +58,29 @@ import {
   saveBlobWithProgress,
 } from './engine/nativeSave';
 import {
+  BUILTIN_GRADING_PRESETS,
+  BUILTIN_MASK_PRESETS,
+  createGradingPreset,
+  createMaskPresetFromMasks,
   createUserPresetFromRecipe,
+  loadGradingPresets,
+  loadMaskPresets,
   loadUserPresets,
+  saveGradingPresets,
+  saveMaskPresets,
   saveUserPresets,
 } from './engine/presets';
+import {
+  computeSmartMask,
+  copyCachedMaskRaster,
+  createMaskItem,
+  deleteCachedMaskRaster,
+  hydrateBrushDataUrl,
+  MASK_TARGET_MAP,
+  packMasksToRgba,
+  sampleImageColorAt,
+  setCachedMaskRaster,
+} from './engine/smartMasking';
 import { PROFILE_MAP } from './engine/profiles';
 import { loadAppSettings, saveAppSettings } from './engine/settings';
 import {
@@ -85,12 +107,21 @@ import {
   ExportProgress,
   FilmProfileId,
   getMaxEdgePx,
+  GradingPreset,
   isCropModified,
+  LinearMaskParams,
   LutData,
+  MaskAdjustments,
+  MaskItem,
+  MaskPreset,
+  MaskTarget,
   PhotoItem,
+  RadialMaskParams,
   Recipe,
   ToastMessage,
   UserPreset,
+  cloneMaskItem,
+  createDefaultMaskAdjustments,
 } from './engine/types';
 import {
   estimateAutoWhiteBalance,
@@ -212,6 +243,7 @@ type EditorTool =
   | 'presets'
   | 'light'
   | 'color'
+  | 'masking'
   | 'effects'
   | 'detail'
   | 'crop'
@@ -222,6 +254,7 @@ const EDITOR_TOOLS: Array<{ id: EditorTool; label: string; icon: React.Component
   { id: 'presets', label: 'Film', icon: Film },
   { id: 'light', label: 'Light', icon: Sun },
   { id: 'color', label: 'Color', icon: Palette },
+  { id: 'masking', label: 'Mask', icon: Layers },
   { id: 'effects', label: 'Effects', icon: Droplets },
   { id: 'detail', label: 'Detail', icon: Triangle },
   { id: 'crop', label: 'Crop', icon: CropIcon },
@@ -263,7 +296,38 @@ export function App() {
   const [activeId, setActiveId] = useState<string | null>(null);
   const [luts, setLuts] = useState<LutData[]>([]);
   const [userPresets, setUserPresets] = useState<UserPreset[]>(() => loadUserPresets());
+  const [userMaskPresets, setUserMaskPresets] = useState<MaskPreset[]>(() => loadMaskPresets());
+  const [userGradingPresets, setUserGradingPresets] = useState<GradingPreset[]>(() =>
+    loadGradingPresets(),
+  );
+  const allMaskPresets = useMemo(
+    () => [...userMaskPresets, ...BUILTIN_MASK_PRESETS],
+    [userMaskPresets],
+  );
+  const allGradingPresets = useMemo(
+    () => [...userGradingPresets, ...BUILTIN_GRADING_PRESETS],
+    [userGradingPresets],
+  );
   const [copiedRecipe, setCopiedRecipe] = useState<Omit<Recipe, 'crop'> | null>(null);
+
+  const [activeMaskId, setActiveMaskId] = useState<string | null>(null);
+  const [maskOverlayMode, setMaskOverlayMode] = useState<'off' | 'red' | 'bw'>('off');
+  const [maskComputing, setMaskComputing] = useState(false);
+  const [maskComputingLabel, setMaskComputingLabel] = useState<string | null>(null);
+  const [maskColorPick, setMaskColorPick] = useState(false);
+  const [maskTexVersion, setMaskTexVersion] = useState(0);
+  const [brushSettings, setBrushSettings] = useState<BrushToolSettings>({
+    mode: 'add',
+    size: 32,
+    feather: 65,
+    flow: 85,
+  });
+  const maskPackCacheRef = useRef<{
+    key: string;
+    token: number;
+    tex0: { w: number; h: number; data: Uint8Array } | null;
+    tex1: { w: number; h: number; data: Uint8Array } | null;
+  }>({ key: '', token: 0, tex0: null, tex1: null });
 
   const [activeTool, setActiveTool] = useState<EditorTool>('light');
   const [exportOptions, setExportOptions] = useState<ExportOptions>(
@@ -285,7 +349,63 @@ export function App() {
       showClipping,
     });
   }, [cameraProfileId, exportOptions, showHistogram, showClipping]);
-  const [zoomed, setZoomed] = useState(false);
+  const [zoomView, setZoomView] = useState<{ scale: number; x: number; y: number }>({
+    scale: 1,
+    x: 0,
+    y: 0,
+  });
+  const zoomed = zoomView.scale > 1.02;
+  const zoomViewRef = useRef(zoomView);
+  useEffect(() => {
+    zoomViewRef.current = zoomView;
+  }, [zoomView]);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const pinchStartRef = useRef<{
+    dist: number;
+    midX: number;
+    midY: number;
+    scale: number;
+    x: number;
+    y: number;
+  } | null>(null);
+  const panStartRef = useRef<{ startX: number; startY: number; x: number; y: number } | null>(null);
+  const lastTapRef = useRef<{ time: number; x: number; y: number }>({ time: 0, x: 0, y: 0 });
+  const resetZoom = useCallback(() => setZoomView({ scale: 1, x: 0, y: 0 }), []);
+  const clampZoomView = useCallback((scale: number, x: number, y: number) => {
+    const s = Math.max(1, Math.min(8, scale));
+    if (s <= 1.01) return { scale: 1, x: 0, y: 0 };
+    const rect = viewportRef.current?.getBoundingClientRect();
+    const maxX = rect ? Math.max(0, (rect.width * (s - 1)) / 2) + 40 : 600;
+    const maxY = rect ? Math.max(0, (rect.height * (s - 1)) / 2) + 40 : 600;
+    return {
+      scale: s,
+      x: Math.max(-maxX, Math.min(maxX, x)),
+      y: Math.max(-maxY, Math.min(maxY, y)),
+    };
+  }, []);
+  const zoomAroundPoint = useCallback(
+    (nextScale: number, clientX?: number, clientY?: number) => {
+      const rect = viewportRef.current?.getBoundingClientRect();
+      setZoomView((prev) => {
+        const s = Math.max(1, Math.min(8, nextScale));
+        if (s <= 1.01) return { scale: 1, x: 0, y: 0 };
+        if (!rect || clientX === undefined || clientY === undefined) {
+          const ratio = s / prev.scale;
+          return clampZoomView(s, prev.x * ratio, prev.y * ratio);
+        }
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        const px = clientX - cx;
+        const py = clientY - cy;
+        const ratio = s / prev.scale;
+        const nx = px - (px - prev.x) * ratio;
+        const ny = py - (py - prev.y) * ratio;
+        return clampZoomView(s, nx, ny);
+      });
+    },
+    [clampZoomView],
+  );
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [dismissedHdIds, setDismissedHdIds] = useState<Set<string>>(() => new Set());
   const [activity, setActivity] = useState<ActivityProgress>(IDLE_ACTIVITY);
@@ -443,6 +563,57 @@ export function App() {
     rafRef.current = requestAnimationFrame(() => {
       rafRef.current = null;
       const src = getPreviewSource(photo, isEditingCrop);
+      const masks = photo.recipe.masks ?? [];
+      const enabledMasks = masks.filter((m) => m.enabled).slice(0, 8);
+
+      // Re-hydrate persisted brush PNG dataUrls if cache was cleared
+      enabledMasks.forEach((m) => {
+        if (m.target === 'brush' && m.brush?.dataUrl) {
+          hydrateBrushDataUrl(photo.id, m.id, m.brush.dataUrl, () => {
+            setMaskTexVersion((v) => v + 1);
+          });
+        }
+      });
+
+      let maskTex0: { w: number; h: number; data: Uint8Array } | null = null;
+      let maskTex1: { w: number; h: number; data: Uint8Array } | null = null;
+      let maskTexToken = 0;
+
+      if (enabledMasks.length > 0 && !isEditingCrop && !compare) {
+        const packKey =
+          `${photo.id}|${maskTexVersion}|${src.width}x${src.height}|` +
+          enabledMasks
+            .map((m) =>
+              JSON.stringify([
+                m.id,
+                m.target,
+                m.feather,
+                m.linear,
+                m.radial,
+                m.lumaRange,
+                m.colorRange,
+              ]),
+            )
+            .join(';');
+        if (maskPackCacheRef.current.key !== packKey) {
+          const packed = packMasksToRgba(enabledMasks, src, photo.id, 384);
+          maskPackCacheRef.current = {
+            key: packKey,
+            token: maskPackCacheRef.current.token + 1,
+            tex0: packed.tex0,
+            tex1: packed.tex1,
+          };
+        }
+        maskTex0 = maskPackCacheRef.current.tex0;
+        maskTex1 = maskPackCacheRef.current.tex1;
+        maskTexToken = maskPackCacheRef.current.token;
+      }
+
+      const activeOverlayIdx =
+        activeTool === 'masking' && maskOverlayMode !== 'off' && activeMaskId && !compare
+          ? enabledMasks.findIndex((m) => m.id === activeMaskId)
+          : -1;
+
       const params = {
         profileId: photo.recipe.profileId,
         adjustments: photo.recipe.adjustments,
@@ -452,6 +623,12 @@ export function App() {
         lutStrength: photo.recipe.lutStrength,
         compareOriginal: compare,
         showClipping: showClipping && !compare,
+        masks: isEditingCrop ? [] : enabledMasks,
+        maskTex0,
+        maskTex1,
+        maskTexToken,
+        maskOverlayIndex: activeOverlayIdx,
+        maskOverlayMode: maskOverlayMode === 'bw' ? ('bw' as const) : ('red' as const),
       };
 
       if (useCpuFallback) {
@@ -490,6 +667,10 @@ export function App() {
     isEditingCrop,
     useCpuFallback,
     getPreviewSource,
+    activeTool,
+    activeMaskId,
+    maskOverlayMode,
+    maskTexVersion,
   ]);
 
   // Ingest files sequentially with live progress overlay
@@ -598,7 +779,7 @@ export function App() {
         setPhotos((prev) => [...prev, ...added]);
         setActiveId((prev) => (opts?.openEditorAfter ? added[added.length - 1].id : prev ?? added[0].id));
         setCompareLocked(false);
-        setZoomed(false);
+        resetZoom();
 
         if (opts?.openEditorAfter) {
           setAppMode('edit');
@@ -915,6 +1096,390 @@ export function App() {
     [userPresets, pushToast],
   );
 
+  // ============================================================================
+  // Masking & Color Grading Preset Handlers
+  // ============================================================================
+
+  const handleSaveGradingPreset = useCallback(
+    (name: string) => {
+      if (!activePhoto) return;
+      const preset = createGradingPreset(name, activePhoto.recipe.adjustments.grading);
+      const next = [preset, ...userGradingPresets];
+      setUserGradingPresets(next);
+      saveGradingPresets(next);
+      pushToast(`Saved grading preset "${preset.name}"`, 'success', 2000);
+    },
+    [activePhoto, userGradingPresets, pushToast],
+  );
+
+  const handleDeleteGradingPreset = useCallback(
+    (id: string) => {
+      const next = userGradingPresets.filter((p) => p.id !== id);
+      setUserGradingPresets(next);
+      saveGradingPresets(next);
+      pushToast('Deleted grading preset.', 'info', 1600);
+    },
+    [userGradingPresets, pushToast],
+  );
+
+  const handleAddMask = useCallback(
+    async (target: MaskTarget) => {
+      if (!activePhoto || maskComputing) return;
+      const existing = activePhoto.recipe.masks ?? [];
+      if (existing.length >= 8) {
+        pushToast('Maximum 8 masks per photo.', 'warning', 2000);
+        return;
+      }
+
+      const spec = MASK_TARGET_MAP[target];
+      const item = createMaskItem(target);
+
+      if (spec.smart) {
+        setMaskComputing(true);
+        setMaskComputingLabel(`Detecting ${spec.label}…`);
+        try {
+          const src = getPreviewSource(activePhoto, false);
+          const result = await computeSmartMask(target, src, 320);
+          setCachedMaskRaster(activePhoto.id, item.id, result.w, result.h, result.data);
+          item.sourceEngine = result.engine;
+          updateActiveRecipe(
+            (prev) => ({
+              ...prev,
+              masks: [...(prev.masks ?? []), item],
+            }),
+            true,
+          );
+          setActiveMaskId(item.id);
+          setMaskTexVersion((v) => v + 1);
+          setMaskOverlayMode((m) => (m === 'off' ? 'red' : m));
+          if (result.coverage < 0.004) {
+            pushToast(`Little or no ${spec.shortLabel} detected — try Invert or Brush.`, 'warning', 2800);
+          } else if (result.fallbackUsed) {
+            pushToast(`${spec.shortLabel} mask created (offline mode)`, 'info', 2200);
+          } else {
+            pushToast(`${spec.shortLabel} AI mask ready`, 'success', 1800);
+          }
+        } catch {
+          pushToast(`Could not detect ${spec.shortLabel}.`, 'error', 2400);
+        } finally {
+          setMaskComputing(false);
+          setMaskComputingLabel(null);
+        }
+        return;
+      }
+
+      item.sourceEngine = target === 'brush' ? 'manual' : 'parametric';
+      updateActiveRecipe(
+        (prev) => ({
+          ...prev,
+          masks: [...(prev.masks ?? []), item],
+        }),
+        true,
+      );
+      setActiveMaskId(item.id);
+      setMaskTexVersion((v) => v + 1);
+      if (target === 'brush') {
+        setMaskOverlayMode('red');
+        pushToast('Paint directly on the photo to build your mask.', 'info', 2200);
+      } else if (target === 'color_range') {
+        setMaskColorPick(true);
+        pushToast('Tap any color on the photo to sample.', 'info', 2200);
+      }
+    },
+    [activePhoto, maskComputing, getPreviewSource, updateActiveRecipe, pushToast],
+  );
+
+  const handleRecomputeMask = useCallback(
+    async (maskId: string) => {
+      if (!activePhoto || maskComputing) return;
+      const targetMask = (activePhoto.recipe.masks ?? []).find((m) => m.id === maskId);
+      if (!targetMask) return;
+      const spec = MASK_TARGET_MAP[targetMask.target];
+      if (!spec.smart) return;
+      setMaskComputing(true);
+      setMaskComputingLabel(`Re-detecting ${spec.label}…`);
+      try {
+        const src = getPreviewSource(activePhoto, false);
+        const result = await computeSmartMask(targetMask.target, src, 320);
+        setCachedMaskRaster(activePhoto.id, maskId, result.w, result.h, result.data);
+        updateActiveRecipe(
+          (prev) => ({
+            ...prev,
+            masks: (prev.masks ?? []).map((m) =>
+              m.id === maskId ? { ...m, sourceEngine: result.engine } : m,
+            ),
+          }),
+          true,
+        );
+        setMaskTexVersion((v) => v + 1);
+        pushToast(`Updated ${spec.shortLabel} mask`, 'success', 1600);
+      } finally {
+        setMaskComputing(false);
+        setMaskComputingLabel(null);
+      }
+    },
+    [activePhoto, maskComputing, getPreviewSource, updateActiveRecipe, pushToast],
+  );
+
+  const handleUpdateMaskMeta = useCallback(
+    (maskId: string, patch: Partial<MaskItem>, commit = false) => {
+      updateActiveRecipe(
+        (prev) => ({
+          ...prev,
+          masks: (prev.masks ?? []).map((m) => (m.id === maskId ? { ...m, ...patch } : m)),
+        }),
+        commit,
+      );
+      if (
+        patch.feather !== undefined ||
+        patch.linear !== undefined ||
+        patch.radial !== undefined ||
+        patch.lumaRange !== undefined ||
+        patch.colorRange !== undefined
+      ) {
+        setMaskTexVersion((v) => v + 1);
+      }
+    },
+    [updateActiveRecipe],
+  );
+
+  const handleUpdateMaskAdj = useCallback(
+    <K extends keyof MaskAdjustments>(maskId: string, key: K, value: MaskAdjustments[K]) => {
+      updateActiveRecipe(
+        (prev) => ({
+          ...prev,
+          masks: (prev.masks ?? []).map((m) =>
+            m.id === maskId ? { ...m, adjustments: { ...m.adjustments, [key]: value } } : m,
+          ),
+        }),
+        false,
+      );
+    },
+    [updateActiveRecipe],
+  );
+
+  const handleResetMaskAdj = useCallback(
+    (maskId: string) => {
+      updateActiveRecipe(
+        (prev) => ({
+          ...prev,
+          masks: (prev.masks ?? []).map((m) =>
+            m.id === maskId ? { ...m, adjustments: createDefaultMaskAdjustments() } : m,
+          ),
+        }),
+        true,
+      );
+    },
+    [updateActiveRecipe],
+  );
+
+  const handleToggleMaskEnabled = useCallback(
+    (maskId: string) => {
+      updateActiveRecipe(
+        (prev) => ({
+          ...prev,
+          masks: (prev.masks ?? []).map((m) =>
+            m.id === maskId ? { ...m, enabled: !m.enabled } : m,
+          ),
+        }),
+        true,
+      );
+      setMaskTexVersion((v) => v + 1);
+    },
+    [updateActiveRecipe],
+  );
+
+  const handleInvertMask = useCallback(
+    (maskId: string) => {
+      updateActiveRecipe(
+        (prev) => ({
+          ...prev,
+          masks: (prev.masks ?? []).map((m) =>
+            m.id === maskId ? { ...m, inverted: !m.inverted } : m,
+          ),
+        }),
+        true,
+      );
+    },
+    [updateActiveRecipe],
+  );
+
+  const handleDuplicateMask = useCallback(
+    (maskId: string) => {
+      if (!activePhoto) return;
+      const masks = activePhoto.recipe.masks ?? [];
+      if (masks.length >= 8) return;
+      const src = masks.find((m) => m.id === maskId);
+      if (!src) return;
+      const copy = cloneMaskItem(src);
+      copy.id = `mask-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      copy.name = `${src.name} copy`.slice(0, 28);
+      copyCachedMaskRaster(activePhoto.id, src.id, copy.id);
+      updateActiveRecipe((prev) => ({ ...prev, masks: [...(prev.masks ?? []), copy] }), true);
+      setActiveMaskId(copy.id);
+      setMaskTexVersion((v) => v + 1);
+    },
+    [activePhoto, updateActiveRecipe],
+  );
+
+  const handleDeleteMask = useCallback(
+    (maskId: string) => {
+      if (!activePhoto) return;
+      deleteCachedMaskRaster(activePhoto.id, maskId);
+      const remaining = (activePhoto.recipe.masks ?? []).filter((m) => m.id !== maskId);
+      updateActiveRecipe((prev) => ({ ...prev, masks: remaining }), true);
+      if (activeMaskId === maskId) {
+        setActiveMaskId(remaining[0]?.id ?? null);
+      }
+      setMaskTexVersion((v) => v + 1);
+    },
+    [activePhoto, activeMaskId, updateActiveRecipe],
+  );
+
+  const handleClearBrush = useCallback(
+    (maskId: string) => {
+      if (!activePhoto) return;
+      deleteCachedMaskRaster(activePhoto.id, maskId);
+      updateActiveRecipe(
+        (prev) => ({
+          ...prev,
+          masks: (prev.masks ?? []).map((m) =>
+            m.id === maskId ? { ...m, brush: undefined } : m,
+          ),
+        }),
+        true,
+      );
+      setMaskTexVersion((v) => v + 1);
+    },
+    [activePhoto, updateActiveRecipe],
+  );
+
+  const handleBrushStroke = useCallback(
+    (dataUrl?: string, commit = false) => {
+      setMaskTexVersion((v) => v + 1);
+      if (commit && dataUrl && activeMaskId && activePhoto) {
+        const src = getPreviewSource(activePhoto, false);
+        updateActiveRecipe(
+          (prev) => ({
+            ...prev,
+            masks: (prev.masks ?? []).map((m) =>
+              m.id === activeMaskId
+                ? {
+                    ...m,
+                    brush: {
+                      width: Math.min(384, src.width),
+                      height: Math.min(384, src.height),
+                      dataUrl,
+                    },
+                  }
+                : m,
+            ),
+          }),
+          true,
+        );
+      }
+    },
+    [activeMaskId, activePhoto, getPreviewSource, updateActiveRecipe],
+  );
+
+  const handlePickMaskColor = useCallback(
+    (normX: number, normY: number) => {
+      if (!activePhoto || !activeMaskId) return;
+      const src = getPreviewSource(activePhoto, false);
+      const sampled = sampleImageColorAt(src, normX, normY);
+      updateActiveRecipe(
+        (prev) => ({
+          ...prev,
+          masks: (prev.masks ?? []).map((m) =>
+            m.id === activeMaskId && m.colorRange
+              ? { ...m, colorRange: { ...m.colorRange, ...sampled } }
+              : m,
+          ),
+        }),
+        true,
+      );
+      setMaskColorPick(false);
+      setMaskTexVersion((v) => v + 1);
+      pushToast(`Picked color RGB(${sampled.r}, ${sampled.g}, ${sampled.b})`, 'success', 1800);
+    },
+    [activePhoto, activeMaskId, getPreviewSource, updateActiveRecipe, pushToast],
+  );
+
+  const handleSaveMaskPreset = useCallback(
+    (name: string, scope: 'active' | 'all') => {
+      if (!activePhoto) return;
+      const masks = (activePhoto.recipe.masks ?? []).filter((m) => m.target !== 'brush');
+      const subset =
+        scope === 'active' && activeMaskId
+          ? masks.filter((m) => m.id === activeMaskId)
+          : masks;
+      if (subset.length === 0) {
+        pushToast('Add a smart or gradient mask before saving a preset.', 'warning', 2200);
+        return;
+      }
+      const preset = createMaskPresetFromMasks(name, subset);
+      const next = [preset, ...userMaskPresets];
+      setUserMaskPresets(next);
+      saveMaskPresets(next);
+      pushToast(`Saved mask preset "${preset.name}"`, 'success', 2000);
+    },
+    [activePhoto, activeMaskId, userMaskPresets, pushToast],
+  );
+
+  const handleApplyMaskPreset = useCallback(
+    async (preset: MaskPreset) => {
+      if (!activePhoto || maskComputing) return;
+      setMaskComputing(true);
+      setMaskComputingLabel(`Applying "${preset.name}"…`);
+      try {
+        const src = getPreviewSource(activePhoto, false);
+        const built: MaskItem[] = [];
+        for (const tpl of preset.items.slice(0, 8)) {
+          const item = createMaskItem(tpl.target, tpl.name);
+          item.enabled = tpl.enabled;
+          item.inverted = tpl.inverted;
+          item.amount = tpl.amount;
+          item.feather = tpl.feather;
+          item.adjustments = { ...createDefaultMaskAdjustments(), ...tpl.adjustments };
+          if (tpl.linear) item.linear = { ...tpl.linear };
+          if (tpl.radial) item.radial = { ...tpl.radial };
+          if (tpl.lumaRange) item.lumaRange = { ...tpl.lumaRange };
+          if (tpl.colorRange) item.colorRange = { ...tpl.colorRange };
+
+          if (MASK_TARGET_MAP[tpl.target].smart) {
+            setMaskComputingLabel(`Detecting ${MASK_TARGET_MAP[tpl.target].shortLabel}…`);
+            const res = await computeSmartMask(tpl.target, src, 320);
+            setCachedMaskRaster(activePhoto.id, item.id, res.w, res.h, res.data);
+            item.sourceEngine = res.engine;
+          } else {
+            item.sourceEngine = 'parametric';
+          }
+          built.push(item);
+        }
+        updateActiveRecipe((prev) => ({ ...prev, masks: built }), true);
+        setActiveMaskId(built[0]?.id ?? null);
+        setMaskTexVersion((v) => v + 1);
+        pushToast(`Applied mask preset "${preset.name}"`, 'success', 2000);
+      } catch {
+        pushToast(`Failed to apply "${preset.name}".`, 'error', 2200);
+      } finally {
+        setMaskComputing(false);
+        setMaskComputingLabel(null);
+      }
+    },
+    [activePhoto, maskComputing, getPreviewSource, updateActiveRecipe, pushToast],
+  );
+
+  const handleDeleteMaskPreset = useCallback(
+    (id: string) => {
+      const next = userMaskPresets.filter((p) => p.id !== id);
+      setUserMaskPresets(next);
+      saveMaskPresets(next);
+      pushToast('Deleted mask preset.', 'info', 1600);
+    },
+    [userMaskPresets, pushToast],
+  );
+
   const handleCopyRecipe = useCallback(() => {
     if (!activePhoto) return;
     const cloned = cloneRecipe(activePhoto.recipe);
@@ -1070,9 +1635,33 @@ export function App() {
     setCompareLocked(false);
     setWbPickMode(false);
     setIsFullscreen(false);
-    setZoomed(false);
+    resetZoom();
     setAppMode('camera');
-  }, []);
+  }, [resetZoom]);
+
+  // Reset zoom cleanly when entering Crop mode
+  useEffect(() => {
+    if (isEditingCrop) {
+      resetZoom();
+    }
+  }, [isEditingCrop, resetZoom]);
+
+  // Windows 11 mouse wheel & precision trackpad pinch-to-zoom on editor canvas
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el || appMode !== 'edit' || isEditingCrop) return;
+    const onWheel = (e: WheelEvent) => {
+      if (wbPickMode) return;
+      e.preventDefault();
+      const rawDelta = e.deltaMode === 1 ? e.deltaY * 32 : e.deltaMode === 2 ? e.deltaY * el.clientHeight : e.deltaY;
+      if (rawDelta === 0) return;
+      const sensitivity = e.ctrlKey || e.metaKey ? 0.0085 : 0.0022;
+      const factor = Math.exp(-rawDelta * sensitivity);
+      zoomAroundPoint(zoomViewRef.current.scale * factor, e.clientX, e.clientY);
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [appMode, isEditingCrop, wbPickMode, activeId, zoomAroundPoint]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -1091,17 +1680,27 @@ export function App() {
       } else if (e.key === '\\') {
         e.preventDefault();
         setCompareLocked((v) => !v);
+      } else if (!isEditingCrop && (e.key === '+' || e.key === '=')) {
+        e.preventDefault();
+        zoomAroundPoint(zoomViewRef.current.scale * 1.25);
+      } else if (!isEditingCrop && (e.key === '-' || e.key === '_')) {
+        e.preventDefault();
+        zoomAroundPoint(zoomViewRef.current.scale / 1.25);
+      } else if (!isEditingCrop && e.key === '0') {
+        e.preventDefault();
+        resetZoom();
       } else if (e.key.toLowerCase() === 'f' && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         setIsFullscreen((v) => !v);
       } else if (e.key === 'Escape') {
         if (wbPickMode) setWbPickMode(false);
         else if (isFullscreen) setIsFullscreen(false);
+        else if (zoomViewRef.current.scale > 1.02) resetZoom();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [appMode, activePhoto, handleUndo, handleRedo, wbPickMode, isFullscreen]);
+  }, [appMode, activePhoto, handleUndo, handleRedo, wbPickMode, isFullscreen, isEditingCrop, zoomAroundPoint, resetZoom]);
 
   const applyFullRawUpgrade = useCallback(
     (itemId: string, upgraded: FullResUpgradeResult): boolean => {
@@ -1204,6 +1803,11 @@ export function App() {
       exportOptions.resize === 'original' ? undefined : Number(exportOptions.resize);
     const transformed = buildCroppedCanvas(fullCanvas, item.recipe.crop ?? DEFAULT_CROP, maxEdge);
     try {
+      const exportMasks = (item.recipe.masks ?? []).filter((m) => m.enabled).slice(0, 8);
+      const exportPacked =
+        exportMasks.length > 0
+          ? packMasksToRgba(exportMasks, transformed, item.id, 768)
+          : { tex0: null, tex1: null, count: 0 };
       return await renderPhotoToBlob(
         transformed,
         {
@@ -1215,6 +1819,11 @@ export function App() {
           lutStrength: item.recipe.lutStrength,
           compareOriginal: false,
           showClipping: false,
+          masks: exportMasks,
+          maskTex0: exportPacked.tex0,
+          maskTex1: exportPacked.tex1,
+          maskTexToken: -1,
+          maskOverlayIndex: -1,
         },
         exportOptions.format,
         exportOptions.quality / 100,
@@ -1503,10 +2112,50 @@ export function App() {
             adjustments={activePhoto.recipe.adjustments}
             prefix={prefix}
             wbPickMode={wbPickMode}
+            gradingPresets={allGradingPresets}
+            onSaveGradingPreset={handleSaveGradingPreset}
+            onDeleteGradingPreset={handleDeleteGradingPreset}
             onToggleWbPick={() => setWbPickMode((v) => !v)}
             onApplyWbPreset={handleApplyWbPreset}
             onAutoWb={handleAutoWb}
             onChange={handleAdjustmentChange}
+            onCommit={commitHistorySnapshot}
+          />
+        );
+      case 'masking':
+        return (
+          <MaskingPanel
+            prefix={prefix}
+            masks={activePhoto.recipe.masks ?? []}
+            activeMaskId={activeMaskId}
+            maskPresets={allMaskPresets}
+            overlayMode={maskOverlayMode}
+            isComputing={maskComputing}
+            computingLabel={maskComputingLabel}
+            brushSettings={brushSettings}
+            colorPickActive={maskColorPick}
+            onSelectMask={(id) => {
+              setActiveMaskId(id);
+              setMaskColorPick(false);
+            }}
+            onAddMask={handleAddMask}
+            onToggleMaskEnabled={handleToggleMaskEnabled}
+            onInvertMask={handleInvertMask}
+            onDuplicateMask={handleDuplicateMask}
+            onDeleteMask={handleDeleteMask}
+            onRecomputeMask={handleRecomputeMask}
+            onUpdateMaskMeta={handleUpdateMaskMeta}
+            onUpdateMaskAdj={handleUpdateMaskAdj}
+            onResetMaskAdj={handleResetMaskAdj}
+            onClearBrush={handleClearBrush}
+            onCycleOverlayMode={() =>
+              setMaskOverlayMode((m) => (m === 'off' ? 'red' : m === 'red' ? 'bw' : 'off'))
+            }
+            onChangeBrush={setBrushSettings}
+            onToggleColorPick={() => setMaskColorPick((v) => !v)}
+            onSaveMaskPreset={handleSaveMaskPreset}
+            onApplyMaskPreset={handleApplyMaskPreset}
+            onDeleteMaskPreset={handleDeleteMaskPreset}
             onCommit={commitHistorySnapshot}
           />
         );
@@ -1767,31 +2416,162 @@ export function App() {
               )}
 
               <div
-                className={`flex-1 min-h-0 relative flex items-center justify-center overflow-auto ${
+                ref={viewportRef}
+                className={`flex-1 min-h-0 relative flex items-center justify-center overflow-hidden select-none ${
                   isFullscreen ? 'p-2 sm:p-5' : 'p-2 sm:p-4'
-                } ${wbPickMode ? 'cursor-crosshair' : 'cursor-pointer'}`}
+                } ${
+                  wbPickMode
+                    ? 'cursor-crosshair'
+                    : zoomed && !isEditingCrop
+                      ? 'cursor-grab active:cursor-grabbing'
+                      : 'cursor-pointer'
+                }`}
+                style={{ touchAction: isEditingCrop ? 'auto' : 'none' }}
                 onPointerDown={(e) => {
-                  if (wbPickMode || isEditingCrop || zoomed) return;
-                  if (e.button === 0) setCompareHeld(true);
+                  if (wbPickMode || isEditingCrop) return;
+                  const map = activePointersRef.current;
+                  map.set(e.pointerId, { x: e.clientX, y: e.clientY });
+                  try {
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                  } catch {
+                    // Ignore unsupported pointer capture
+                  }
+                  if (map.size === 2) {
+                    setCompareHeld(false);
+                    panStartRef.current = null;
+                    const pts = Array.from(map.values());
+                    const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+                    pinchStartRef.current = {
+                      dist: Math.max(10, dist),
+                      midX: (pts[0].x + pts[1].x) / 2,
+                      midY: (pts[0].y + pts[1].y) / 2,
+                      scale: zoomViewRef.current.scale,
+                      x: zoomViewRef.current.x,
+                      y: zoomViewRef.current.y,
+                    };
+                    return;
+                  }
+                  if (map.size === 1) {
+                    // Double-tap support on touch devices (Android & Windows touchscreens)
+                    if (e.pointerType !== 'mouse') {
+                      const now = performance.now();
+                      const prevTap = lastTapRef.current;
+                      if (
+                        now - prevTap.time < 280 &&
+                        Math.hypot(e.clientX - prevTap.x, e.clientY - prevTap.y) < 32
+                      ) {
+                        lastTapRef.current = { time: 0, x: 0, y: 0 };
+                        setCompareHeld(false);
+                        if (zoomViewRef.current.scale > 1.05) {
+                          resetZoom();
+                        } else {
+                          zoomAroundPoint(2.5, e.clientX, e.clientY);
+                        }
+                        return;
+                      }
+                      lastTapRef.current = { time: now, x: e.clientX, y: e.clientY };
+                    }
+                    if (zoomViewRef.current.scale > 1.02) {
+                      panStartRef.current = {
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        x: zoomViewRef.current.x,
+                        y: zoomViewRef.current.y,
+                      };
+                    } else if (e.button === 0) {
+                      setCompareHeld(true);
+                    }
+                  }
                 }}
-                onPointerUp={() => setCompareHeld(false)}
-                onPointerLeave={() => setCompareHeld(false)}
-                onPointerCancel={() => setCompareHeld(false)}
-                onDoubleClick={() => {
-                  if (!isEditingCrop && !wbPickMode) setZoomed((z) => !z);
+                onPointerMove={(e) => {
+                  if (wbPickMode || isEditingCrop) return;
+                  const map = activePointersRef.current;
+                  if (!map.has(e.pointerId)) return;
+                  map.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+                  if (map.size >= 2 && pinchStartRef.current) {
+                    const rect = viewportRef.current?.getBoundingClientRect();
+                    const pts = Array.from(map.values());
+                    const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+                    const midX = (pts[0].x + pts[1].x) / 2;
+                    const midY = (pts[0].y + pts[1].y) / 2;
+                    const start = pinchStartRef.current;
+                    const nextScale = Math.max(1, Math.min(8, start.scale * (dist / start.dist)));
+                    if (rect) {
+                      const cx = rect.left + rect.width / 2;
+                      const cy = rect.top + rect.height / 2;
+                      const px0 = start.midX - cx;
+                      const py0 = start.midY - cy;
+                      const ratio = nextScale / start.scale;
+                      const nx = px0 - (px0 - start.x) * ratio + (midX - start.midX);
+                      const ny = py0 - (py0 - start.y) * ratio + (midY - start.midY);
+                      setZoomView(clampZoomView(nextScale, nx, ny));
+                    } else {
+                      setZoomView(clampZoomView(nextScale, start.x, start.y));
+                    }
+                    return;
+                  }
+
+                  if (map.size === 1 && panStartRef.current) {
+                    const pan = panStartRef.current;
+                    const dx = e.clientX - pan.startX;
+                    const dy = e.clientY - pan.startY;
+                    setZoomView(clampZoomView(zoomViewRef.current.scale, pan.x + dx, pan.y + dy));
+                  }
+                }}
+                onPointerUp={(e) => {
+                  const map = activePointersRef.current;
+                  map.delete(e.pointerId);
+                  setCompareHeld(false);
+                  if (map.size < 2) {
+                    pinchStartRef.current = null;
+                  }
+                  if (map.size === 1 && zoomViewRef.current.scale > 1.02) {
+                    const rem = Array.from(map.values())[0];
+                    panStartRef.current = {
+                      startX: rem.x,
+                      startY: rem.y,
+                      x: zoomViewRef.current.x,
+                      y: zoomViewRef.current.y,
+                    };
+                  } else if (map.size === 0) {
+                    panStartRef.current = null;
+                  }
+                }}
+                onPointerCancel={(e) => {
+                  activePointersRef.current.delete(e.pointerId);
+                  pinchStartRef.current = null;
+                  panStartRef.current = null;
+                  setCompareHeld(false);
+                }}
+                onDoubleClick={(e) => {
+                  if (isEditingCrop || wbPickMode) return;
+                  if (zoomViewRef.current.scale > 1.05) {
+                    resetZoom();
+                  } else {
+                    zoomAroundPoint(2.5, e.clientX, e.clientY);
+                  }
                 }}
                 onContextMenu={(e) => e.preventDefault()}
               >
-                <div className="relative inline-flex items-center justify-center max-w-full max-h-full">
+                <div
+                  className="relative inline-flex items-center justify-center max-w-full max-h-full will-change-transform"
+                  style={
+                    !isEditingCrop && (zoomView.scale > 1 || zoomView.x !== 0 || zoomView.y !== 0)
+                      ? {
+                          transform: `translate3d(${zoomView.x}px, ${zoomView.y}px, 0) scale(${zoomView.scale})`,
+                          transformOrigin: 'center center',
+                        }
+                      : undefined
+                  }
+                >
                   <canvas
                     key={useCpuFallback ? 'cpu-2d' : 'webgl'}
                     ref={canvasRef}
                     onPointerDown={wbPickMode ? handleCanvasPickWb : undefined}
-                    className={`shadow-[0_12px_48px_rgba(0,0,0,0.75)] transition-transform duration-150 ${
-                      zoomed && !isEditingCrop
-                        ? 'max-w-none max-h-none w-auto h-auto scale-[1.85] origin-center'
-                        : 'max-w-full max-h-[calc(100dvh-260px)] lg:max-h-[calc(100dvh-180px)] w-auto h-auto object-contain'
-                    } ${wbPickMode ? 'cursor-crosshair ring-1 ring-[#e85d2a]/60' : ''}`}
+                    className={`shadow-[0_12px_48px_rgba(0,0,0,0.75)] max-w-full max-h-[calc(100dvh-260px)] lg:max-h-[calc(100dvh-180px)] w-auto h-auto object-contain ${
+                      wbPickMode ? 'cursor-crosshair ring-1 ring-[#e85d2a]/60' : ''
+                    }`}
                   />
 
                   <CropOverlay
@@ -1807,6 +2587,37 @@ export function App() {
                     visible={showMeteringOverlay && !compareOriginal && !wbPickMode && !isEditingCrop}
                     canvasRef={canvasRef}
                     analysis={activePhoto.sceneAnalysis}
+                  />
+
+                  <MaskOverlay
+                    visible={
+                      activeTool === 'masking' &&
+                      !compareOriginal &&
+                      !wbPickMode &&
+                      !isEditingCrop
+                    }
+                    photoId={activePhoto.id}
+                    sourceWidth={activePhoto.previewCanvas.width || activePhoto.width}
+                    sourceHeight={activePhoto.previewCanvas.height || activePhoto.height}
+                    activeMask={
+                      (activePhoto.recipe.masks ?? []).find((m) => m.id === activeMaskId) ??
+                      (activePhoto.recipe.masks ?? [])[0] ??
+                      null
+                    }
+                    brushSettings={brushSettings}
+                    colorPickActive={maskColorPick}
+                    onUpdateLinear={(linear: LinearMaskParams, commit: boolean) => {
+                      const id =
+                        activeMaskId ?? (activePhoto.recipe.masks ?? [])[0]?.id ?? null;
+                      if (id) handleUpdateMaskMeta(id, { linear }, commit);
+                    }}
+                    onUpdateRadial={(radial: RadialMaskParams, commit: boolean) => {
+                      const id =
+                        activeMaskId ?? (activePhoto.recipe.masks ?? [])[0]?.id ?? null;
+                      if (id) handleUpdateMaskMeta(id, { radial }, commit);
+                    }}
+                    onBrushStroke={handleBrushStroke}
+                    onPickColor={handlePickMaskColor}
                   />
                 </div>
 
@@ -1874,20 +2685,41 @@ export function App() {
                   </button>
 
                   {!isEditingCrop && (
-                    <button
-                      type="button"
-                      onClick={() => setZoomed((z) => !z)}
-                      aria-pressed={zoomed}
-                      aria-label={zoomed ? 'Zoom out' : 'Zoom in'}
-                      title="Zoom"
-                      className={`min-h-[32px] min-w-[32px] rounded-lg border flex items-center justify-center transition-colors ${
-                        zoomed
-                          ? 'bg-[#e85d2a]/20 border-[#e85d2a] text-[#f4f4f5]'
-                          : 'bg-[#141416] border-white/10 text-[#a1a1aa] hover:text-white'
-                      }`}
-                    >
-                      {zoomed ? <ZoomOut className="w-3.5 h-3.5" /> : <ZoomIn className="w-3.5 h-3.5" />}
-                    </button>
+                    <div className="inline-flex items-center rounded-lg border border-white/10 bg-[#141416] overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() => zoomAroundPoint(zoomView.scale / 1.35)}
+                        disabled={!zoomed}
+                        aria-label="Zoom out"
+                        title="Zoom out (-)"
+                        className="min-h-[30px] min-w-[28px] flex items-center justify-center text-[#a1a1aa] hover:text-white hover:bg-white/[0.06] disabled:opacity-35 transition-colors"
+                      >
+                        <ZoomOut className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => (zoomed ? resetZoom() : zoomAroundPoint(2.2))}
+                        aria-label={zoomed ? `Reset zoom (${Math.round(zoomView.scale * 100)}%)` : 'Zoom in'}
+                        title={zoomed ? 'Click to reset zoom (0)' : 'Click to zoom in (+)'}
+                        className={`min-h-[30px] px-1.5 font-mono text-[10px] tabular-nums transition-colors ${
+                          zoomed
+                            ? 'text-[#f4f4f5] bg-[#e85d2a]/20 hover:bg-[#e85d2a]/35'
+                            : 'text-[#a1a1aa] hover:text-white hover:bg-white/[0.06]'
+                        }`}
+                      >
+                        {Math.round(zoomView.scale * 100)}%
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => zoomAroundPoint(zoomView.scale * 1.35)}
+                        disabled={zoomView.scale >= 7.99}
+                        aria-label="Zoom in"
+                        title="Zoom in (+)"
+                        className="min-h-[30px] min-w-[28px] flex items-center justify-center text-[#a1a1aa] hover:text-white hover:bg-white/[0.06] disabled:opacity-35 transition-colors"
+                      >
+                        <ZoomIn className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   )}
 
                   <button
@@ -1940,7 +2772,7 @@ export function App() {
                   setActiveId(id);
                   setCompareLocked(false);
                   setWbPickMode(false);
-                  setZoomed(false);
+                  setZoomView({ scale: 1, x: 0, y: 0 });
                 }}
                 onRemove={handleRemovePhoto}
                 onClearAll={handleClearAll}

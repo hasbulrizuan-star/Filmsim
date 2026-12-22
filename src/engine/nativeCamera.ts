@@ -142,6 +142,7 @@ export interface AndroidCameraBridge {
   ) => void;
   stopNativePreview?: () => void;
   setNativeTorch?: (enabled: boolean) => boolean;
+  setNativeZoom?: (zoomRatio: number) => number;
   focusNativeAt?: (normX: number, normY: number) => void;
   isSceneDark?: () => boolean;
   applyCameraControls?: (controlsJson: string) => void;
@@ -306,6 +307,18 @@ export function setNativePreviewTorch(enabled: boolean): boolean {
     return false;
   } catch {
     return false;
+  }
+}
+
+export function setNativePreviewZoom(zoomRatio: number): number | null {
+  try {
+    if (typeof window.AndroidFilmSim?.setNativeZoom === 'function') {
+      const val = window.AndroidFilmSim.setNativeZoom(zoomRatio);
+      return typeof val === 'number' && Number.isFinite(val) ? val : zoomRatio;
+    }
+    return null;
+  } catch {
+    return null;
   }
 }
 

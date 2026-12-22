@@ -278,12 +278,145 @@ export interface LutData {
   atlasHeight: number;
 }
 
+export type MaskTarget =
+  // Human & Parts
+  | 'person'
+  | 'face_skin'
+  | 'body_skin'
+  | 'hair'
+  | 'clothes'
+  | 'accessories'
+  | 'eyes'
+  | 'eyebrows'
+  | 'lips'
+  | 'teeth'
+  // Animals
+  | 'animal'
+  | 'cat'
+  | 'dog'
+  | 'bird'
+  | 'horse'
+  | 'sheep'
+  | 'cow'
+  // Scenery
+  | 'sky'
+  | 'water'
+  | 'foliage'
+  | 'ground'
+  | 'architecture'
+  | 'background'
+  // Surroundings / Objects
+  | 'subject'
+  | 'vehicle'
+  | 'furniture'
+  | 'indoor_objects'
+  // Manual & Parametric Ranges
+  | 'brush'
+  | 'linear'
+  | 'radial'
+  | 'luminance_range'
+  | 'color_range';
+
+export type MaskSourceEngine =
+  | 'mediapipe-human'
+  | 'mediapipe-face'
+  | 'mediapipe-scene'
+  | 'cv-local'
+  | 'parametric'
+  | 'manual';
+
+export interface MaskAdjustments {
+  exposure: number; // -4..+4 EV
+  contrast: number; // -100..+100
+  highlights: number; // -100..+100
+  shadows: number; // -100..+100
+  whites: number; // -100..+100
+  blacks: number; // -100..+100
+  warmth: number; // -100..+100
+  tint: number; // -100..+100
+  saturation: number; // -100..+100
+  texture: number; // -100..+100
+  clarity: number; // -100..+100
+  dehaze: number; // -100..+100
+}
+
+export interface LinearMaskParams {
+  x0: number; // 0..1 fully selected point
+  y0: number;
+  x1: number; // 0..1 zero point
+  y1: number;
+}
+
+export interface RadialMaskParams {
+  cx: number; // 0..1
+  cy: number; // 0..1
+  rx: number; // 0.02..1.2
+  ry: number; // 0.02..1.2
+  angle: number; // degrees
+  feather: number; // 0..100
+}
+
+export interface LuminanceRangeParams {
+  min: number; // 0..100
+  max: number; // 0..100
+  feather: number; // 0..50
+}
+
+export interface ColorRangeParams {
+  r: number; // 0..255
+  g: number; // 0..255
+  b: number; // 0..255
+  tolerance: number; // 5..100
+  feather: number; // 0..60
+}
+
+export interface BrushMaskData {
+  width: number;
+  height: number;
+  dataUrl: string;
+}
+
+export interface MaskItem {
+  id: string;
+  name: string;
+  target: MaskTarget;
+  enabled: boolean;
+  inverted: boolean;
+  amount: number; // 0..100
+  feather: number; // 0..100
+  sourceEngine?: MaskSourceEngine;
+  adjustments: MaskAdjustments;
+  linear?: LinearMaskParams;
+  radial?: RadialMaskParams;
+  lumaRange?: LuminanceRangeParams;
+  colorRange?: ColorRangeParams;
+  brush?: BrushMaskData;
+}
+
+export interface MaskPreset {
+  id: string;
+  name: string;
+  builtIn?: boolean;
+  description?: string;
+  createdAt: number;
+  items: Array<Omit<MaskItem, 'id' | 'brush' | 'sourceEngine'>>;
+}
+
+export interface GradingPreset {
+  id: string;
+  name: string;
+  builtIn?: boolean;
+  createdAt: number;
+  grading: ColorGradingData;
+}
+
 export interface Recipe {
   profileId: FilmProfileId;
   lutId: string | null;
   lutStrength: number;
   adjustments: Adjustments;
   crop: CropData;
+  masks?: MaskItem[];
 }
 
 export interface UserPreset {
@@ -484,6 +617,60 @@ export function cloneGrading(g: ColorGradingData): ColorGradingData {
   };
 }
 
+export function createDefaultMaskAdjustments(): MaskAdjustments {
+  return {
+    exposure: 0,
+    contrast: 0,
+    highlights: 0,
+    shadows: 0,
+    whites: 0,
+    blacks: 0,
+    warmth: 0,
+    tint: 0,
+    saturation: 0,
+    texture: 0,
+    clarity: 0,
+    dehaze: 0,
+  };
+}
+
+export function cloneMaskAdjustments(a?: Partial<MaskAdjustments> | null): MaskAdjustments {
+  return {
+    ...createDefaultMaskAdjustments(),
+    ...(a ?? {}),
+  };
+}
+
+export function cloneMaskItem(m: MaskItem): MaskItem {
+  return {
+    ...m,
+    adjustments: cloneMaskAdjustments(m.adjustments),
+    linear: m.linear ? { ...m.linear } : undefined,
+    radial: m.radial ? { ...m.radial } : undefined,
+    lumaRange: m.lumaRange ? { ...m.lumaRange } : undefined,
+    colorRange: m.colorRange ? { ...m.colorRange } : undefined,
+    brush: m.brush ? { ...m.brush } : undefined,
+  };
+}
+
+export function hasAnyMaskAdjustment(a?: MaskAdjustments | null): boolean {
+  if (!a) return false;
+  return (
+    Math.abs(a.exposure) > 0.005 ||
+    Math.abs(a.contrast) > 0.5 ||
+    Math.abs(a.highlights) > 0.5 ||
+    Math.abs(a.shadows) > 0.5 ||
+    Math.abs(a.whites) > 0.5 ||
+    Math.abs(a.blacks) > 0.5 ||
+    Math.abs(a.warmth) > 0.5 ||
+    Math.abs(a.tint) > 0.5 ||
+    Math.abs(a.saturation) > 0.5 ||
+    Math.abs(a.texture) > 0.5 ||
+    Math.abs(a.clarity) > 0.5 ||
+    Math.abs(a.dehaze) > 0.5
+  );
+}
+
 export function cloneAdjustments(adj: Adjustments): Adjustments {
   return {
     ...adj,
@@ -518,6 +705,7 @@ export function cloneRecipe(recipe: Recipe): Recipe {
     lutStrength: recipe.lutStrength,
     adjustments: cloneAdjustments(recipe.adjustments),
     crop: cloneCrop(recipe.crop ?? DEFAULT_CROP),
+    masks: recipe.masks ? recipe.masks.map(cloneMaskItem) : undefined,
   };
 }
 

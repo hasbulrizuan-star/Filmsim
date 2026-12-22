@@ -7,6 +7,8 @@ import {
   Flashlight,
   Grid3X3,
   ImagePlus,
+  Minus,
+  Plus,
   RefreshCw,
   RotateCcw,
   SlidersHorizontal,
@@ -50,6 +52,7 @@ import {
   openNativeAppSettings,
   requestNativeCameraPermission,
   setNativePreviewTorch,
+  setNativePreviewZoom,
   setNativeScreenFlashBrightness,
   setNativeTorch,
   startNativeCameraPreview,
@@ -366,6 +369,19 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const [activeNativeInfo, setActiveNativeInfo] = useState<NativeCameraStateEvent | null>(null);
   const attemptIdRef = useRef(0);
   const nativeTimeoutRef = useRef<number | null>(null);
+
+  // Smooth live viewfinder pinch / wheel / trackpad zoom state (1.0x .. 8.0x)
+  const [vfZoom, setVfZoom] = useState<number>(1);
+  const [vfPinching, setVfPinching] = useState(false);
+  const vfZoomRef = useRef<number>(1);
+  const vfBaseNativeZoomRef = useRef<number>(1);
+  const vfContainerRef = useRef<HTMLDivElement | null>(null);
+  const vfPointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
+  const vfPinchStartRef = useRef<{ dist: number; zoom: number } | null>(null);
+  const vfDidPinchRef = useRef(false);
+  const vfTapStartRef = useRef<{ id: number; x: number; y: number; time: number } | null>(null);
+  const vfZoomRafRef = useRef<number | null>(null);
+  const vfPendingZoomRef = useRef<number | null>(null);
 
   const [flashMode, setFlashMode] = useState<FlashMode>(initialCamSettings.flashMode);
   const [screenFlashBurst, setScreenFlashBurst] = useState(false);
@@ -996,6 +1012,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     if (lens.nativeSensor) {
       const sensor = lens.nativeSensor;
       if (hasNativeLivePreviewBridge() && useNativeLive) {
+        vfBaseNativeZoomRef.current = sensor.mode === 'zoom' ? Math.max(0.1, sensor.zoomRatio || 1) : 1;
+        vfZoomRef.current = 1;
+        setVfZoom(1);
         setPreviewCropScale(1);
         launchNativeSensor(sensor);
         return;
@@ -1022,6 +1041,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           } else {
             setPreviewCropScale(1);
           }
+          vfZoomRef.current = 1;
+          setVfZoom(1);
           return;
         } catch {
           // Fall through to framing hint
@@ -1031,9 +1052,14 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       // Preview crop indicator for tele when WebView cannot switch physical sensor;
       // real full-res physical sensor opens automatically on Shutter tap!
       if (desiredRatio > 1.15) {
-        setPreviewCropScale(Math.min(3.5, desiredRatio));
+        const nextScale = Math.min(3.5, desiredRatio);
+        setPreviewCropScale(nextScale);
+        vfZoomRef.current = nextScale;
+        setVfZoom(nextScale);
       } else {
         setPreviewCropScale(1);
+        vfZoomRef.current = 1;
+        setVfZoom(1);
       }
       return;
     }
@@ -1042,6 +1068,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     if (typeof lens.zoomTarget === 'number' && activeTrackRef.current) {
       setSelectedNativeSensor(null);
       setPreviewCropScale(1);
+      vfZoomRef.current = 1;
+      setVfZoom(1);
       try {
         await activeTrackRef.current.applyConstraints({
           advanced: [{ zoom: lens.zoomTarget } as MediaTrackConstraintSet],
@@ -1055,6 +1083,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     // 3. Separate WebView videoinput deviceId
     setSelectedNativeSensor(null);
     setPreviewCropScale(1);
+    vfZoomRef.current = 1;
+    setVfZoom(1);
     await startCamera(lens.facing, lens.deviceId, lens.mmLabel);
   };
 
@@ -1062,6 +1092,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     setZoomOptions([]);
     setSelectedNativeSensor(null);
     setPreviewCropScale(1);
+    vfBaseNativeZoomRef.current = 1;
+    vfZoomRef.current = 1;
+    setVfZoom(1);
     if (facingMode === 'environment' && flashMode === 'torch') {
       setFlashMode('off');
     }
@@ -1493,11 +1526,103 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     return sum / n < 0.34;
   };
 
-  const handleTapFocus = async (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!ready || error || pendingOverride) return;
-    const rect = e.currentTarget.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
+  const flushPendingZoom = useCallback(() => {
+    vfZoomRafRef.current = null;
+    const requested = vfPendingZoomRef.current;
+    vfPendingZoomRef.current = null;
+    if (requested === null) return;
+
+    const maxZoom = useNativeLive ? 8 : 5;
+    const clamped = Math.max(1, Math.min(maxZoom, requested));
+    const displayZoom = Math.round(clamped * 100) / 100;
+    vfZoomRef.current = displayZoom;
+    setVfZoom(displayZoom);
+
+    if (useNativeLive && hasNativeLivePreviewBridge()) {
+      const targetRatio = Math.max(0.5, vfBaseNativeZoomRef.current * clamped);
+      setNativePreviewZoom(targetRatio);
+      return;
+    }
+
+    const track = activeTrackRef.current;
+    if (track && webZoomRange && typeof track.applyConstraints === 'function') {
+      const hwMin = Math.max(0.5, webZoomRange.min);
+      const hwTarget = Math.max(hwMin, Math.min(webZoomRange.max, clamped));
+      track
+        .applyConstraints({
+          advanced: [{ zoom: hwTarget } as MediaTrackConstraintSet],
+        })
+        .catch(() => {
+          // Hardware zoom unavailable; fall back to CSS crop below
+        });
+      const extraCrop = clamped > webZoomRange.max ? clamped / Math.max(1, webZoomRange.max) : 1;
+      setPreviewCropScale(Math.max(1, Math.min(5, extraCrop)));
+      return;
+    }
+
+    setPreviewCropScale(clamped);
+  }, [useNativeLive, webZoomRange]);
+
+  const applyViewfinderZoom = useCallback(
+    (nextZoom: number) => {
+      vfPendingZoomRef.current = nextZoom;
+      if (vfZoomRafRef.current === null) {
+        vfZoomRafRef.current = window.requestAnimationFrame(flushPendingZoom);
+      }
+    },
+    [flushPendingZoom],
+  );
+
+  const resetViewfinderZoom = useCallback(() => {
+    applyViewfinderZoom(1);
+  }, [applyViewfinderZoom]);
+
+  useEffect(() => {
+    return () => {
+      if (vfZoomRafRef.current !== null) {
+        window.cancelAnimationFrame(vfZoomRafRef.current);
+        vfZoomRafRef.current = null;
+      }
+    };
+  }, []);
+
+  // Mouse-wheel and Windows Precision Trackpad pinch zoom on the viewfinder
+  useEffect(() => {
+    const el = vfContainerRef.current;
+    if (!el || !active || !ready || error) return;
+
+    const onWheel = (e: WheelEvent) => {
+      if (pendingOverride) return;
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-vf-controls="true"]')) return;
+      if (Math.abs(e.deltaY) < 0.01) return;
+      e.preventDefault();
+      // Precision trackpad pinch fires wheel events with ctrlKey=true
+      const sensitivity = e.ctrlKey || e.metaKey ? 0.0085 : 0.0022;
+      const factor = Math.exp(-e.deltaY * sensitivity);
+      applyViewfinderZoom(vfZoomRef.current * factor);
+    };
+
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => {
+      el.removeEventListener('wheel', onWheel);
+    };
+  }, [active, ready, error, pendingOverride, applyViewfinderZoom]);
+
+  // Keep native zoom base synced when switching between sensors automatically
+  useEffect(() => {
+    if (useNativeLive && activeNativeInfo?.mode === 'zoom') {
+      vfBaseNativeZoomRef.current = Math.max(0.1, activeNativeInfo.zoomRatio || 1);
+    } else if (useNativeLive && activeNativeInfo?.state === 'streaming') {
+      vfBaseNativeZoomRef.current = 1;
+    }
+  }, [useNativeLive, activeNativeInfo]);
+
+  const handleTapFocus = async (clientX: number, clientY: number) => {
+    if (!ready || error || pendingOverride || !vfContainerRef.current) return;
+    const rect = vfContainerRef.current.getBoundingClientRect();
+    const x = clientX - rect.left;
+    const y = clientY - rect.top;
     const normX = x / Math.max(1, rect.width);
     const normY = y / Math.max(1, rect.height);
 
@@ -2105,10 +2230,78 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
 
       {/* Main Live Viewfinder Canvas */}
       <div
-        className={`flex-1 min-h-0 relative flex items-center justify-center overflow-hidden ${
+        ref={vfContainerRef}
+        className={`flex-1 min-h-0 relative flex items-center justify-center overflow-hidden select-none ${
           useNativeLive ? 'bg-transparent' : 'bg-[#050506]'
         }`}
-        onPointerDown={handleTapFocus}
+        style={{ touchAction: 'none' }}
+        onPointerDown={(e) => {
+          if (!ready || error || pendingOverride) return;
+          vfPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+          if (vfPointersRef.current.size === 1) {
+            vfDidPinchRef.current = false;
+            vfTapStartRef.current = {
+              id: e.pointerId,
+              x: e.clientX,
+              y: e.clientY,
+              time: Date.now(),
+            };
+          } else if (vfPointersRef.current.size === 2) {
+            vfDidPinchRef.current = true;
+            vfTapStartRef.current = null;
+            const pts = Array.from(vfPointersRef.current.values());
+            const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+            vfPinchStartRef.current = { dist: Math.max(10, dist), zoom: vfZoomRef.current };
+            setVfPinching(true);
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              // Ignore if capture is unsupported
+            }
+          }
+        }}
+        onPointerMove={(e) => {
+          if (!vfPointersRef.current.has(e.pointerId)) return;
+          vfPointersRef.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
+          if (vfPointersRef.current.size >= 2 && vfPinchStartRef.current) {
+            const pts = Array.from(vfPointersRef.current.values());
+            const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+            const next = vfPinchStartRef.current.zoom * (dist / vfPinchStartRef.current.dist);
+            applyViewfinderZoom(next);
+          }
+        }}
+        onPointerUp={(e) => {
+          vfPointersRef.current.delete(e.pointerId);
+          if (vfPointersRef.current.size < 2) {
+            vfPinchStartRef.current = null;
+            setVfPinching(false);
+          }
+          const tap = vfTapStartRef.current;
+          if (
+            !vfDidPinchRef.current &&
+            tap &&
+            tap.id === e.pointerId &&
+            Math.hypot(e.clientX - tap.x, e.clientY - tap.y) < 14 &&
+            Date.now() - tap.time < 500
+          ) {
+            handleTapFocus(e.clientX, e.clientY);
+          }
+          if (vfPointersRef.current.size === 0) {
+            vfTapStartRef.current = null;
+            vfDidPinchRef.current = false;
+          }
+        }}
+        onPointerCancel={(e) => {
+          vfPointersRef.current.delete(e.pointerId);
+          if (vfPointersRef.current.size < 2) {
+            vfPinchStartRef.current = null;
+            setVfPinching(false);
+          }
+          if (vfPointersRef.current.size === 0) {
+            vfTapStartRef.current = null;
+            vfDidPinchRef.current = false;
+          }
+        }}
       >
         {error ? (
           <div className="relative z-20 max-w-sm mx-auto px-6 text-center space-y-6">
@@ -2223,7 +2416,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                   setReady(true);
                   setSwitchingLabel(null);
                 }}
-                className="w-full h-full object-cover transition-transform duration-200"
+                className={`w-full h-full object-cover ${
+                  vfPinching ? '' : 'transition-transform duration-150'
+                }`}
                 style={{
                   filter: [
                     LIVE_PROFILE_FILTERS[selectedProfileId] === 'none'
@@ -2316,8 +2511,10 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             {/* Bottom Controls Stack (Drawer -> Film Tray -> Pro Strip -> mm Lens Selector) */}
             {ready && (
               <div
+                data-vf-controls="true"
                 className="absolute bottom-3 left-0 right-0 px-3 flex flex-col items-center gap-2 z-20 pointer-events-none"
                 onPointerDown={(e) => e.stopPropagation()}
+                onPointerUp={(e) => e.stopPropagation()}
               >
                 {/* Live Film Stock Tray */}
                 {showFilmTray && (
@@ -2776,6 +2973,43 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                     </p>
                   </div>
                 )}
+
+                {/* Compact Zoom Pill (- / 1.0x / +) for touch & Windows mouse users */}
+                <div className="pointer-events-auto inline-flex items-center gap-0.5 px-1 py-0.5 rounded-full bg-black/60 backdrop-blur-md border border-white/15">
+                  <button
+                    type="button"
+                    onClick={() => applyViewfinderZoom(vfZoomRef.current / 1.25)}
+                    disabled={vfZoom <= 1.01}
+                    aria-label="Zoom out camera"
+                    title="Zoom out (scroll down or pinch in)"
+                    className="w-7 h-7 rounded-full flex items-center justify-center text-[#e4e4e7] hover:bg-white/15 disabled:opacity-35 disabled:hover:bg-transparent transition-colors"
+                  >
+                    <Minus className="w-3.5 h-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={resetViewfinderZoom}
+                    aria-label="Reset camera zoom"
+                    title={vfZoom > 1.02 ? 'Reset zoom to 1.0×' : 'Pinch or scroll to zoom'}
+                    className={`min-w-[44px] h-7 px-1.5 rounded-full font-mono text-[11px] font-medium tabular-nums transition-colors ${
+                      vfZoom > 1.02 || vfPinching
+                        ? 'text-[#f6b73c] hover:bg-white/15'
+                        : 'text-[#d4d4d8] hover:bg-white/10'
+                    }`}
+                  >
+                    {vfZoom.toFixed(1)}×
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => applyViewfinderZoom(vfZoomRef.current * 1.25)}
+                    disabled={vfZoom >= (useNativeLive ? 7.99 : 4.99)}
+                    aria-label="Zoom in camera"
+                    title="Zoom in (scroll up or pinch out)"
+                    className="w-7 h-7 rounded-full flex items-center justify-center text-[#e4e4e7] hover:bg-white/15 disabled:opacity-35 disabled:hover:bg-transparent transition-colors"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                  </button>
+                </div>
 
                 {/* Compact Pro Strip (Manual, H/S, Comp) */}
                 <div className="pointer-events-auto inline-flex items-center gap-1 p-1 rounded-2xl bg-black/65 backdrop-blur-md border border-white/15">
