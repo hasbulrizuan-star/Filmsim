@@ -8,6 +8,7 @@ import {
   FilePlus2,
   FlipHorizontal2,
   FlipVertical2,
+  FolderOpen,
   Images,
   LayoutGrid,
   Pipette,
@@ -60,6 +61,9 @@ interface PresetsPanelProps {
   onApplyUserPreset: (preset: UserPreset) => void;
   onSaveUserPreset: (name: string) => void;
   onDeleteUserPreset: (id: string) => void;
+  onExportUserPreset: (preset: UserPreset) => void;
+  onExportAllPresets: () => void;
+  onImportPresetFile: () => void;
   onImportLut: () => void;
   onSelectLut: (id: string | null) => void;
   onRemoveLut: (id: string) => void;
@@ -79,6 +83,9 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
   onApplyUserPreset,
   onSaveUserPreset,
   onDeleteUserPreset,
+  onExportUserPreset,
+  onExportAllPresets,
+  onImportPresetFile,
   onImportLut,
   onSelectLut,
   onRemoveLut,
@@ -233,10 +240,36 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
         </form>
       )}
 
-      {/* User saved presets */}
-      {userPresets.length > 0 && (
-        <div className="space-y-1.5">
-          <p className="text-[11px] font-medium text-[#8a8a93]">Saved presets</p>
+      {/* User saved presets (with File Explorer save/load) */}
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <p className="text-[11px] font-medium text-[#8a8a93]">
+            Saved presets{userPresets.length > 0 ? ` (${userPresets.length})` : ''}
+          </p>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={onImportPresetFile}
+              title="Load preset file(s) from File Explorer"
+              className="min-h-[26px] px-2 rounded-md bg-[#111113] hover:bg-[#1c1c1f] border border-white/[0.08] text-[10px] font-medium text-[#a1a1aa] hover:text-[#f4f4f5] flex items-center gap-1 transition-colors"
+            >
+              <FolderOpen className="w-3 h-3 text-[#e85d2a]" />
+              Load file
+            </button>
+            {userPresets.length > 0 && (
+              <button
+                type="button"
+                onClick={onExportAllPresets}
+                title="Save all presets (including mask & grading presets) to File Explorer"
+                className="min-h-[26px] px-2 rounded-md bg-[#111113] hover:bg-[#1c1c1f] border border-white/[0.08] text-[10px] font-medium text-[#a1a1aa] hover:text-[#f4f4f5] flex items-center gap-1 transition-colors"
+              >
+                <Download className="w-3 h-3 text-[#e85d2a]" />
+                Save all
+              </button>
+            )}
+          </div>
+        </div>
+        {userPresets.length > 0 ? (
           <HorizontalScroller
             showArrows
             showScrollbar
@@ -244,31 +277,55 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
             ariaLabel="Saved presets"
             scrollerClassName="flex items-center gap-1.5 pb-1"
           >
-            {userPresets.map((preset) => (
-              <div
-                key={preset.id}
-                className="inline-flex items-center rounded-lg bg-[#111113] border border-white/10 overflow-hidden shrink-0"
-              >
-                <button
-                  type="button"
-                  onClick={() => onApplyUserPreset(preset)}
-                  className="px-2.5 py-1.5 text-xs text-[#f4f4f5] hover:bg-white/[0.06] whitespace-nowrap"
+            {userPresets.map((preset) => {
+              const maskCount = preset.recipe.masks?.length ?? 0;
+              return (
+                <div
+                  key={preset.id}
+                  className="inline-flex items-center rounded-lg bg-[#111113] border border-white/10 overflow-hidden shrink-0"
                 >
-                  {preset.name}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => onDeleteUserPreset(preset.id)}
-                  aria-label={`Delete preset ${preset.name}`}
-                  className="px-1.5 py-1.5 text-[#8a8a93] hover:text-red-400 hover:bg-white/[0.06]"
-                >
-                  <Trash2 className="w-3 h-3" />
-                </button>
-              </div>
-            ))}
+                  <button
+                    type="button"
+                    onClick={() => onApplyUserPreset(preset)}
+                    title={
+                      maskCount > 0
+                        ? `${preset.name} (includes ${maskCount} adaptive mask${maskCount === 1 ? '' : 's'})`
+                        : preset.name
+                    }
+                    className="px-2.5 py-1.5 text-xs text-[#f4f4f5] hover:bg-white/[0.06] whitespace-nowrap"
+                  >
+                    {preset.name}
+                    {maskCount > 0 && (
+                      <span className="ml-1 font-mono text-[9px] text-[#f6b73c]">+{maskCount}m</span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onExportUserPreset(preset)}
+                    aria-label={`Save preset ${preset.name} to file`}
+                    title="Save preset to File Explorer"
+                    className="px-1.5 py-1.5 text-[#8a8a93] hover:text-emerald-300 hover:bg-white/[0.06]"
+                  >
+                    <Download className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDeleteUserPreset(preset.id)}
+                    aria-label={`Delete preset ${preset.name}`}
+                    className="px-1.5 py-1.5 text-[#8a8a93] hover:text-red-400 hover:bg-white/[0.06]"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                  </button>
+                </div>
+              );
+            })}
           </HorizontalScroller>
-        </div>
-      )}
+        ) : (
+          <p className="text-[11px] text-[#6e6e77]">
+            Save all sliders, film look, LUT &amp; masks as a preset to reuse or use in Camera Final mode.
+          </p>
+        )}
+      </div>
 
       {/* Imported .cube LUTs */}
       {luts.length > 0 && (
@@ -543,6 +600,8 @@ interface ColorPanelProps {
   gradingPresets: GradingPreset[];
   onSaveGradingPreset: (name: string) => void;
   onDeleteGradingPreset: (id: string) => void;
+  onExportGradingPreset: (preset: GradingPreset) => void;
+  onImportGradingPresetFile: () => void;
   onToggleWbPick: () => void;
   onApplyWbPreset: (warmth: number, tint: number) => void;
   onAutoWb: () => void;
@@ -559,6 +618,8 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
   gradingPresets,
   onSaveGradingPreset,
   onDeleteGradingPreset,
+  onExportGradingPreset,
+  onImportGradingPresetFile,
   onToggleWbPick,
   onApplyWbPreset,
   onAutoWb,
@@ -872,6 +933,15 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
                 )}
                 <button
                   type="button"
+                  onClick={onImportGradingPresetFile}
+                  title="Load grading preset from File Explorer"
+                  className="px-2 py-1 rounded-lg bg-[#141416] border border-white/10 hover:border-[#e85d2a]/60 text-[11px] text-[#e4e4e7] flex items-center gap-1 transition-colors whitespace-nowrap"
+                >
+                  <FolderOpen className="w-3 h-3 text-[#e85d2a]" />
+                  Load
+                </button>
+                <button
+                  type="button"
                   onClick={() => setSavingGrade((v) => !v)}
                   className="px-2 py-1 rounded-lg bg-[#141416] border border-white/10 hover:border-[#e85d2a]/60 text-[11px] text-[#e4e4e7] flex items-center gap-1 transition-colors whitespace-nowrap"
                 >
@@ -954,14 +1024,25 @@ export const ColorPanel: React.FC<ColorPanelProps> = ({
                       <span>{gp.name}</span>
                     </button>
                     {!gp.builtIn && (
-                      <button
-                        type="button"
-                        onClick={() => onDeleteGradingPreset(gp.id)}
-                        aria-label={`Delete grading preset ${gp.name}`}
-                        className="pr-1.5 pl-0.5 py-1.5 text-[#6e6e77] hover:text-red-400 transition-colors"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => onExportGradingPreset(gp)}
+                          aria-label={`Save grading preset ${gp.name} to file`}
+                          title="Save grading preset to File Explorer"
+                          className="px-1 py-1.5 text-[#6e6e77] hover:text-emerald-300 transition-colors"
+                        >
+                          <Download className="w-3 h-3" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteGradingPreset(gp.id)}
+                          aria-label={`Delete grading preset ${gp.name}`}
+                          className="pr-1.5 pl-0.5 py-1.5 text-[#6e6e77] hover:text-red-400 transition-colors"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </>
                     )}
                   </div>
                 );

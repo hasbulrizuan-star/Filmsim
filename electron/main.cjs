@@ -189,11 +189,17 @@ function registerIpcHandlers() {
         ? [{ name: 'PNG image', extensions: ['png'] }]
         : ext === 'zip'
           ? [{ name: 'ZIP archive', extensions: ['zip'] }]
-          : [{ name: 'JPEG image', extensions: ['jpg', 'jpeg'] }];
+          : ext === 'json'
+            ? [{ name: 'FilmSim Preset', extensions: ['json'] }]
+            : [{ name: 'JPEG image', extensions: ['jpg', 'jpeg'] }];
 
-    const defaultDir = app.getPath('pictures') || app.getPath('downloads');
+    const defaultDir =
+      ext === 'json'
+        ? app.getPath('documents') || app.getPath('downloads')
+        : app.getPath('pictures') || app.getPath('downloads');
+    const dialogTitle = ext === 'json' ? 'Save FilmSim preset' : 'Save exported photo';
     const res = await dialog.showSaveDialog(win || undefined, {
-      title: 'Save exported photo',
+      title: dialogTitle,
       defaultPath: path.join(defaultDir, safeName),
       filters,
     });

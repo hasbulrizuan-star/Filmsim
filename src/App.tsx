@@ -66,9 +66,15 @@ import {
   loadGradingPresets,
   loadMaskPresets,
   loadUserPresets,
+  parsePresetFileJson,
+  safePresetFilename,
   saveGradingPresets,
   saveMaskPresets,
   saveUserPresets,
+  serializeAllPresetsBundleToBlob,
+  serializeGradingPresetToBlob,
+  serializeMaskPresetToBlob,
+  serializeUserPresetToBlob,
 } from './engine/presets';
 import {
   computeSmartMask,
@@ -83,7 +89,13 @@ import {
 } from './engine/smartMasking';
 import { PROFILE_MAP } from './engine/profiles';
 import { analyzeSceneWithAi } from './engine/sceneMeter';
-import { loadAppSettings, saveAppSettings } from './engine/settings';
+import {
+  CameraCaptureMode,
+  loadAppSettings,
+  loadCameraSettings,
+  saveAppSettings,
+  saveCameraSettings,
+} from './engine/settings';
 import {
   ACCEPTED_FILE_TYPES,
   decodeImageFile,
@@ -311,6 +323,66 @@ export function App() {
   );
   const [copiedRecipe, setCopiedRecipe] = useState<Omit<Recipe, 'crop'> | null>(null);
 
+  // Camera 2-Mode settings (Queue to Editor vs Final auto-process in background)
+  const initialCamModeSettings = useMemo(() => loadCameraSettings(), []);
+  const [cameraCaptureMode, setCameraCaptureMode] = useState<CameraCaptureMode>(
+    initialCamModeSettings.captureMode,
+  );
+  const [finalPresetId, setFinalPresetId] = useState<string | null>(
+    initialCamModeSettings.finalPresetId,
+  );
+  const [finalOutputDir, setFinalOutputDir] = useState<string | null>(
+    initialCamModeSettings.finalOutputDir,
+  );
+  const [finalJobStatus, setFinalJobStatus] = useState<{
+    pending: number;
+    done: number;
+    failed: number;
+  }>({ pending: 0, done: 0, failed: 0 });
+  const finalQueueRef = useRef<
+    Array<{
+      file: File;
+      profileId: FilmProfileId;
+      preset: UserPreset | null;
+      outputDir: string | null;
+      exportOpts: ExportOptions;
+    }>
+  >([]);
+  const finalProcessingRef = useRef(false);
+
+  const persistCameraModePatch = useCallback(
+    (patch: {
+      captureMode?: CameraCaptureMode;
+      finalPresetId?: string | null;
+      finalOutputDir?: string | null;
+    }) => {
+      const latest = loadCameraSettings();
+      saveCameraSettings({
+        ...latest,
+        ...(patch.captureMode !== undefined ? { captureMode: patch.captureMode } : {}),
+        ...(patch.finalPresetId !== undefined ? { finalPresetId: patch.finalPresetId } : {}),
+        ...(patch.finalOutputDir !== undefined ? { finalOutputDir: patch.finalOutputDir } : {}),
+      });
+    },
+    [],
+  );
+
+  const handleChangeCaptureMode = useCallback(
+    (mode: CameraCaptureMode) => {
+      setCameraCaptureMode(mode);
+      persistCameraModePatch({ captureMode: mode });
+    },
+    [persistCameraModePatch],
+  );
+
+  const handleChangeFinalPreset = useCallback(
+    (id: string | null) => {
+      setFinalPresetId(id);
+      persistCameraModePatch({ finalPresetId: id });
+    },
+    [persistCameraModePatch],
+  );
+
   const [activeMaskId, setActiveMaskId] = useState<string | null>(null);
   const [maskOverlayMode, setMaskOverlayMode] = useState<'off' | 'red' | 'bw'>('off');
   const [maskComputing, setMaskComputing] = useState(false);
@@ -428,6 +500,7 @@ export function App() {
 
   const galleryInputRef = useRef<HTMLInputElement | null>(null);
   const lutInputRef = useRef<HTMLInputElement | null>(null);
+  const presetInputRef = useRef<HTMLInputElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const engineRef = useRef<FilmSimEngine | null>(null);
   const rafRef = useRef<number | null>(null);
@@ -465,6 +538,14 @@ export function App() {
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
+
+  const handlePickFinalOutputDir = useCallback(async () => {
+    const dir = await chooseDesktopSaveDir();
+    if (!dir) return;
+    setFinalOutputDir(dir);
+    persistCameraModePatch({ finalOutputDir: dir });
+    pushToast(`Final shots will save to ${dir}`, 'success', 2600);
+  }, [persistCameraModePatch, pushToast]);
 
   // Refine Smart Exposure asynchronously with MediaPipe human/skin/animal/object recognition
   useEffect(() => {
@@ -880,15 +961,201 @@ export function App() {
     }
   };
 
+  const processFinalQueue = useCallback(async () => {
+    if (finalProcessingRef.current) return;
+    finalProcessingRef.current = true;
+    try {
+      while (finalQueueRef.current.length > 0) {
+        const job = finalQueueRef.current.shift()!;
+        const tempPhotoId = `final-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        const createdMaskIds: string[] = [];
+        let previewCanvas: HTMLCanvasElement | null = null;
+        let fullCanvas: HTMLCanvasElement | null = null;
+        try {
+          const decoded = await decodeImageFile(job.file);
+          previewCanvas = decoded.previewCanvas;
+          let effectiveBlob = decoded.exportBlob;
+          let autoBase = decoded.autoBase;
+          const autoBaseEnabled = job.preset?.autoBaseEnabled ?? false;
+
+          if (decoded.isRaw && decoded.rawSource === 'embedded') {
+            try {
+              const upgraded = await upgradeRawToFullRes(job.file);
+              if (upgraded) {
+                effectiveBlob = upgraded.exportBlob;
+                autoBase = upgraded.autoBase;
+              }
+            } catch {
+              // Keep embedded RAW preview
+            }
+          }
+
+          if (autoBaseEnabled && previewCanvas.width >= 16 && previewCanvas.height >= 16) {
+            try {
+              const refined = await analyzeSceneWithAi(previewCanvas);
+              if (refined) autoBase = refined.autoBase;
+            } catch {
+              // Keep baseline smart exposure
+            }
+          }
+
+          fullCanvas = await loadFullResolutionCanvas(job.file, effectiveBlob);
+          const profileId = job.preset?.recipe.profileId ?? job.profileId;
+          const profile = PROFILE_MAP[profileId];
+          const adjustments = job.preset
+            ? { ...createDefaultAdjustments(), ...job.preset.recipe.adjustments }
+            : createDefaultRecipe(profileId, profile.defaultGrain, profile.defaultHalation).adjustments;
+          const lut = job.preset?.recipe.lutId
+            ? luts.find((l) => l.id === job.preset!.recipe.lutId) ?? null
+            : null;
+          const lutStrength = job.preset?.recipe.lutStrength ?? 100;
+
+          // Re-detect smart/adaptive masks from the preset on this freshly snapped photo
+          const templateMasks = (job.preset?.recipe.masks ?? [])
+            .filter((m) => m.enabled && m.target !== 'brush')
+            .slice(0, 8);
+          const builtMasks: MaskItem[] = [];
+          for (const tpl of templateMasks) {
+            const item = createMaskItem(tpl.target, tpl.name);
+            item.enabled = true;
+            item.inverted = tpl.inverted;
+            item.amount = tpl.amount;
+            item.feather = tpl.feather;
+            item.adjustments = { ...createDefaultMaskAdjustments(), ...tpl.adjustments };
+            if (tpl.linear) item.linear = { ...tpl.linear };
+            if (tpl.radial) item.radial = { ...tpl.radial };
+            if (tpl.lumaRange) item.lumaRange = { ...tpl.lumaRange };
+            if (tpl.colorRange) item.colorRange = { ...tpl.colorRange };
+
+            if (MASK_TARGET_MAP[tpl.target].smart) {
+              try {
+                const res = await computeSmartMask(tpl.target, fullCanvas, 320);
+                setCachedMaskRaster(tempPhotoId, item.id, res.w, res.h, res.data);
+                createdMaskIds.push(item.id);
+              } catch {
+                // Skip failed smart mask gracefully
+                continue;
+              }
+            }
+            builtMasks.push(item);
+          }
+
+          const packed =
+            builtMasks.length > 0
+              ? packMasksToRgba(builtMasks, fullCanvas, tempPhotoId, 768)
+              : { tex0: null, tex1: null, count: 0 };
+
+          const blob = await renderPhotoToBlob(
+            fullCanvas,
+            {
+              profileId,
+              adjustments,
+              autoBase,
+              autoBaseEnabled,
+              lut,
+              lutStrength,
+              compareOriginal: false,
+              showClipping: false,
+              masks: builtMasks,
+              maskTex0: packed.tex0,
+              maskTex1: packed.tex1,
+              maskTexToken: -1,
+              maskOverlayIndex: -1,
+            },
+            job.exportOpts.format,
+            job.exportOpts.quality / 100,
+          );
+
+          const baseName = buildExportFilename(job.file.name, profileId, job.exportOpts.format);
+          const saveRes =
+            job.outputDir && hasDesktopNativeSave()
+              ? await saveBlobToDesktopDir(job.outputDir, blob, baseName)
+              : await saveBlobWithProgress(blob, baseName);
+
+          if (saveRes.saved) {
+            setFinalJobStatus((prev) => ({
+              pending: Math.max(0, prev.pending - 1),
+              done: prev.done + 1,
+              failed: prev.failed,
+            }));
+            pushToast(
+              saveRes.folder
+                ? `Final saved: ${saveRes.folder}/${saveRes.filename}`
+                : `Final saved: ${saveRes.filename}`,
+              'success',
+              2400,
+            );
+          } else if (saveRes.cancelled) {
+            setFinalJobStatus((prev) => ({
+              pending: Math.max(0, prev.pending - 1),
+              done: prev.done,
+              failed: prev.failed,
+            }));
+          } else {
+            throw new Error(saveRes.error || 'Could not save final photo.');
+          }
+        } catch (err) {
+          setFinalJobStatus((prev) => ({
+            pending: Math.max(0, prev.pending - 1),
+            done: prev.done,
+            failed: prev.failed + 1,
+          }));
+          pushToast(
+            err instanceof Error ? err.message : 'Background processing failed.',
+            'error',
+            3000,
+          );
+        } finally {
+          for (const mid of createdMaskIds) {
+            deleteCachedMaskRaster(tempPhotoId, mid);
+          }
+          if (fullCanvas) {
+            fullCanvas.width = 0;
+            fullCanvas.height = 0;
+          }
+          if (previewCanvas) {
+            previewCanvas.width = 0;
+            previewCanvas.height = 0;
+          }
+        }
+      }
+    } finally {
+      finalProcessingRef.current = false;
+    }
+  }, [luts, pushToast]);
+
   const handleCameraCapture = useCallback(
     (file: File, profileId: FilmProfileId) => {
-      // Keep user in the viewfinder so they can shoot rapidly, updating thumbnail live!
+      if (cameraCaptureMode === 'final') {
+        const chosenPreset = finalPresetId
+          ? userPresets.find((p) => p.id === finalPresetId) ?? null
+          : null;
+        finalQueueRef.current.push({
+          file,
+          profileId,
+          preset: chosenPreset,
+          outputDir: finalOutputDir,
+          exportOpts: exportOptions,
+        });
+        setFinalJobStatus((prev) => ({ ...prev, pending: prev.pending + 1 }));
+        void processFinalQueue();
+        return;
+      }
+      // Queue to Editor mode: keep user in viewfinder so they can shoot rapidly
       ingestFiles([file], {
         openEditorAfter: false,
         profileOverride: profileId,
       });
     },
-    [ingestFiles],
+    [
+      cameraCaptureMode,
+      finalPresetId,
+      userPresets,
+      finalOutputDir,
+      exportOptions,
+      processFinalQueue,
+      ingestFiles,
+    ],
   );
 
   const handleLutChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -1087,17 +1354,67 @@ export function App() {
   const handleSaveUserPreset = useCallback(
     (name: string) => {
       if (!activePhoto) return;
-      const preset = createUserPresetFromRecipe(name, activePhoto.recipe);
+      const preset = createUserPresetFromRecipe(
+        name,
+        activePhoto.recipe,
+        activePhoto.autoBaseEnabled,
+      );
       const next = [preset, ...userPresets];
       setUserPresets(next);
       saveUserPresets(next);
-      pushToast(`Saved preset "${preset.name}"`, 'success', 2000);
+      const maskCount = preset.recipe.masks?.length ?? 0;
+      pushToast(
+        maskCount > 0
+          ? `Saved preset "${preset.name}" (+${maskCount} mask${maskCount === 1 ? '' : 's'})`
+          : `Saved preset "${preset.name}"`,
+        'success',
+        2200,
+      );
     },
     [activePhoto, userPresets, pushToast],
   );
 
   const handleApplyUserPreset = useCallback(
-    (preset: UserPreset) => {
+    async (preset: UserPreset) => {
+      if (!activePhoto) return;
+      const templateMasks = (preset.recipe.masks ?? []).filter((m) => m.target !== 'brush').slice(0, 8);
+      let builtMasks: MaskItem[] = [];
+
+      if (templateMasks.length > 0) {
+        setMaskComputing(true);
+        setMaskComputingLabel(`Applying "${preset.name}" masks…`);
+        try {
+          const src = getPreviewSource(activePhoto, false);
+          for (const tpl of templateMasks) {
+            const item = createMaskItem(tpl.target, tpl.name);
+            item.enabled = tpl.enabled;
+            item.inverted = tpl.inverted;
+            item.amount = tpl.amount;
+            item.feather = tpl.feather;
+            item.adjustments = { ...createDefaultMaskAdjustments(), ...tpl.adjustments };
+            if (tpl.linear) item.linear = { ...tpl.linear };
+            if (tpl.radial) item.radial = { ...tpl.radial };
+            if (tpl.lumaRange) item.lumaRange = { ...tpl.lumaRange };
+            if (tpl.colorRange) item.colorRange = { ...tpl.colorRange };
+
+            if (MASK_TARGET_MAP[tpl.target].smart) {
+              setMaskComputingLabel(`Detecting ${MASK_TARGET_MAP[tpl.target].shortLabel}…`);
+              const res = await computeSmartMask(tpl.target, src, 320);
+              setCachedMaskRaster(activePhoto.id, item.id, res.w, res.h, res.data);
+              item.sourceEngine = res.engine;
+            } else {
+              item.sourceEngine = 'parametric';
+            }
+            builtMasks.push(item);
+          }
+        } catch {
+          builtMasks = [];
+        } finally {
+          setMaskComputing(false);
+          setMaskComputingLabel(null);
+        }
+      }
+
       updateActiveRecipe(
         (prev) => ({
           ...prev,
@@ -1105,12 +1422,24 @@ export function App() {
           lutId: preset.recipe.lutId,
           lutStrength: preset.recipe.lutStrength,
           adjustments: { ...createDefaultAdjustments(), ...preset.recipe.adjustments },
+          masks: templateMasks.length > 0 ? builtMasks : prev.masks,
         }),
         true,
       );
+      if (typeof preset.autoBaseEnabled === 'boolean') {
+        setPhotos((prev) =>
+          prev.map((p) =>
+            p.id === activePhoto.id ? { ...p, autoBaseEnabled: preset.autoBaseEnabled! } : p,
+          ),
+        );
+      }
+      if (builtMasks.length > 0) {
+        setActiveMaskId(builtMasks[0].id);
+        setMaskTexVersion((v) => v + 1);
+      }
       pushToast(`Applied "${preset.name}"`, 'info', 1800);
     },
-    [updateActiveRecipe, pushToast],
+    [activePhoto, getPreviewSource, updateActiveRecipe, pushToast],
   );
 
   const handleDeleteUserPreset = useCallback(
@@ -1118,9 +1447,137 @@ export function App() {
       const next = userPresets.filter((p) => p.id !== id);
       setUserPresets(next);
       saveUserPresets(next);
+      if (finalPresetId === id) {
+        setFinalPresetId(null);
+        persistCameraModePatch({ finalPresetId: null });
+      }
       pushToast('Deleted preset.', 'info', 1800);
     },
-    [userPresets, pushToast],
+    [userPresets, finalPresetId, persistCameraModePatch, pushToast],
+  );
+
+  const handleExportUserPresetFile = useCallback(
+    async (preset: UserPreset) => {
+      const blob = serializeUserPresetToBlob(preset);
+      const filename = safePresetFilename(preset.name, 'preset');
+      const res = await saveBlobWithProgress(blob, filename);
+      if (res.saved) {
+        pushToast(res.folder ? `Saved ${res.filename} to ${res.folder}` : `Saved ${res.filename}`, 'success', 2400);
+      } else if (!res.cancelled) {
+        pushToast(res.error || 'Could not save preset file.', 'error');
+      }
+    },
+    [pushToast],
+  );
+
+  const handleExportMaskPresetFile = useCallback(
+    async (preset: MaskPreset) => {
+      const blob = serializeMaskPresetToBlob(preset);
+      const filename = safePresetFilename(preset.name, 'mask');
+      const res = await saveBlobWithProgress(blob, filename);
+      if (res.saved) {
+        pushToast(res.folder ? `Saved ${res.filename} to ${res.folder}` : `Saved ${res.filename}`, 'success', 2400);
+      } else if (!res.cancelled) {
+        pushToast(res.error || 'Could not save mask preset file.', 'error');
+      }
+    },
+    [pushToast],
+  );
+
+  const handleExportGradingPresetFile = useCallback(
+    async (preset: GradingPreset) => {
+      const blob = serializeGradingPresetToBlob(preset);
+      const filename = safePresetFilename(preset.name, 'grading');
+      const res = await saveBlobWithProgress(blob, filename);
+      if (res.saved) {
+        pushToast(res.folder ? `Saved ${res.filename} to ${res.folder}` : `Saved ${res.filename}`, 'success', 2400);
+      } else if (!res.cancelled) {
+        pushToast(res.error || 'Could not save grading preset file.', 'error');
+      }
+    },
+    [pushToast],
+  );
+
+  const handleExportAllPresetsBundle = useCallback(async () => {
+    const total = userPresets.length + userMaskPresets.length + userGradingPresets.length;
+    if (total === 0) {
+      pushToast('Save a preset first before exporting.', 'warning', 2200);
+      return;
+    }
+    const blob = serializeAllPresetsBundleToBlob(userPresets, userMaskPresets, userGradingPresets);
+    const filename = safePresetFilename('filmsim-all-presets', 'bundle');
+    const res = await saveBlobWithProgress(blob, filename);
+    if (res.saved) {
+      pushToast(
+        res.folder ? `Saved ${total} presets to ${res.folder}` : `Exported ${total} presets`,
+        'success',
+        2600,
+      );
+    } else if (!res.cancelled) {
+      pushToast(res.error || 'Could not export preset bundle.', 'error');
+    }
+  }, [userPresets, userMaskPresets, userGradingPresets, pushToast]);
+
+  const handleImportPresetFileChange = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const files = e.target.files ? Array.from(e.target.files) : [];
+      e.target.value = '';
+      if (files.length === 0) return;
+
+      let addedMain = 0;
+      let addedMask = 0;
+      let addedGrade = 0;
+      const nextMain = [...userPresets];
+      const nextMask = [...userMaskPresets];
+      const nextGrade = [...userGradingPresets];
+
+      for (const file of files) {
+        try {
+          const text = await file.text();
+          const parsed = parsePresetFileJson(text);
+          if (parsed.userPresets.length > 0) {
+            nextMain.unshift(...parsed.userPresets);
+            addedMain += parsed.userPresets.length;
+          }
+          if (parsed.maskPresets.length > 0) {
+            nextMask.unshift(...parsed.maskPresets);
+            addedMask += parsed.maskPresets.length;
+          }
+          if (parsed.gradingPresets.length > 0) {
+            nextGrade.unshift(...parsed.gradingPresets);
+            addedGrade += parsed.gradingPresets.length;
+          }
+        } catch (err) {
+          pushToast(
+            err instanceof Error ? err.message : `Invalid preset file: ${file.name}`,
+            'error',
+            3200,
+          );
+        }
+      }
+
+      if (addedMain > 0) {
+        setUserPresets(nextMain);
+        saveUserPresets(nextMain);
+      }
+      if (addedMask > 0) {
+        setUserMaskPresets(nextMask);
+        saveMaskPresets(nextMask);
+      }
+      if (addedGrade > 0) {
+        setUserGradingPresets(nextGrade);
+        saveGradingPresets(nextGrade);
+      }
+
+      const summary: string[] = [];
+      if (addedMain > 0) summary.push(`${addedMain} preset${addedMain === 1 ? '' : 's'}`);
+      if (addedMask > 0) summary.push(`${addedMask} mask preset${addedMask === 1 ? '' : 's'}`);
+      if (addedGrade > 0) summary.push(`${addedGrade} grading preset${addedGrade === 1 ? '' : 's'}`);
+      if (summary.length > 0) {
+        pushToast(`Loaded ${summary.join(', ')}`, 'success', 2600);
+      }
+    },
+    [userPresets, userMaskPresets, userGradingPresets, pushToast],
   );
 
   // ============================================================================
@@ -2109,6 +2566,9 @@ export function App() {
             onApplyUserPreset={handleApplyUserPreset}
             onSaveUserPreset={handleSaveUserPreset}
             onDeleteUserPreset={handleDeleteUserPreset}
+            onExportUserPreset={handleExportUserPresetFile}
+            onExportAllPresets={handleExportAllPresetsBundle}
+            onImportPresetFile={() => presetInputRef.current?.click()}
             onImportLut={() => lutInputRef.current?.click()}
             onSelectLut={handleSelectLut}
             onRemoveLut={handleRemoveLut}
@@ -2142,6 +2602,8 @@ export function App() {
             gradingPresets={allGradingPresets}
             onSaveGradingPreset={handleSaveGradingPreset}
             onDeleteGradingPreset={handleDeleteGradingPreset}
+            onExportGradingPreset={handleExportGradingPresetFile}
+            onImportGradingPresetFile={() => presetInputRef.current?.click()}
             onToggleWbPick={() => setWbPickMode((v) => !v)}
             onApplyWbPreset={handleApplyWbPreset}
             onAutoWb={handleAutoWb}
@@ -2183,6 +2645,8 @@ export function App() {
             onSaveMaskPreset={handleSaveMaskPreset}
             onApplyMaskPreset={handleApplyMaskPreset}
             onDeleteMaskPreset={handleDeleteMaskPreset}
+            onExportMaskPreset={handleExportMaskPresetFile}
+            onImportMaskPresetFile={() => presetInputRef.current?.click()}
             onCommit={commitHistorySnapshot}
           />
         );
@@ -2278,6 +2742,15 @@ export function App() {
         className="hidden"
         aria-label="Import .cube LUT"
       />
+      <input
+        ref={presetInputRef}
+        type="file"
+        multiple
+        accept={isAndroidBrowser() ? undefined : '.json,application/json'}
+        onChange={handleImportPresetFileChange}
+        className="hidden"
+        aria-label="Load preset files"
+      />
 
       {isDragging && (
         <div className="fixed inset-0 z-50 bg-[#0b0b0c]/85 backdrop-blur-sm flex items-center justify-center p-6 pointer-events-none">
@@ -2299,6 +2772,15 @@ export function App() {
           photos={photos}
           selectedProfileId={cameraProfileId}
           onSelectProfile={setCameraProfileId}
+          captureMode={cameraCaptureMode}
+          onChangeCaptureMode={handleChangeCaptureMode}
+          userPresets={userPresets}
+          finalPresetId={finalPresetId}
+          onChangeFinalPreset={handleChangeFinalPreset}
+          finalOutputDir={finalOutputDir}
+          onPickFinalOutputDir={handlePickFinalOutputDir}
+          onImportPresetFile={() => presetInputRef.current?.click()}
+          finalJobStatus={finalJobStatus}
           onCapture={handleCameraCapture}
           onOpenGallery={handleOpenPhotos}
           onOpenEditor={() => {

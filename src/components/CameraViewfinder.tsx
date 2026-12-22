@@ -2,10 +2,13 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Camera,
+  Check,
   Film,
   Flashlight,
+  FolderOpen,
   Grid3X3,
   ImagePlus,
+  Loader2,
   Minus,
   Plus,
   RefreshCw,
@@ -58,8 +61,9 @@ import {
   stopNativeCameraPreview,
 } from '../engine/nativeCamera';
 import { FILM_PROFILES } from '../engine/profiles';
-import { loadCameraSettings, saveCameraSettings } from '../engine/settings';
-import { FilmProfileId, PhotoItem } from '../engine/types';
+import { hasDesktopNativeSave } from '../engine/nativeSave';
+import { CameraCaptureMode, loadCameraSettings, saveCameraSettings } from '../engine/settings';
+import { FilmProfileId, PhotoItem, UserPreset } from '../engine/types';
 import { HorizontalScroller } from './HorizontalScroller';
 
 interface CameraViewfinderProps {
@@ -67,6 +71,15 @@ interface CameraViewfinderProps {
   photos: PhotoItem[];
   selectedProfileId: FilmProfileId;
   onSelectProfile: (id: FilmProfileId) => void;
+  captureMode: CameraCaptureMode;
+  onChangeCaptureMode: (mode: CameraCaptureMode) => void;
+  userPresets: UserPreset[];
+  finalPresetId: string | null;
+  onChangeFinalPreset: (id: string | null) => void;
+  finalOutputDir: string | null;
+  onPickFinalOutputDir: () => void;
+  onImportPresetFile: () => void;
+  finalJobStatus: { pending: number; done: number; failed: number };
   onCapture: (file: File, profileId: FilmProfileId) => void;
   onOpenGallery: () => void;
   onOpenEditor: () => void;
@@ -330,6 +343,15 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   photos,
   selectedProfileId,
   onSelectProfile,
+  captureMode,
+  onChangeCaptureMode,
+  userPresets,
+  finalPresetId,
+  onChangeFinalPreset,
+  finalOutputDir,
+  onPickFinalOutputDir,
+  onImportPresetFile,
+  finalJobStatus,
   onCapture,
   onOpenGallery,
   onOpenEditor,
@@ -409,10 +431,23 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       gridMode,
       timerMode,
       captureFormat,
+      captureMode,
+      finalPresetId,
+      finalOutputDir,
       manualSettings,
       compOptions,
     });
-  }, [flashMode, gridMode, timerMode, captureFormat, manualSettings, compOptions]);
+  }, [
+    flashMode,
+    gridMode,
+    timerMode,
+    captureFormat,
+    captureMode,
+    finalPresetId,
+    finalOutputDir,
+    manualSettings,
+    compOptions,
+  ]);
 
   useEffect(() => {
     if (!pendingOverride) return;
@@ -2861,6 +2896,100 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                   </div>
                 )}
 
+                {/* Final Mode Preset Selector & Background Processing Status */}
+                {captureMode === 'final' && (
+                  <div className="pointer-events-auto w-full max-w-md rounded-2xl bg-black/72 backdrop-blur-md border border-[#e85d2a]/35 px-2.5 py-2 space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-[10px] font-mono">
+                      <span className="text-[#f6b73c] font-semibold uppercase tracking-wide">
+                        Auto-Apply Preset
+                      </span>
+                      <div className="flex items-center gap-2 min-w-0">
+                        {finalJobStatus.pending > 0 && (
+                          <span className="flex items-center gap-1 text-[#f4f4f5] tabular-nums">
+                            <Loader2 className="w-3 h-3 animate-spin text-[#e85d2a]" />
+                            {finalJobStatus.pending} processing
+                          </span>
+                        )}
+                        {finalJobStatus.pending === 0 && finalJobStatus.done > 0 && (
+                          <span className="flex items-center gap-1 text-emerald-300 tabular-nums">
+                            <Check className="w-3 h-3" />
+                            {finalJobStatus.done} saved
+                          </span>
+                        )}
+                        {hasDesktopNativeSave() && (
+                          <button
+                            type="button"
+                            onClick={onPickFinalOutputDir}
+                            title={
+                              finalOutputDir
+                                ? `Saving final photos to: ${finalOutputDir}`
+                                : 'Choose output folder for final photos'
+                            }
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-white/10 hover:bg-white/20 text-[#e4e4e7] max-w-[130px]"
+                          >
+                            <FolderOpen className="w-3 h-3 shrink-0 text-[#e85d2a]" />
+                            <span className="truncate">
+                              {finalOutputDir
+                                ? finalOutputDir.split(/[\\/]/).filter(Boolean).pop() || 'Folder'
+                                : 'Folder'}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <HorizontalScroller
+                      showArrows
+                      arrowVariant="overlay"
+                      stepPx={160}
+                      ariaLabel="Final mode presets"
+                      scrollerClassName="flex items-center gap-1.5 pb-0.5"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => onChangeFinalPreset(null)}
+                        aria-pressed={finalPresetId === null}
+                        className={`shrink-0 px-2.5 py-1.5 rounded-xl text-[11px] font-medium whitespace-nowrap transition-colors ${
+                          finalPresetId === null
+                            ? 'bg-[#e85d2a] text-white'
+                            : 'bg-white/[0.08] text-[#e4e4e7] hover:bg-white/[0.16]'
+                        }`}
+                      >
+                        Film look only
+                      </button>
+                      {userPresets.map((preset) => {
+                        const activePreset = finalPresetId === preset.id;
+                        const maskCount = preset.recipe.masks?.length ?? 0;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => onChangeFinalPreset(preset.id)}
+                            aria-pressed={activePreset}
+                            className={`shrink-0 px-2.5 py-1.5 rounded-xl text-[11px] font-medium whitespace-nowrap transition-colors ${
+                              activePreset
+                                ? 'bg-[#e85d2a] text-white'
+                                : 'bg-white/[0.08] text-[#e4e4e7] hover:bg-white/[0.16]'
+                            }`}
+                          >
+                            {preset.name}
+                            {maskCount > 0 ? ` · ${maskCount}m` : ''}
+                          </button>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        onClick={onImportPresetFile}
+                        title="Load preset file from File Explorer"
+                        className="shrink-0 px-2.5 py-1.5 rounded-xl border border-dashed border-white/25 hover:border-[#e85d2a] text-[11px] font-medium text-[#e4e4e7] flex items-center gap-1 whitespace-nowrap"
+                      >
+                        <Upload className="w-3 h-3 text-[#e85d2a]" />
+                        Load
+                      </button>
+                    </HorizontalScroller>
+                  </div>
+                )}
+
                 {/* Compact Zoom Pill (- / 1.0x / +) for touch & Windows mouse users */}
                 <div className="pointer-events-auto inline-flex items-center gap-0.5 px-1 py-0.5 rounded-full bg-black/60 backdrop-blur-md border border-white/15">
                   <button
@@ -2898,8 +3027,42 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                   </button>
                 </div>
 
-                {/* Compact Pro Strip (Manual, Comp) */}
-                <div className="pointer-events-auto inline-flex items-center gap-1 p-1 rounded-2xl bg-black/65 backdrop-blur-md border border-white/15">
+                {/* Compact Mode Switcher (Queue | Final) + Pro Strip (Manual, Comp) */}
+                <div className="pointer-events-auto inline-flex items-center gap-1.5 flex-wrap justify-center">
+                  <div
+                    className="inline-flex items-center gap-0.5 p-1 rounded-2xl bg-black/65 backdrop-blur-md border border-white/15"
+                    role="group"
+                    aria-label="Camera capture mode"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onChangeCaptureMode('queue')}
+                      aria-pressed={captureMode === 'queue'}
+                      title="Queue to Editor: snap photos into your editing queue"
+                      className={`min-h-[34px] px-3 rounded-xl font-mono text-[11px] font-medium transition-colors whitespace-nowrap ${
+                        captureMode === 'queue'
+                          ? 'bg-white text-[#09090b]'
+                          : 'text-[#d4d4d8] hover:bg-white/[0.12]'
+                      }`}
+                    >
+                      Queue
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onChangeCaptureMode('final')}
+                      aria-pressed={captureMode === 'final'}
+                      title="Final Mode: apply selected preset and save automatically in background"
+                      className={`min-h-[34px] px-3 rounded-xl font-mono text-[11px] font-medium transition-colors whitespace-nowrap ${
+                        captureMode === 'final'
+                          ? 'bg-[#e85d2a] text-white'
+                          : 'text-[#d4d4d8] hover:bg-white/[0.12]'
+                      }`}
+                    >
+                      Final
+                    </button>
+                  </div>
+
+                  <div className="inline-flex items-center gap-1 p-1 rounded-2xl bg-black/65 backdrop-blur-md border border-white/15">
                   <button
                     type="button"
                     onClick={() => toggleDrawer('manual')}
@@ -2933,6 +3096,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                       </span>
                     )}
                   </button>
+                  </div>
                 </div>
 
                 {/* Focal Length Sensor Selector (mm) */}

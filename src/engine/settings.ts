@@ -23,12 +23,16 @@ const VALID_PROFILES = new Set<string>(FILM_PROFILES.map((p) => p.id));
 
 export type SavedGridMode = (typeof VALID_GRID)[number];
 export type SavedTimerMode = (typeof VALID_TIMER)[number];
+export type CameraCaptureMode = 'queue' | 'final';
 
 export interface PersistedCameraSettings {
   flashMode: FlashMode;
   gridMode: SavedGridMode;
   timerMode: SavedTimerMode;
   captureFormat: CaptureFormat;
+  captureMode: CameraCaptureMode;
+  finalPresetId: string | null;
+  finalOutputDir: string | null;
   manualSettings: ManualCameraSettings;
   compOptions: CompPhotoOptions;
 }
@@ -45,6 +49,9 @@ export const DEFAULT_CAMERA_SETTINGS: PersistedCameraSettings = {
   gridMode: 'thirds',
   timerMode: 0,
   captureFormat: 'jpg',
+  captureMode: 'queue',
+  finalPresetId: null,
+  finalOutputDir: null,
   manualSettings: { ...DEFAULT_MANUAL_SETTINGS },
   compOptions: { ...DEFAULT_COMP_OPTIONS },
 };
@@ -78,6 +85,11 @@ export function loadCameraSettings(): PersistedCameraSettings {
     const captureFormat = VALID_FORMAT.includes(p.captureFormat as CaptureFormat)
       ? (p.captureFormat as CaptureFormat)
       : 'jpg';
+    const captureMode: CameraCaptureMode = p.captureMode === 'final' ? 'final' : 'queue';
+    const finalPresetId =
+      typeof p.finalPresetId === 'string' && p.finalPresetId.trim() ? p.finalPresetId : null;
+    const finalOutputDir =
+      typeof p.finalOutputDir === 'string' && p.finalOutputDir.trim() ? p.finalOutputDir : null;
 
     const ms = p.manualSettings;
     const iso = typeof ms?.iso === 'number' && Number.isFinite(ms.iso) && ms.iso > 0 ? ms.iso : null;
@@ -112,6 +124,9 @@ export function loadCameraSettings(): PersistedCameraSettings {
       gridMode,
       timerMode,
       captureFormat,
+      captureMode,
+      finalPresetId,
+      finalOutputDir,
       manualSettings: {
         mode,
         iso,

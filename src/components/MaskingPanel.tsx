@@ -3,10 +3,12 @@ import {
   BookmarkPlus,
   Brush,
   Copy,
+  Download,
   Eraser,
   Eye,
   EyeOff,
   FlipHorizontal,
+  FolderOpen,
   Loader2,
   Pipette,
   Plus,
@@ -64,6 +66,8 @@ interface MaskingPanelProps {
   onSaveMaskPreset: (name: string, scope: 'active' | 'all') => void;
   onApplyMaskPreset: (preset: MaskPreset) => void;
   onDeleteMaskPreset: (id: string) => void;
+  onExportMaskPreset: (preset: MaskPreset) => void;
+  onImportMaskPresetFile: () => void;
   onCommit: () => void;
 }
 
@@ -99,6 +103,8 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({
   onSaveMaskPreset,
   onApplyMaskPreset,
   onDeleteMaskPreset,
+  onExportMaskPreset,
+  onImportMaskPresetFile,
   onCommit,
 }) => {
   const [addOpen, setAddOpen] = useState(masks.length === 0);
@@ -244,11 +250,19 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({
 
       {/* Adaptive Mask Presets Horizontal Strip */}
       <div className="space-y-1">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <span className="text-[10px] uppercase tracking-wider text-[#8a8a93] font-medium">
-            Mask Presets
+            Mask Presets ({maskPresets.length})
           </span>
-          <span className="text-[10px] font-mono text-[#6e6e77]">{maskPresets.length}</span>
+          <button
+            type="button"
+            onClick={onImportMaskPresetFile}
+            title="Load mask preset from File Explorer"
+            className="min-h-[24px] px-2 rounded-md bg-[#111113] hover:bg-[#1c1c1f] border border-white/[0.08] text-[10px] font-medium text-[#a1a1aa] hover:text-white flex items-center gap-1 transition-colors"
+          >
+            <FolderOpen className="w-3 h-3 text-[#e85d2a]" />
+            Load file
+          </button>
         </div>
         <HorizontalScroller
           showArrows
@@ -273,14 +287,25 @@ export const MaskingPanel: React.FC<MaskingPanelProps> = ({
                 <span>{preset.name}</span>
               </button>
               {!preset.builtIn && (
-                <button
-                  type="button"
-                  onClick={() => onDeleteMaskPreset(preset.id)}
-                  aria-label={`Delete mask preset ${preset.name}`}
-                  className="pr-1.5 pl-0.5 py-1.5 text-[#6e6e77] hover:text-red-400 transition-colors"
-                >
-                  <X className="w-3 h-3" />
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={() => onExportMaskPreset(preset)}
+                    aria-label={`Save mask preset ${preset.name} to file`}
+                    title="Save mask preset to File Explorer"
+                    className="px-1 py-1.5 text-[#6e6e77] hover:text-emerald-300 transition-colors"
+                  >
+                    <Download className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDeleteMaskPreset(preset.id)}
+                    aria-label={`Delete mask preset ${preset.name}`}
+                    className="pr-1.5 pl-0.5 py-1.5 text-[#6e6e77] hover:text-red-400 transition-colors"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </>
               )}
             </div>
           ))}

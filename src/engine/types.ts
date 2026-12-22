@@ -451,6 +451,7 @@ export interface UserPreset {
   id: string;
   name: string;
   createdAt: number;
+  autoBaseEnabled?: boolean;
   recipe: Omit<Recipe, 'crop'>;
 }
 
