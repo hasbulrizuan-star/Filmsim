@@ -232,11 +232,34 @@ export interface AutoBase {
 
 export type SceneKind =
   | 'portrait'
+  | 'animal'
+  | 'object'
   | 'backlit'
   | 'night_lights'
+  | 'low_key'
+  | 'high_key'
   | 'bright_sun'
   | 'landscape'
   | 'balanced';
+
+export type SubjectCategory = 'human' | 'animal' | 'object' | 'scenery';
+
+export type SkinToneCategory =
+  | 'deep'
+  | 'dark'
+  | 'tan'
+  | 'light-medium'
+  | 'light'
+  | 'very-light';
+
+export interface SkinToneAnalysis {
+  category: SkinToneCategory;
+  label: string;
+  itaDeg: number;
+  measuredL: number;
+  targetL: number;
+  coverage: number;
+}
 
 export interface LightSourceMark {
   x: number;
@@ -257,10 +280,15 @@ export interface SceneAnalysis {
   sceneLabel: string;
   explanation: string;
   subjectBox: SubjectBox | null;
+  skinBox?: SubjectBox | null;
   lightSources: LightSourceMark[];
   subjectLuma: number;
   targetLuma: number;
   ignoredLightPercent: number;
+  subjectType?: SubjectCategory;
+  subjectDetail?: string;
+  skinTone?: SkinToneAnalysis | null;
+  meterEngine?: 'ai' | 'local';
 }
 
 export interface LutData {

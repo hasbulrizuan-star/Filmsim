@@ -32,8 +32,6 @@ export interface ManualCameraSettings {
   focusDistance: number | null; // null = AF, 0 = infinity, max = macro
   wbMode: CameraWbMode;
   evComp: number; // stops, e.g. -2..+2
-  highlights: number; // -100..+100 pre-capture
-  shadows: number; // -100..+100 pre-capture
 }
 
 export type BurstCount = 2 | 3 | 5 | 7;
@@ -55,8 +53,6 @@ export const DEFAULT_MANUAL_SETTINGS: ManualCameraSettings = {
   focusDistance: null,
   wbMode: 'auto',
   evComp: 0,
-  highlights: 0,
-  shadows: 0,
 };
 
 export const DEFAULT_COMP_OPTIONS: CompPhotoOptions = {

@@ -52,6 +52,16 @@ export const MeteringOverlay: React.FC<MeteringOverlayProps> = ({
   if (!visible || !rect) return null;
 
   const box = analysis.subjectBox;
+  const skinBox = analysis.skinBox;
+  const skinTag = analysis.skinTone
+    ? `${analysis.skinTone.label} skin · ITA ${analysis.skinTone.itaDeg}°`
+    : null;
+  const subjectTitle =
+    analysis.subjectType === 'animal' && analysis.subjectDetail
+      ? `Animal · ${analysis.subjectDetail}`
+      : analysis.subjectType === 'object' && analysis.subjectDetail
+        ? `Object · ${analysis.subjectDetail}`
+        : `Subject · ${analysis.sceneLabel}`;
 
   return (
     <div
@@ -106,7 +116,29 @@ export const MeteringOverlay: React.FC<MeteringOverlayProps> = ({
           <span className="absolute bottom-0 left-0 w-4 h-4 border-b-2 border-l-2 border-emerald-400/95" />
           <span className="absolute bottom-0 right-0 w-4 h-4 border-b-2 border-r-2 border-emerald-400/95" />
           <span className="absolute -top-5 left-0 px-1.5 py-0.5 rounded bg-black/80 font-mono text-[9px] leading-none text-emerald-300 border border-emerald-500/35 whitespace-nowrap">
-            Subject · {analysis.sceneLabel}
+            {subjectTitle}
+            {analysis.meterEngine === 'ai' ? ' · AI' : ''}
+          </span>
+        </div>
+      )}
+
+      {/* Detected skin-tone metering zone */}
+      {skinBox && skinTag && (
+        <div
+          className="absolute"
+          style={{
+            left: `${skinBox.x * 100}%`,
+            top: `${skinBox.y * 100}%`,
+            width: `${skinBox.w * 100}%`,
+            height: `${skinBox.h * 100}%`,
+          }}
+        >
+          <span className="absolute top-0 left-0 w-3 h-3 border-t-2 border-l-2 border-amber-300/95" />
+          <span className="absolute top-0 right-0 w-3 h-3 border-t-2 border-r-2 border-amber-300/95" />
+          <span className="absolute bottom-0 left-0 w-3 h-3 border-b-2 border-l-2 border-amber-300/95" />
+          <span className="absolute bottom-0 right-0 w-3 h-3 border-b-2 border-r-2 border-amber-300/95" />
+          <span className="absolute -bottom-5 left-0 px-1.5 py-0.5 rounded bg-black/80 font-mono text-[9px] leading-none text-amber-200 border border-amber-400/35 whitespace-nowrap">
+            {skinTag}
           </span>
         </div>
       )}

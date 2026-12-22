@@ -333,7 +333,7 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
         onCommit={onCommit}
       />
 
-      {/* Smart Subject Exposure */}
+      {/* Smart Subject & Skin-Tone Exposure */}
       <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0 flex items-center gap-2 text-xs">
@@ -343,6 +343,7 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
             <span aria-hidden="true" className="text-white/25">·</span>
             <span className="font-mono text-[11px] text-[#a1a1aa] truncate">
               {photo.sceneAnalysis.sceneLabel}
+              {photo.sceneAnalysis.meterEngine === 'ai' ? ' · AI' : ''}
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -350,7 +351,7 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
               type="button"
               onClick={onToggleMeteringOverlay}
               aria-pressed={showMeteringOverlay}
-              title="Show detected subject metering overlay"
+              title="Show detected subject and skin-tone overlay"
               className={`min-w-[32px] min-h-[32px] rounded-lg border flex items-center justify-center transition-colors ${
                 showMeteringOverlay
                   ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300'

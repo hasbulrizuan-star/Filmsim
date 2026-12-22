@@ -2,7 +2,6 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Camera,
-  Contrast,
   Film,
   Flashlight,
   Grid3X3,
@@ -20,7 +19,7 @@ import {
   ZapOff,
 } from 'lucide-react';
 import {
-  applyPreCaptureToneAndDetail,
+  applyPreCaptureDetail,
   blendDenoiseFrames,
   blendHdrFrames,
   scoreSharpness,
@@ -68,11 +67,7 @@ interface CameraViewfinderProps {
   photos: PhotoItem[];
   selectedProfileId: FilmProfileId;
   onSelectProfile: (id: FilmProfileId) => void;
-  onCapture: (
-    file: File,
-    profileId: FilmProfileId,
-    initialAdjustments?: { highlights?: number; shadows?: number },
-  ) => void;
+  onCapture: (file: File, profileId: FilmProfileId) => void;
   onOpenGallery: () => void;
   onOpenEditor: () => void;
   onLoadSamples: () => void;
@@ -92,7 +87,7 @@ interface LensOption {
 
 type GridMode = 'off' | 'thirds' | 'golden';
 type TimerMode = 0 | 3 | 10;
-type ProDrawer = 'none' | 'manual' | 'tone' | 'comp';
+type ProDrawer = 'none' | 'manual' | 'comp';
 
 interface ConflictDetail {
   setting: string;
@@ -1368,11 +1363,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   };
 
   const resetManual = () => {
-    setManualSettings((prev) => ({
-      ...DEFAULT_MANUAL_SETTINGS,
-      highlights: prev.highlights,
-      shadows: prev.shadows,
-    }));
+    setManualSettings(DEFAULT_MANUAL_SETTINGS);
   };
 
   const toggleComp = (key: CompToggleKey) => {
@@ -1724,17 +1715,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             compOptions,
             (label) => setCaptureStatus(label),
           );
-          // For RAW-only DNGs, pass pre-capture H/S non-destructively into the Editor;
-          // Camera2 already bakes TonemapCurve directly into JPEG captures!
-          const passTone =
-            effectiveFormat === 'raw' &&
-            (manualSettings.highlights !== 0 || manualSettings.shadows !== 0)
-              ? {
-                  highlights: manualSettings.highlights,
-                  shadows: manualSettings.shadows,
-                }
-              : undefined;
-          onCapture(file, selectedProfileId, passTone);
+          onCapture(file, selectedProfileId);
           onToast(
             effectiveFormat === 'raw'
               ? `Captured RAW ${activeMmLabel}`
@@ -1782,14 +1763,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             1,
             activeMmLabel,
           );
-          const passTone =
-            manualSettings.highlights !== 0 || manualSettings.shadows !== 0
-              ? {
-                  highlights: manualSettings.highlights,
-                  shadows: manualSettings.shadows,
-                }
-              : undefined;
-          onCapture(file, selectedProfileId, passTone);
+          onCapture(file, selectedProfileId);
           onToast(`Captured ${activeMmLabel}`, 'success');
         } catch (err) {
           const msg = err instanceof Error ? err.message : 'Native lens capture failed';
@@ -1855,8 +1829,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         !compOptions.denoise &&
         !compOptions.antiBlur &&
         !compOptions.detail &&
-        manualSettings.highlights === 0 &&
-        manualSettings.shadows === 0 &&
         previewCropScale <= 1.01 &&
         facingMode === 'environment' &&
         Boolean(track) &&
@@ -1960,18 +1932,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       setShutterBlink(true);
       window.setTimeout(() => setShutterBlink(false), 140);
 
-      if (
-        manualSettings.highlights !== 0 ||
-        manualSettings.shadows !== 0 ||
-        compOptions.detail
-      ) {
-        setCaptureStatus('Applying tone & detail…');
-        applyPreCaptureToneAndDetail(
-          finalCanvas,
-          manualSettings.highlights,
-          manualSettings.shadows,
-          compOptions.detail,
-        );
+      if (compOptions.detail) {
+        setCaptureStatus('Enhancing detail…');
+        applyPreCaptureDetail(finalCanvas, true);
       }
 
       await new Promise<void>((resolve) => {
@@ -2427,9 +2390,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                     manualSettings.evComp !== 0
                       ? `brightness(${Math.pow(2, manualSettings.evComp * 0.45).toFixed(2)})`
                       : '',
-                    manualSettings.shadows !== 0 || manualSettings.highlights !== 0
-                      ? `contrast(${(1 + (manualSettings.highlights - manualSettings.shadows) * 0.0018).toFixed(2)})`
-                      : '',
                     WB_PREVIEW_FILTERS[manualSettings.wbMode],
                   ]
                     .filter(Boolean)
@@ -2782,79 +2742,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                   );
                 })()}
 
-                {/* Pre-Capture Highlights & Shadows Drawer */}
-                {activeDrawer === 'tone' && (
-                  <div className="pointer-events-auto w-full max-w-md rounded-2xl bg-black/82 backdrop-blur-lg border border-white/15 p-3.5 space-y-3 text-xs text-[#f4f4f5]">
-                    <div className="flex items-center justify-between">
-                      <span className="font-medium tracking-tight">Pre-Capture Highlights &amp; Shadows</span>
-                      <div className="flex items-center gap-1">
-                        <button
-                          type="button"
-                          onClick={() => updateManual({ highlights: 0, shadows: 0 })}
-                          className="p-1.5 rounded-lg text-[#a1a1aa] hover:text-white hover:bg-white/10"
-                          title="Reset highlights and shadows"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setActiveDrawer('none')}
-                          className="p-1.5 rounded-lg text-[#a1a1aa] hover:text-white hover:bg-white/10"
-                          aria-label="Close tone controls"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="space-y-1">
-                      <div className="flex justify-between font-mono text-[11px]">
-                        <span className="text-[#a1a1aa]">Highlights</span>
-                        <span className="text-white tabular-nums">
-                          {manualSettings.highlights > 0
-                            ? `+${manualSettings.highlights}`
-                            : manualSettings.highlights}
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={-100}
-                        max={100}
-                        step={5}
-                        value={manualSettings.highlights}
-                        onChange={(e) => updateManual({ highlights: Number(e.target.value) })}
-                        className="w-full accent-[#e85d2a]"
-                      />
-                    </div>
-
-                    <div className="space-y-1">
-                      <div className="flex justify-between font-mono text-[11px]">
-                        <span className="text-[#a1a1aa]">Shadows</span>
-                        <span className="text-white tabular-nums">
-                          {manualSettings.shadows > 0
-                            ? `+${manualSettings.shadows}`
-                            : manualSettings.shadows}
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={-100}
-                        max={100}
-                        step={5}
-                        value={manualSettings.shadows}
-                        onChange={(e) => updateManual({ shadows: Number(e.target.value) })}
-                        className="w-full accent-[#e85d2a]"
-                      />
-                    </div>
-
-                    <p className="text-[10px] text-[#8a8a93]">
-                      {captureFormat === 'raw'
-                        ? 'Applied non-destructively in the editor so your DNG stays pure.'
-                        : 'Shaped directly before saving the captured image.'}
-                    </p>
-                  </div>
-                )}
-
                 {/* Computational Photography Drawer (ALL OFF by default) */}
                 {activeDrawer === 'comp' && (
                   <div className="pointer-events-auto w-full max-w-md rounded-2xl bg-black/82 backdrop-blur-lg border border-white/15 p-3.5 space-y-2.5 text-xs text-[#f4f4f5]">
@@ -3011,7 +2898,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                   </button>
                 </div>
 
-                {/* Compact Pro Strip (Manual, H/S, Comp) */}
+                {/* Compact Pro Strip (Manual, Comp) */}
                 <div className="pointer-events-auto inline-flex items-center gap-1 p-1 rounded-2xl bg-black/65 backdrop-blur-md border border-white/15">
                   <button
                     type="button"
@@ -3024,22 +2911,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                     }`}
                   >
                     <span>{manualSettings.mode === 'manual' ? 'M' : 'Auto'}</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => toggleDrawer('tone')}
-                    aria-pressed={activeDrawer === 'tone'}
-                    className={`min-h-[34px] px-3 rounded-xl font-mono text-[11px] font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-                      activeDrawer === 'tone'
-                        ? 'bg-[#e85d2a] text-white'
-                        : manualSettings.highlights !== 0 || manualSettings.shadows !== 0
-                          ? 'bg-white/[0.16] text-[#f6b73c]'
-                          : 'text-[#e4e4e7] hover:bg-white/[0.12]'
-                    }`}
-                  >
-                    <Contrast className="w-3.5 h-3.5" />
-                    <span>H/S</span>
                   </button>
 
                   <button

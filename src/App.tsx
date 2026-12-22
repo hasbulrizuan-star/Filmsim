@@ -82,6 +82,7 @@ import {
   setCachedMaskRaster,
 } from './engine/smartMasking';
 import { PROFILE_MAP } from './engine/profiles';
+import { analyzeSceneWithAi } from './engine/sceneMeter';
 import { loadAppSettings, saveAppSettings } from './engine/settings';
 import {
   ACCEPTED_FILE_TYPES,
@@ -433,6 +434,7 @@ export function App() {
   const cancelBatchRef = useRef(false);
   const compareDownAtRef = useRef<number>(0);
   const croppedPreviewRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null);
+  const aiMeteredIdsRef = useRef<Set<string>>(new Set());
   const photosRef = useRef<PhotoItem[]>(photos);
   photosRef.current = photos;
 
@@ -463,6 +465,45 @@ export function App() {
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
   }, []);
+
+  // Refine Smart Exposure asynchronously with MediaPipe human/skin/animal/object recognition
+  useEffect(() => {
+    if (appMode !== 'edit' || !activePhoto) return;
+    const photoId = activePhoto.id;
+    const source = activePhoto.previewCanvas;
+    if (!source || source.width < 16 || source.height < 16) return;
+    if (activePhoto.sceneAnalysis.meterEngine === 'ai') return;
+    if (aiMeteredIdsRef.current.has(photoId)) return;
+
+    let cancelled = false;
+
+    const timer = window.setTimeout(() => {
+      aiMeteredIdsRef.current.add(photoId);
+      void analyzeSceneWithAi(source)
+        .then((refined) => {
+          if (cancelled || !refined) return;
+          setPhotos((prev) =>
+            prev.map((p) =>
+              p.id === photoId
+                ? {
+                    ...p,
+                    autoBase: refined.autoBase,
+                    sceneAnalysis: refined.sceneAnalysis,
+                  }
+                : p,
+            ),
+          );
+        })
+        .catch(() => {
+          // Keep the synchronous local CIE L*a*b* + ITA° baseline silently on failure
+        });
+    }, 120);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [appMode, activePhoto?.id, activePhoto?.previewCanvas, activePhoto?.sceneAnalysis.meterEngine]);
 
   // Build effective preview source (uncropped when actively adjusting crop frame; cropped otherwise)
   const getPreviewSource = useCallback(
@@ -680,7 +721,6 @@ export function App() {
       opts?: {
         openEditorAfter?: boolean;
         profileOverride?: FilmProfileId;
-        initialAdjustments?: Partial<Pick<Adjustments, 'highlights' | 'shadows'>>;
       },
     ) => {
       if (fileList.length === 0) return;
@@ -720,14 +760,6 @@ export function App() {
           const decoded = await decodeImageFile(file);
           const initialRecipe = cloneRecipe(baseRecipe);
           initialRecipe.crop = { ...DEFAULT_CROP };
-          if (opts?.initialAdjustments) {
-            if (typeof opts.initialAdjustments.highlights === 'number') {
-              initialRecipe.adjustments.highlights = opts.initialAdjustments.highlights;
-            }
-            if (typeof opts.initialAdjustments.shadows === 'number') {
-              initialRecipe.adjustments.shadows = opts.initialAdjustments.shadows;
-            }
-          }
           const item: PhotoItem = {
             id: `p-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
             name: file.name,
@@ -849,16 +881,11 @@ export function App() {
   };
 
   const handleCameraCapture = useCallback(
-    (
-      file: File,
-      profileId: FilmProfileId,
-      initialAdjustments?: { highlights?: number; shadows?: number },
-    ) => {
+    (file: File, profileId: FilmProfileId) => {
       // Keep user in the viewfinder so they can shoot rapidly, updating thumbnail live!
       ingestFiles([file], {
         openEditorAfter: false,
         profileOverride: profileId,
-        initialAdjustments,
       });
     },
     [ingestFiles],

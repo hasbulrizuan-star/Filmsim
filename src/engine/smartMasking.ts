@@ -1324,3 +1324,196 @@ export function packMasksToRgba(
     count: active.length,
   };
 }
+
+// ============================================================================
+// Single-Pass Subject & Skin Detection for Smart Exposure Metering
+// ============================================================================
+
+export interface SubjectAndSkinMasks {
+  w: number;
+  h: number;
+  kind: 'human' | 'animal' | 'object' | 'none';
+  label: string;
+  subjectMask: Float32Array | null;
+  faceSkinMask: Float32Array | null;
+  bodySkinMask: Float32Array | null;
+  backgroundMask: Float32Array | null;
+  engine: 'ai';
+}
+
+const DEEPLAB_LABELS: Record<number, { kind: 'animal' | 'object'; label: string }> = {
+  1: { kind: 'object', label: 'Plane' },
+  2: { kind: 'object', label: 'Bicycle' },
+  3: { kind: 'animal', label: 'Bird' },
+  4: { kind: 'object', label: 'Boat' },
+  5: { kind: 'object', label: 'Bottle' },
+  6: { kind: 'object', label: 'Bus' },
+  7: { kind: 'object', label: 'Car' },
+  8: { kind: 'animal', label: 'Cat' },
+  9: { kind: 'object', label: 'Chair' },
+  10: { kind: 'animal', label: 'Cow' },
+  11: { kind: 'object', label: 'Table' },
+  12: { kind: 'animal', label: 'Dog' },
+  13: { kind: 'animal', label: 'Horse' },
+  14: { kind: 'object', label: 'Motorbike' },
+  16: { kind: 'object', label: 'Plant' },
+  17: { kind: 'animal', label: 'Sheep' },
+  18: { kind: 'object', label: 'Sofa' },
+  19: { kind: 'object', label: 'Train' },
+  20: { kind: 'object', label: 'Screen' },
+};
+
+function meanCoverage(mask: Float32Array): number {
+  let sum = 0;
+  for (let i = 0; i < mask.length; i++) sum += mask[i];
+  return mask.length > 0 ? sum / mask.length : 0;
+}
+
+/**
+ * Runs MediaPipe human multiclass segmentation once (returning person, face_skin,
+ * body_skin, and background together). If no person is present, falls back to a
+ * single DeepLab v3 pass to detect animals or prominent foreground objects.
+ */
+export async function detectSubjectAndSkinMasks(
+  sourceCanvas: HTMLCanvasElement,
+  maxDim = 160,
+): Promise<SubjectAndSkinMasks | null> {
+  const work = getWorkImage(sourceCanvas, maxDim);
+  const { w, h, canvas } = work;
+
+  try {
+    // 1. Human multiclass pass (0=bg, 1=hair, 2=body-skin, 3=face-skin, 4=clothes, 5=accessories)
+    const humanSeg = await getHumanSegmenter();
+    if (humanSeg) {
+      const res = humanSeg.segment(canvas);
+      const catMask = res?.categoryMask;
+      const confMasks = res?.confidenceMasks;
+      if (confMasks && confMasks.length >= 6) {
+        const mw = confMasks[0].width;
+        const mh = confMasks[0].height;
+        const bgRaw = confMasks[0].getAsFloat32Array();
+        const bodyRaw = confMasks[2].getAsFloat32Array();
+        const faceRaw = confMasks[3].getAsFloat32Array();
+
+        const personRaw = new Float32Array(mw * mh);
+        for (let i = 0; i < personRaw.length; i++) personRaw[i] = clamp01(1 - bgRaw[i]);
+
+        const bgCopy = new Float32Array(bgRaw);
+        const bodyCopy = new Float32Array(bodyRaw);
+        const faceCopy = new Float32Array(faceRaw);
+
+        catMask?.close?.();
+        for (const cm of confMasks) cm.close?.();
+
+        const personMask = resampleFloatMask(personRaw, mw, mh, w, h, false);
+        const personCov = meanCoverage(personMask);
+
+        if (personCov >= 0.025 && personCov <= 0.98) {
+          const faceSkinMask = resampleFloatMask(faceCopy, mw, mh, w, h, false);
+          const bodySkinMask = resampleFloatMask(bodyCopy, mw, mh, w, h, false);
+          const backgroundMask = resampleFloatMask(bgCopy, mw, mh, w, h, false);
+          return {
+            w,
+            h,
+            kind: 'human',
+            label: meanCoverage(faceSkinMask) >= 0.004 ? 'Portrait' : 'Person',
+            subjectMask: personMask,
+            faceSkinMask: meanCoverage(faceSkinMask) >= 0.002 ? faceSkinMask : null,
+            bodySkinMask: meanCoverage(bodySkinMask) >= 0.004 ? bodySkinMask : null,
+            backgroundMask,
+            engine: 'ai',
+          };
+        }
+      } else {
+        catMask?.close?.();
+      }
+    }
+
+    // 2. DeepLab v3 pass for animals and foreground objects
+    const sceneSeg = await getSceneSegmenter();
+    if (sceneSeg) {
+      const res = sceneSeg.segment(canvas);
+      const catMask = res?.categoryMask;
+      if (catMask) {
+        const mw = catMask.width;
+        const mh = catMask.height;
+        const raw = catMask.getAsUint8Array();
+        const counts = new Int32Array(21);
+        for (let i = 0; i < raw.length; i++) {
+          const id = raw[i];
+          if (id >= 0 && id < 21) counts[id]++;
+        }
+
+        // Check if DeepLab found a person (class 15) missed by the selfie model
+        let bestId = 0;
+        let bestCount = 0;
+        for (let id = 1; id < 21; id++) {
+          if (counts[id] > bestCount) {
+            bestCount = counts[id];
+            bestId = id;
+          }
+        }
+
+        if (bestId === 15 && bestCount / raw.length >= 0.02) {
+          const bin = new Float32Array(mw * mh);
+          const bg = new Float32Array(mw * mh);
+          for (let i = 0; i < raw.length; i++) {
+            bin[i] = raw[i] === 15 ? 1 : 0;
+            bg[i] = raw[i] === 0 ? 1 : 0;
+          }
+          catMask.close?.();
+          return {
+            w,
+            h,
+            kind: 'human',
+            label: 'Person',
+            subjectMask: resampleFloatMask(bin, mw, mh, w, h, false),
+            faceSkinMask: null,
+            bodySkinMask: null,
+            backgroundMask: resampleFloatMask(bg, mw, mh, w, h, false),
+            engine: 'ai',
+          };
+        }
+
+        const meta = DEEPLAB_LABELS[bestId];
+        if (meta && bestCount / raw.length >= 0.015) {
+          const targetIds = new Set<number>();
+          if (meta.kind === 'animal') {
+            [3, 8, 10, 12, 13, 17].forEach((id) => {
+              if (counts[id] / raw.length >= 0.008) targetIds.add(id);
+            });
+          } else {
+            targetIds.add(bestId);
+          }
+          const bin = new Float32Array(mw * mh);
+          const bg = new Float32Array(mw * mh);
+          for (let i = 0; i < raw.length; i++) {
+            bin[i] = targetIds.has(raw[i]) ? 1 : 0;
+            bg[i] = raw[i] === 0 ? 1 : 0;
+          }
+          catMask.close?.();
+          return {
+            w,
+            h,
+            kind: meta.kind,
+            label: meta.label,
+            subjectMask: resampleFloatMask(bin, mw, mh, w, h, false),
+            faceSkinMask: null,
+            bodySkinMask: null,
+            backgroundMask: resampleFloatMask(bg, mw, mh, w, h, false),
+            engine: 'ai',
+          };
+        }
+
+        catMask.close?.();
+      }
+    }
+
+    return null;
+  } catch {
+    return null;
+  } finally {
+    canvas.width = 0;
+    canvas.height = 0;
+  }
+}

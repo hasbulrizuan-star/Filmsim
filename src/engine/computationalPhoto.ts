@@ -171,58 +171,34 @@ export function blendHdrFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
 }
 
 /**
- * Applies a smooth Highlight/Shadow tone curve and optional gentle unsharp detail mask
- * directly onto a captured canvas (Web preview path).
+ * Applies an optional gentle unsharp detail mask directly onto a captured canvas
+ * (Web preview computational photo path).
  */
-export function applyPreCaptureToneAndDetail(
-  canvas: HTMLCanvasElement,
-  highlights: number,
-  shadows: number,
-  detail: boolean,
-): void {
-  if (highlights === 0 && shadows === 0 && !detail) return;
+export function applyPreCaptureDetail(canvas: HTMLCanvasElement, detail: boolean): void {
+  if (!detail) return;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   if (!ctx) return;
   const w = canvas.width;
   const h = canvas.height;
+  if (w <= 4 || h <= 4) return;
   const img = ctx.getImageData(0, 0, w, h);
   const d = img.data;
+  const src = new Uint8ClampedArray(d);
+  const strength = 0.24;
 
-  // Build 256-entry LUT matching smooth highlight/shadow recovery
-  const lut = new Uint8ClampedArray(256);
-  const hAmt = highlights / 100; // -1..1 (negative recovers highlights)
-  const sAmt = shadows / 100; // -1..1 (positive lifts shadows)
-  for (let i = 0; i < 256; i++) {
-    const x = i / 255;
-    const shMask = (1 - x) * (1 - x) * x * 4.0;
-    const hiMask = x * x * (1 - x) * 4.0;
-    const y = x + sAmt * 0.28 * shMask + hAmt * 0.28 * hiMask;
-    lut[i] = Math.max(0, Math.min(255, Math.round(y * 255)));
-  }
-
-  for (let i = 0; i < d.length; i += 4) {
-    d[i] = lut[d[i]];
-    d[i + 1] = lut[d[i + 1]];
-    d[i + 2] = lut[d[i + 2]];
-  }
-
-  if (detail && w > 4 && h > 4) {
-    const src = new Uint8ClampedArray(d);
-    const strength = 0.24;
-    for (let y = 1; y < h - 1; y++) {
-      const row = y * w;
-      for (let x = 1; x < w - 1; x++) {
-        const o = (row + x) * 4;
-        for (let ch = 0; ch < 3; ch++) {
-          const avg =
-            (src[o - w * 4 + ch] +
-              src[o + w * 4 + ch] +
-              src[o - 4 + ch] +
-              src[o + 4 + ch]) *
-            0.25;
-          const v = src[o + ch] + (src[o + ch] - avg) * strength;
-          d[o + ch] = v < 0 ? 0 : v > 255 ? 255 : v;
-        }
+  for (let y = 1; y < h - 1; y++) {
+    const row = y * w;
+    for (let x = 1; x < w - 1; x++) {
+      const o = (row + x) * 4;
+      for (let ch = 0; ch < 3; ch++) {
+        const avg =
+          (src[o - w * 4 + ch] +
+            src[o + w * 4 + ch] +
+            src[o - 4 + ch] +
+            src[o + 4 + ch]) *
+          0.25;
+        const v = src[o + ch] + (src[o + ch] - avg) * strength;
+        d[o + ch] = v < 0 ? 0 : v > 255 ? 255 : v;
       }
     }
   }

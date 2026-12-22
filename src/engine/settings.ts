@@ -100,14 +100,6 @@ export function loadCameraSettings(): PersistedCameraSettings {
       typeof ms?.evComp === 'number' && Number.isFinite(ms.evComp)
         ? Math.max(-2, Math.min(2, ms.evComp))
         : 0;
-    const highlights =
-      typeof ms?.highlights === 'number' && Number.isFinite(ms.highlights)
-        ? Math.max(-100, Math.min(100, ms.highlights))
-        : 0;
-    const shadows =
-      typeof ms?.shadows === 'number' && Number.isFinite(ms.shadows)
-        ? Math.max(-100, Math.min(100, ms.shadows))
-        : 0;
     const mode = ms?.mode === 'manual' && (iso !== null || exposureTimeNs !== null) ? 'manual' : 'auto';
 
     const co = p.compOptions;
@@ -127,8 +119,6 @@ export function loadCameraSettings(): PersistedCameraSettings {
         focusDistance,
         wbMode,
         evComp,
-        highlights,
-        shadows,
       },
       compOptions: {
         stabilize: Boolean(co?.stabilize),

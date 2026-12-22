@@ -120,7 +120,6 @@ jobs:
               import android.hardware.camera2.params.OutputConfiguration;
               import android.hardware.camera2.params.SessionConfiguration;
               import android.hardware.camera2.params.StreamConfigurationMap;
-              import android.hardware.camera2.params.TonemapCurve;
               import android.media.ExifInterface;
               import android.media.Image;
               import android.media.ImageReader;
@@ -677,29 +676,6 @@ jobs:
                       return c;
                   }
 
-                  private TonemapCurve buildHighlightShadowCurve(int highlights, int shadows) {
-                      final int n = 32;
-                      float[] pts = new float[n * 2];
-                      float h = Math.max(-1f, Math.min(1f, highlights / 100f));
-                      float s = Math.max(-1f, Math.min(1f, shadows / 100f));
-                      float prevY = 0f;
-                      for (int i = 0; i < n; i++) {
-                          float x = (float) i / (n - 1);
-                          // Smooth shadow bell peaking around x = 0.22
-                          float sw = (float) (Math.pow(1.0 - x, 2.2) * Math.min(1.0, x * 5.0));
-                          // Smooth highlight bell peaking around x = 0.78
-                          float hw = (float) (Math.pow(x, 2.2) * Math.min(1.0, (1.0 - x) * 5.0));
-                          float y = x + s * 0.28f * sw + h * 0.26f * hw;
-                          if (i == 0) y = Math.max(0f, s > 0f ? s * 0.02f : 0f);
-                          if (i == n - 1) y = 1f;
-                          y = Math.max(prevY, Math.min(1f, y));
-                          prevY = y;
-                          pts[i * 2] = x;
-                          pts[i * 2 + 1] = y;
-                      }
-                      return new TonemapCurve(pts, pts, pts);
-                  }
-
                   private void applyControlsToBuilder(
                       CaptureRequest.Builder builder,
                       CameraCharacteristics openCc,
@@ -811,17 +787,6 @@ jobs:
                               builder.set(CaptureRequest.CONTROL_AWB_MODE, desiredWb);
                           } else {
                               builder.set(CaptureRequest.CONTROL_AWB_MODE, CaptureRequest.CONTROL_AWB_MODE_AUTO);
-                          }
-                      } catch (Exception ignored) {}
-
-                      // Pre-capture Highlights & Shadows ISP curve
-                      try {
-                          int hl = settings.optInt("highlights", 0);
-                          int sh = settings.optInt("shadows", 0);
-                          int[] tmModes = cc.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES);
-                          if ((hl != 0 || sh != 0) && intArrayContains(tmModes, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE)) {
-                              builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_CONTRAST_CURVE);
-                              builder.set(CaptureRequest.TONEMAP_CURVE, buildHighlightShadowCurve(hl, sh));
                           }
                       } catch (Exception ignored) {}
 
