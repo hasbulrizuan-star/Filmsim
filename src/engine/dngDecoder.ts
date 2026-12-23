@@ -44,6 +44,8 @@ export interface DngDecodeResult {
   orientation: number;
   width: number;
   height: number;
+  sourceWidth: number;
+  sourceHeight: number;
 }
 
 export interface DngInspectSummary {
@@ -588,9 +590,11 @@ function decodeCfaBayerIfd(
   const wantLinear = Boolean(options?.includeLinear || options?.linearOnly);
   const linearOnly = Boolean(options?.linearOnly);
 
-  // Decode at full native resolution up to adaptive device cap
+  // Decode at full native resolution up to adaptive device cap;
+  // keep edge-directed Bayer demosaic unless downscaling by nearly 2x or more
   const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
-  const useSuperpixel = scale < 0.999;
+  const useSuperpixel = scale < 0.55;
+  const isScaled = scale < 0.999;
   const outW = Math.max(1, Math.round(srcW * scale));
   const outH = Math.max(1, Math.round(srcH * scale));
 
@@ -604,8 +608,10 @@ function decodeCfaBayerIfd(
 
   // Preserve real sensor highlight headroom (after WB gains, bright white reaches 1.8..3.5+ linear)
   const sampleNorm = (x: number, y: number): number => {
-    const raw = readSample(x, y, 0);
-    const bIdx = (y % blackH) * blackW + (x % blackW);
+    const cx = x < 0 ? 0 : x >= ifd.width ? ifd.width - 1 : x;
+    const cy = y < 0 ? 0 : y >= ifd.height ? ifd.height - 1 : y;
+    const raw = readSample(cx, cy, 0);
+    const bIdx = (cy % blackH) * blackW + (cx % blackW);
     const black = blackArr[bIdx % blackArr.length] ?? blackArr[0] ?? 0;
     const denom = Math.max(1, white - black);
     const v = (raw - black) / denom;
@@ -644,11 +650,11 @@ function decodeCfaBayerIfd(
   let peakLin = 0;
 
   for (let oy = 0; oy < outH; oy++) {
-    const sy = useSuperpixel
+    const sy = isScaled
       ? cropY0 + Math.min(srcH - 1, Math.floor(oy / scale))
       : cropY0 + oy;
     for (let ox = 0; ox < outW; ox++) {
-      const sx = useSuperpixel
+      const sx = isScaled
         ? cropX0 + Math.min(srcW - 1, Math.floor(ox / scale))
         : cropX0 + ox;
       let r = 0;
@@ -776,6 +782,8 @@ function decodeCfaBayerIfd(
     orientation,
     width: outW,
     height: outH,
+    sourceWidth: srcW,
+    sourceHeight: srcH,
   };
 }
 
@@ -886,6 +894,8 @@ function decodeRgbIfd(
     orientation,
     width: outW,
     height: outH,
+    sourceWidth: ifd.width,
+    sourceHeight: ifd.height,
   };
 }
 

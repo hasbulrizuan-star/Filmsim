@@ -67,8 +67,8 @@ let cachedMaxEdgePx: number | null = null;
  * Adaptive export edge cap:
  * - Native desktop: up to 12288px (capped by GPU MAX_TEXTURE_SIZE)
  * - Capacitor Android (.apk with largeHeap): up to 8192px
- * - Web desktop with >= 8 GB RAM: up to 8192px
- * - Mobile web browsers: safe 4096px cap to avoid tab kills
+ * - Web desktop (all browsers, incl. Safari/Firefox): up to 8192px
+ * - Mobile web browsers: up to 6144px (preserves full 24MP 6000x4000); 4096px only on <= 2 GB RAM
  */
 export function getMaxEdgePx(): number {
   if (cachedMaxEdgePx !== null) return cachedMaxEdgePx;
@@ -91,8 +91,10 @@ export function getMaxEdgePx(): number {
       typeof navigator !== 'undefined'
         ? (navigator as Navigator & { deviceMemory?: number }).deviceMemory ?? 0
         : 0;
-    if (!isMobile && devMem >= 8) {
+    if (!isMobile) {
       desired = 8192;
+    } else if (devMem === 0 || devMem > 2) {
+      desired = 6144;
     }
   }
 

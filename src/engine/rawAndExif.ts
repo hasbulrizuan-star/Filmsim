@@ -640,20 +640,30 @@ export interface DecodedPhotoResult {
  * RGBA data (up to adaptive getMaxEdgePx()) with ZERO 8-bit JPEG compression or early highlight clipping.
  */
 export async function decodeRawLinearFullRes(file: File): Promise<LinearHdrBuffer | null> {
+  let buffer: ArrayBuffer;
   try {
-    const buffer = await file.arrayBuffer();
-    const headerOri = readExifOrientation(buffer);
-    const attempt = decodeUncompressedDng(buffer, {
-      maxEdge: getMaxEdgePx(),
-      linearOnly: true,
-    });
-    const res = attempt.result;
-    if (!res?.linear) return null;
-    const effOri = res.orientation || headerOri;
-    return effOri > 1 ? orientLinearHdrBuffer(res.linear, effOri) : res.linear;
+    buffer = await file.arrayBuffer();
   } catch {
     return null;
   }
+  const headerOri = readExifOrientation(buffer);
+  const fullCap = getMaxEdgePx();
+  const candidates = fullCap > 4096 ? [fullCap, 4096] : [fullCap];
+  for (const edge of candidates) {
+    try {
+      const attempt = decodeUncompressedDng(buffer, {
+        maxEdge: edge,
+        linearOnly: true,
+      });
+      const res = attempt.result;
+      if (!res?.linear) return null;
+      const effOri = res.orientation || headerOri;
+      return effOri > 1 ? orientLinearHdrBuffer(res.linear, effOri) : res.linear;
+    } catch {
+      // Likely RangeError / OOM allocating a very large Float32Array; retry lower cap if available
+    }
+  }
+  return null;
 }
 
 async function tryLibRawDecode(buffer: ArrayBuffer): Promise<HTMLCanvasElement | null> {
@@ -680,7 +690,12 @@ async function tryLibRawDecode(buffer: ArrayBuffer): Promise<HTMLCanvasElement |
     if (!mod || !mod.default) return null;
     const LibRaw = mod.default;
     const raw = new LibRaw();
-    await raw.open(new Uint8Array(buffer), { useCameraWb: true, outputBps: 8, noAutoBright: true });
+    await raw.open(new Uint8Array(buffer), {
+      useCameraWb: true,
+      outputBps: 8,
+      noAutoBright: true,
+      halfSize: false,
+    });
     const img = await raw.imageData();
     if (!img || !img.width || !img.height || !img.data) return null;
 
@@ -799,6 +814,8 @@ export async function decodeImageFile(file: File): Promise<DecodedPhotoResult> {
   let exportBlob: Blob | undefined;
   let linearPreview: LinearHdrBuffer | undefined;
   let sourceCanvasForFull: HTMLCanvasElement | null = null;
+  let dngSourceW = 0;
+  let dngSourceH = 0;
   let orientation = 1;
 
   let decoded: {
@@ -874,6 +891,9 @@ export async function decodeImageFile(file: File): Promise<DecodedPhotoResult> {
               r.canvas.height = 0;
             }
             sourceCanvasForFull = oriented;
+            const srcSwapped = effOri >= 5 && effOri <= 8;
+            dngSourceW = srcSwapped ? r.sourceHeight : r.sourceWidth;
+            dngSourceH = srcSwapped ? r.sourceWidth : r.sourceHeight;
             orientation = 1;
             rawSource = 'decoded';
             const c = oriented;
@@ -951,8 +971,8 @@ export async function decodeImageFile(file: File): Promise<DecodedPhotoResult> {
   try {
     const effectiveOrientation = decoded.orientationHandled ? 1 : orientation;
     const swapped = effectiveOrientation >= 5 && effectiveOrientation <= 8;
-    const originalWidth = swapped ? decoded.height : decoded.width;
-    const originalHeight = swapped ? decoded.width : decoded.height;
+    const originalWidth = dngSourceW > 0 ? dngSourceW : swapped ? decoded.height : decoded.width;
+    const originalHeight = dngSourceH > 0 ? dngSourceH : swapped ? decoded.width : decoded.height;
 
     const longest = Math.max(originalWidth, originalHeight);
     const maxEdge = getMaxEdgePx();

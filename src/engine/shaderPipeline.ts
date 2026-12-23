@@ -1158,7 +1158,12 @@ export class FilmSimEngine {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
+    let uploadedFloat = false;
     if (this.hasFloatTex) {
+      // Clear any stale GL errors before attempting large RGBA32F texture upload
+      while (gl.getError() !== gl.NO_ERROR) {
+        // drain
+      }
       const filter = this.hasFloatLinear ? gl.LINEAR : gl.NEAREST;
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
@@ -1174,9 +1179,15 @@ export class FilmSimEngine {
         gl.FLOAT,
         hdr.data,
       );
-      this.sourceEncoding = 1;
-    } else {
-      // Fallback for rare GPUs without float textures: sqrt-HDR [0..4.0] in RGBA8
+      if (gl.getError() === gl.NO_ERROR) {
+        this.sourceEncoding = 1;
+        uploadedFloat = true;
+      }
+    }
+
+    if (!uploadedFloat) {
+      // Fallback for GPUs without float textures OR when a 24MP+ RGBA32F upload hits OUT_OF_MEMORY:
+      // pack full-resolution sqrt-HDR [0..4.0] in RGBA8 (1/4 the VRAM while preserving highlight headroom).
       const px = hdr.width * hdr.height * 4;
       const packed = new Uint8Array(px);
       for (let i = 0; i < px; i += 4) {

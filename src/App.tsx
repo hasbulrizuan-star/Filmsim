@@ -2328,15 +2328,23 @@ export function App() {
     if (item.isRaw && item.rawSource === 'embedded') {
       onStage?.('Upgrading full RAW sensor data…');
       await new Promise((r) => setTimeout(r, 16));
+      let upgradedOk = false;
       try {
         const upgraded = await upgradeRawToFullRes(item.file);
         if (upgraded) {
           effectiveExportBlob = upgraded.exportBlob;
           effectiveAutoBase = upgraded.autoBase;
           applyFullRawUpgrade(item.id, upgraded);
+          upgradedOk = true;
         }
       } catch {
         // Keep embedded preview blob
+      }
+      if (!upgradedOk) {
+        pushToast(
+          `Could not decode full compressed RAW for ${item.name} — exported embedded preview (${item.width}×${item.height}).`,
+          'warning',
+        );
       }
     }
 
@@ -2350,7 +2358,24 @@ export function App() {
     // For true decoded RAW/DNG files, decode the actual original file at full native resolution
     // directly into linear floating-point RGBA (never via an 8-bit JPEG intermediate!).
     if (item.isRaw && item.rawSource === 'decoded') {
-      const fullLinear = (await decodeRawLinearFullRes(item.file)) ?? item.linearPreview;
+      const decodedFullLinear = await decodeRawLinearFullRes(item.file);
+      const fullLinear = decodedFullLinear ?? item.linearPreview;
+      if (!decodedFullLinear && item.linearPreview) {
+        pushToast(
+          `Not enough memory for full RAW decode on ${item.name} — exported preview (${item.linearPreview.width}×${item.linearPreview.height}).`,
+          'warning',
+        );
+      } else if (
+        decodedFullLinear &&
+        maxEdge === undefined &&
+        Math.max(decodedFullLinear.width, decodedFullLinear.height) <
+          Math.min(Math.max(item.originalWidth, item.originalHeight), getMaxEdgePx()) * 0.9
+      ) {
+        pushToast(
+          `Memory limit reduced ${item.name} to ${decodedFullLinear.width}×${decodedFullLinear.height} during linear RAW decode.`,
+          'warning',
+        );
+      }
       if (fullLinear) {
         const transformedLinear = buildCroppedLinearHdr(fullLinear, crop, maxEdge);
         const maskBase =
