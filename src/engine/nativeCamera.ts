@@ -23,6 +23,10 @@ export interface CameraCapabilities {
   supportsHdrScene: boolean;
   supportsTonemap: boolean;
   hasFlash: boolean;
+  supportsMaxRes?: boolean;
+  maxResMp?: number;
+  maxResWidth?: number;
+  maxResHeight?: number;
 }
 
 export interface ManualCameraSettings {
@@ -89,6 +93,10 @@ export interface NativeCameraSensor {
   maxZoom: number;
   maxMp?: number;
   supportsRaw?: boolean;
+  supportsMaxRes?: boolean;
+  maxResMp?: number;
+  maxResWidth?: number;
+  maxResHeight?: number;
   role: 'ultrawide' | 'wide' | 'tele' | 'periscope' | 'front';
   mode?: SensorOpenMode;
   zoomRatio?: number;
@@ -110,8 +118,14 @@ export interface NativeCameraStateEvent {
   previewHeight?: number;
   jpegWidth?: number;
   jpegHeight?: number;
+  maxResActive?: boolean;
   error?: string;
   capabilities?: CameraCapabilities;
+}
+
+export interface GalleryAppOption {
+  packageName: string;
+  label: string;
 }
 
 export type FlashMode = 'off' | 'auto' | 'on' | 'torch';
@@ -143,6 +157,12 @@ export interface AndroidCameraBridge {
   setNativeMirrorFront?: (enabled: boolean) => void;
   setNativeAspectRatio?: (ratio: string) => void;
   setNativePreviewRect?: (normL: number, normT: number, normW: number, normH: number) => void;
+  setNativeMaxResMode?: (enabled: boolean) => void;
+  setNativeHardwareShutterEnabled?: (enabled: boolean) => void;
+  setNativeAeLock?: (locked: boolean) => void;
+  resetNativeFocus?: () => void;
+  getInstalledGalleryApps?: () => string;
+  openPreferredGallery?: (preferredPkg: string) => boolean;
   focusNativeAt?: (normX: number, normY: number) => void;
   isSceneDark?: () => boolean;
   applyCameraControls?: (controlsJson: string) => void;
@@ -177,6 +197,7 @@ declare global {
     __filmsimNativeCaptureStatus?: (requestId: string, label: string) => void;
     __filmsimPermissionsUpdated?: (cameraGranted: boolean) => void;
     __filmsimNativeCameraState?: (state: NativeCameraStateEvent) => void;
+    __filmsimHardwareShutter?: () => void;
   }
 }
 
@@ -315,16 +336,26 @@ export function setNativePreviewRect(
   }
 }
 
+export function setNativeMaxResMode(enabled: boolean): void {
+  try {
+    window.AndroidFilmSim?.setNativeMaxResMode?.(Boolean(enabled));
+  } catch {
+    // Ignore on older bridges / web browsers
+  }
+}
+
 export function applyNativeControls(
   settings: ManualCameraSettings,
   comp: CompPhotoOptions,
   mirrorFrontCamera?: boolean,
   aspectRatio?: string,
+  maxResMode?: boolean,
 ): void {
   try {
     const payload: Record<string, unknown> = { settings, comp };
     if (typeof mirrorFrontCamera === 'boolean') payload.mirrorSelfie = mirrorFrontCamera;
     if (typeof aspectRatio === 'string' && aspectRatio) payload.aspectRatio = aspectRatio;
+    if (typeof maxResMode === 'boolean') payload.maxRes = maxResMode;
     window.AndroidFilmSim?.applyCameraControls?.(JSON.stringify(payload));
   } catch {
     // Ignore on older bridges / web browsers
@@ -383,6 +414,64 @@ export function focusNativePreviewAt(normX: number, normY: number): void {
     window.AndroidFilmSim?.focusNativeAt?.(normX, normY);
   } catch {
     // Ignore on web browsers
+  }
+}
+
+export function setNativeAeLock(locked: boolean): void {
+  try {
+    window.AndroidFilmSim?.setNativeAeLock?.(Boolean(locked));
+  } catch {
+    // Ignore on older bridges / web browsers
+  }
+}
+
+export function resetNativeFocus(): void {
+  try {
+    window.AndroidFilmSim?.resetNativeFocus?.();
+  } catch {
+    // Ignore on older bridges / web browsers
+  }
+}
+
+export function setNativeHardwareShutterEnabled(enabled: boolean): void {
+  try {
+    window.AndroidFilmSim?.setNativeHardwareShutterEnabled?.(Boolean(enabled));
+  } catch {
+    // Ignore on older bridges / web browsers
+  }
+}
+
+export function hasNativeGalleryBridge(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.AndroidFilmSim?.openPreferredGallery === 'function'
+  );
+}
+
+export function getInstalledGalleryApps(): GalleryAppOption[] {
+  if (typeof window === 'undefined') return [];
+  const fn = window.AndroidFilmSim?.getInstalledGalleryApps;
+  if (typeof fn !== 'function') return [];
+  try {
+    const raw = fn.call(window.AndroidFilmSim) || '[]';
+    const parsed = JSON.parse(raw) as GalleryAppOption[];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (g) => g && typeof g.packageName === 'string' && typeof g.label === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function openPreferredGallery(preferredPkg: string | null): boolean {
+  try {
+    if (typeof window.AndroidFilmSim?.openPreferredGallery === 'function') {
+      return Boolean(window.AndroidFilmSim.openPreferredGallery(preferredPkg ?? ''));
+    }
+    return false;
+  } catch {
+    return false;
   }
 }
 
@@ -465,9 +554,34 @@ async function readCapturedFile(requestId: string, mmLabel: string): Promise<Fil
   }
 }
 
+interface PendingNativeCapture {
+  resolve: () => void;
+  reject: (err: Error) => void;
+  timer: number;
+  onStatus?: (label: string) => void;
+}
+
+const pendingNativeCaptures = new Map<string, PendingNativeCapture>();
+
+function ensureNativeCaptureDispatchers(): void {
+  if (typeof window === 'undefined') return;
+  window.__filmsimNativeCaptureStatus = (id: string, label: string) => {
+    const entry = pendingNativeCaptures.get(id);
+    if (entry?.onStatus) entry.onStatus(label);
+  };
+  window.__filmsimNativePhotoReady = (id: string, ok: boolean, errorMsg: string) => {
+    const entry = pendingNativeCaptures.get(id);
+    if (!entry) return;
+    pendingNativeCaptures.delete(id);
+    window.clearTimeout(entry.timer);
+    if (ok) entry.resolve();
+    else entry.reject(new Error(errorMsg || 'Native camera capture failed'));
+  };
+}
+
 /**
  * Captures a full-resolution JPEG or DNG RAW directly from the active native Camera2 session,
- * with optional manual controls, highlight/shadow ISP curve, and computational photography bursts.
+ * supporting rapid non-blocking concurrent background captures keyed by requestId.
  */
 export async function captureNativeLiveStill(
   flashMode: 'off' | 'auto' | 'on',
@@ -478,6 +592,7 @@ export async function captureNativeLiveStill(
   onStatus?: (label: string) => void,
   mirrorFrontCamera?: boolean,
   aspectRatio?: string,
+  maxResMode?: boolean,
 ): Promise<File> {
   const bridge = window.AndroidFilmSim;
   if (!bridge?.captureNativeStill && !bridge?.captureNativeStillPro) {
@@ -485,33 +600,26 @@ export async function captureNativeLiveStill(
   }
   const requestId = `still-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-  const needsLongTimeout = comp.hdr || comp.denoise || comp.antiBlur || format !== 'jpg';
-  const timeoutMs = needsLongTimeout ? 35000 : 15000;
+  const needsLongTimeout =
+    comp.hdr || comp.denoise || comp.antiBlur || format !== 'jpg' || Boolean(maxResMode);
+  const timeoutMs = needsLongTimeout ? 40000 : 18000;
+
+  ensureNativeCaptureDispatchers();
 
   await new Promise<void>((resolve, reject) => {
     const timer = window.setTimeout(() => {
+      pendingNativeCaptures.delete(requestId);
       reject(new Error('Camera capture timed out'));
     }, timeoutMs);
 
-    window.__filmsimNativeCaptureStatus = (id: string, label: string) => {
-      if (id === requestId && onStatus) onStatus(label);
-    };
-
-    window.__filmsimNativePhotoReady = (id: string, ok: boolean, errorMsg: string) => {
-      if (id !== requestId) return;
-      window.clearTimeout(timer);
-      if (window.__filmsimNativeCaptureStatus) {
-        delete window.__filmsimNativeCaptureStatus;
-      }
-      if (ok) resolve();
-      else reject(new Error(errorMsg || 'Native camera capture failed'));
-    };
+    pendingNativeCaptures.set(requestId, { resolve, reject, timer, onStatus });
 
     try {
       if (typeof bridge.captureNativeStillPro === 'function') {
         const payload: Record<string, unknown> = { settings, comp };
         if (typeof mirrorFrontCamera === 'boolean') payload.mirrorSelfie = mirrorFrontCamera;
         if (typeof aspectRatio === 'string' && aspectRatio) payload.aspectRatio = aspectRatio;
+        if (typeof maxResMode === 'boolean') payload.maxRes = maxResMode;
         bridge.captureNativeStillPro(
           flashMode,
           format,
@@ -522,6 +630,7 @@ export async function captureNativeLiveStill(
         bridge.captureNativeStill?.(flashMode, requestId);
       }
     } catch (err) {
+      pendingNativeCaptures.delete(requestId);
       window.clearTimeout(timer);
       reject(err instanceof Error ? err : new Error('Failed to trigger native capture'));
     }
@@ -545,18 +654,15 @@ export async function captureNativeSensorPhoto(
   }
 
   const requestId = `cap-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  ensureNativeCaptureDispatchers();
 
   await new Promise<void>((resolve, reject) => {
     const timer = window.setTimeout(() => {
+      pendingNativeCaptures.delete(requestId);
       reject(new Error('Camera capture timed out'));
     }, 15000);
 
-    window.__filmsimNativePhotoReady = (id: string, ok: boolean, errorMsg: string) => {
-      if (id !== requestId) return;
-      window.clearTimeout(timer);
-      if (ok) resolve();
-      else reject(new Error(errorMsg || 'Native camera capture failed'));
-    };
+    pendingNativeCaptures.set(requestId, { resolve, reject, timer });
 
     try {
       bridge.captureNativePhoto?.(
@@ -567,6 +673,7 @@ export async function captureNativeSensorPhoto(
         requestId,
       );
     } catch (err) {
+      pendingNativeCaptures.delete(requestId);
       window.clearTimeout(timer);
       reject(err instanceof Error ? err : new Error('Failed to start native capture'));
     }

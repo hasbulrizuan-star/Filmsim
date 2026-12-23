@@ -80,6 +80,15 @@ jobs:
           if missing:
               xml = xml.replace("</manifest>", "\n    " + "\n    ".join(missing) + "\n</manifest>")
 
+          if "android.intent.action.VIEW" not in xml and "<queries>" not in xml:
+              queries_block = """    <queries>
+                  <intent>
+                      <action android:name="android.intent.action.VIEW" />
+                      <data android:mimeType="image/*" />
+                  </intent>
+              </queries>"""
+              xml = xml.replace("</manifest>", "\n" + queries_block + "\n</manifest>")
+
           with open(manifest_path, "w", encoding="utf-8") as f:
               f.write(xml)
 
@@ -95,6 +104,7 @@ jobs:
               import android.content.Context;
               import android.content.Intent;
               import android.content.pm.PackageManager;
+              import android.content.pm.ResolveInfo;
               import android.graphics.Bitmap;
               import android.graphics.BitmapFactory;
               import android.graphics.BitmapRegionDecoder;
@@ -142,6 +152,8 @@ jobs:
               import android.util.Rational;
               import android.util.Size;
               import android.util.SizeF;
+              import android.view.HapticFeedbackConstants;
+              import android.view.KeyEvent;
               import android.view.Surface;
               import android.view.TextureView;
               import android.view.View;
@@ -165,6 +177,7 @@ jobs:
               import java.io.OutputStream;
               import java.nio.ByteBuffer;
               import java.text.SimpleDateFormat;
+              import java.util.ArrayDeque;
               import java.util.ArrayList;
               import java.util.Arrays;
               import java.util.Collections;
@@ -180,6 +193,9 @@ jobs:
               import java.util.UUID;
               import java.util.concurrent.ExecutorService;
               import java.util.concurrent.Executors;
+              import java.util.concurrent.LinkedBlockingQueue;
+              import java.util.concurrent.ThreadPoolExecutor;
+              import java.util.concurrent.TimeUnit;
               import org.json.JSONArray;
               import org.json.JSONObject;
 
@@ -200,7 +216,11 @@ jobs:
                   private ImageReader activeImageReader;
                   private ImageReader activeRawReader;
                   private ExecutorService activeSessionExec;
-                  private final ExecutorService procExec = Executors.newSingleThreadExecutor();
+                  private final ThreadPoolExecutor procExec = new ThreadPoolExecutor(
+                      1, 2, 20L, TimeUnit.SECONDS,
+                      new LinkedBlockingQueue<Runnable>(10),
+                      new ThreadPoolExecutor.AbortPolicy()
+                  );
                   private Surface activePreviewSurface;
 
                   private boolean nativeCameraWanted = false;
@@ -209,6 +229,10 @@ jobs:
                   private boolean curEnableRaw = false;
                   private boolean curSessionHasRaw = false;
                   private boolean curSkipHighRes = false;
+                  private boolean curWantMaxRes = false;
+                  private boolean curSkipMaxRes = false;
+                  private boolean curSessionMaxRes = false;
+                  private boolean curSessionRawIsMaxRes = false;
                   private int openGeneration = 0;
 
                   // Active lens parameters
@@ -221,6 +245,9 @@ jobs:
                   private volatile String curAspectRatio = "full";
                   private volatile float[] previewRectNorm = null; // [left, top, width, height] in 0..1 view coords
                   private volatile int lastAfState = CaptureResult.CONTROL_AF_STATE_INACTIVE;
+                  private volatile boolean hardwareShutterEnabled = false;
+                  private volatile boolean aeLocked = false;
+                  private volatile Uri lastSavedPhotoUri = null;
                   private int curEquiv35mm = 24;
 
                   private static final float[] WELL_EXP_LUT = new float[256];
@@ -319,18 +346,45 @@ jobs:
                   private SensorEventListener gyroListener;
                   private volatile float lastGyroMag = 0f;
 
-                  // Still / burst / RAW capture coordination (guarded by camLock)
-                  private String pendingStillRequestId = null;
-                  private String activeBurstMode = null; // null | "hdr" | "denoise" | "antiblur" | "raw"
-                  private int activeBurstExpected = 0;
-                  private boolean activeBurstDetail = false;
-                  private final List<byte[]> activeBurstFrames = new ArrayList<>();
-                  private TotalCaptureResult pendingRawResult = null;
-                  private Image pendingRawImage = null;
-                  private byte[] pendingRawJpegBytes = null;
-                  private String pendingRawFormat = "raw";
-                  private int pendingRawOrientation = 90;
-                  private boolean pendingRawWantDetail = false;
+                  // Concurrent FIFO capture job queue so users can shoot rapidly without blocking (guarded by camLock)
+                  private static class CaptureJob {
+                      final String requestId;
+                      final String mode; // null | "hdr" | "denoise" | "antiblur" | "raw"
+                      final int expectedFrames;
+                      final boolean wantDetail;
+                      final boolean isSelfie;
+                      final int equiv35mm;
+                      final String rawFormat;
+                      final int rawOrientation;
+                      final CameraCharacteristics rawCc;
+                      final List<byte[]> frames = new ArrayList<>();
+                      TotalCaptureResult rawResult;
+                      Image rawImage;
+                      byte[] rawJpegBytes;
+
+                      CaptureJob(String requestId, String mode, int expectedFrames, boolean wantDetail,
+                                 boolean isSelfie, int equiv35mm, String rawFormat, int rawOrientation,
+                                 CameraCharacteristics rawCc) {
+                          this.requestId = requestId;
+                          this.mode = mode;
+                          this.expectedFrames = expectedFrames;
+                          this.wantDetail = wantDetail;
+                          this.isSelfie = isSelfie;
+                          this.equiv35mm = equiv35mm;
+                          this.rawFormat = rawFormat;
+                          this.rawOrientation = rawOrientation;
+                          this.rawCc = rawCc;
+                      }
+                  }
+                  private final ArrayDeque<CaptureJob> pendingJobs = new ArrayDeque<>();
+
+                  private void submitProcTask(String reqId, Runnable task) {
+                      try {
+                          procExec.execute(task);
+                      } catch (Exception rejected) {
+                          if (reqId != null) notifyNativePhotoReady(reqId, false, "Processing queue busy — please wait a moment");
+                      }
+                  }
 
                   private final Map<String, File> capturedFiles = new HashMap<>();
                   private final Map<String, String> captureFilenames = new HashMap<>();
@@ -435,6 +489,50 @@ jobs:
                               scheduleOpenLocked(false);
                           }
                       }
+                  }
+
+                  @Override
+                  public boolean onKeyDown(int keyCode, KeyEvent event) {
+                      if (hardwareShutterEnabled && (
+                          keyCode == KeyEvent.KEYCODE_VOLUME_UP
+                          || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+                          || keyCode == KeyEvent.KEYCODE_CAMERA
+                      )) {
+                          if (event != null && event.getRepeatCount() == 0) {
+                              triggerHardwareShutter();
+                          }
+                          return true;
+                      }
+                      return super.onKeyDown(keyCode, event);
+                  }
+
+                  @Override
+                  public boolean onKeyUp(int keyCode, KeyEvent event) {
+                      if (hardwareShutterEnabled && (
+                          keyCode == KeyEvent.KEYCODE_VOLUME_UP
+                          || keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
+                          || keyCode == KeyEvent.KEYCODE_CAMERA
+                      )) {
+                          return true;
+                      }
+                      return super.onKeyUp(keyCode, event);
+                  }
+
+                  private void triggerHardwareShutter() {
+                      runOnUiThread(new Runnable() {
+                          @Override
+                          public void run() {
+                              if (nativePreviewView != null) {
+                                  nativePreviewView.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK);
+                              }
+                              if (bridge != null && bridge.getWebView() != null) {
+                                  bridge.getWebView().evaluateJavascript(
+                                      "window.__filmsimHardwareShutter && window.__filmsimHardwareShutter();",
+                                      null
+                                  );
+                              }
+                          }
+                      });
                   }
 
                   @Override
@@ -725,6 +823,18 @@ jobs:
                           c.put("evStep", (double) evStep);
 
                           c.put("supportsRaw", supportsRawCamera(targetCc) || supportsRawCamera(openCc));
+                          Size maxResCap = chooseBestMaxResJpegSize(targetCc);
+                          if (maxResCap == null && openCc != null) maxResCap = chooseBestMaxResJpegSize(openCc);
+                          double stdMpCap = computeStandardMaxJpegMp(targetCc);
+                          if (stdMpCap <= 0 && openCc != null) stdMpCap = computeStandardMaxJpegMp(openCc);
+                          boolean hasMaxResCap = maxResCap != null && ((double) maxResCap.getWidth() * maxResCap.getHeight() / 1_000_000.0) > stdMpCap + 2.0;
+                          c.put("supportsMaxRes", hasMaxResCap);
+                          if (hasMaxResCap) {
+                              double mrMp = Math.round(((double) maxResCap.getWidth() * maxResCap.getHeight() / 1_000_000.0) * 10.0) / 10.0;
+                              c.put("maxResMp", mrMp);
+                              c.put("maxResWidth", maxResCap.getWidth());
+                              c.put("maxResHeight", maxResCap.getHeight());
+                          }
                           int[] ois = cc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION);
                           c.put("supportsOis", intArrayContains(ois, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON));
                           int[] eis = cc.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES);
@@ -2168,49 +2278,113 @@ jobs:
                       }
                   }
 
-                  /** Fast single-pass full-resolution selfie mirror, aspect crop, and/or dual-radius crisp sharpening with EXIF preserved. */
+                  /** Fast OOM-safe single-pass full-resolution selfie mirror, aspect crop, and/or dual-radius crisp sharpening with EXIF preserved. */
                   private byte[] processSingleJpegBytes(byte[] bytes, boolean applyDetail, boolean mirrorSelfie) {
                       boolean needsCrop = curAspectRatio != null && !"full".equals(curAspectRatio) && !curAspectRatio.isEmpty();
                       if (!applyDetail && !mirrorSelfie && !needsCrop) return bytes;
                       Bitmap src = null;
                       FullResStripWriter writer = null;
                       try {
+                          BitmapFactory.Options bOpts = new BitmapFactory.Options();
+                          bOpts.inJustDecodeBounds = true;
+                          BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bOpts);
+                          int bw = bOpts.outWidth;
+                          int bh = bOpts.outHeight;
+                          if (bw <= 0 || bh <= 0) return bytes;
+                          long totalPx = (long) bw * (long) bh;
+                          long maxMem = Runtime.getRuntime().maxMemory();
+                          long usedMem = Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory();
+                          long avail = Math.max(0L, maxMem - usedMem);
+                          long neededInMem = totalPx * 4L * 3L;
+                          // For ultra-large 200MP captures that exceed safe heap bounds, return untouched full-res bytes
+                          if (totalPx > 120_000_000L && neededInMem >= (long) (avail * 0.62)) {
+                              return bytes;
+                          }
                           int oriTag = readExifOrientation(bytes);
                           int rotDeg = rotationDegreesFromExif(oriTag);
-                          BitmapFactory.Options opts = new BitmapFactory.Options();
-                          opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
-                          src = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
-                          if (src == null) return bytes;
-                          int w = src.getWidth();
-                          int h = src.getHeight();
-                          if (!applyDetail && !needsCrop && mirrorSelfie) {
-                              Matrix m = new Matrix();
-                              if (rotDeg == 90 || rotDeg == 270) {
-                                  m.postScale(1f, -1f, w * 0.5f, h * 0.5f);
-                              } else {
-                                  m.postScale(-1f, 1f, w * 0.5f, h * 0.5f);
+                          if (neededInMem < (long) (avail * 0.62)) {
+                              BitmapFactory.Options opts = new BitmapFactory.Options();
+                              opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                              src = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+                              if (src == null) return bytes;
+                              int w = src.getWidth();
+                              int h = src.getHeight();
+                              if (!applyDetail && !needsCrop && mirrorSelfie) {
+                                  Matrix m = new Matrix();
+                                  if (rotDeg == 90 || rotDeg == 270) {
+                                      m.postScale(1f, -1f, w * 0.5f, h * 0.5f);
+                                  } else {
+                                      m.postScale(-1f, 1f, w * 0.5f, h * 0.5f);
+                                  }
+                                  Bitmap flipped = Bitmap.createBitmap(src, 0, 0, w, h, m, true);
+                                  src.recycle();
+                                  src = null;
+                                  ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                                  flipped.compress(Bitmap.CompressFormat.JPEG, 99, baos);
+                                  flipped.recycle();
+                                  return copyExifTags(bytes, baos.toByteArray(), oriTag);
                               }
-                              Bitmap flipped = Bitmap.createBitmap(src, 0, 0, w, h, m, true);
+                              int[] buf = new int[w * h];
+                              src.getPixels(buf, 0, w, 0, 0, w, h);
                               src.recycle();
                               src = null;
-                              ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                              flipped.compress(Bitmap.CompressFormat.JPEG, 99, baos);
-                              flipped.recycle();
-                              return copyExifTags(bytes, baos.toByteArray(), oriTag);
+                              int[] outWH = new int[2];
+                              int[] cropped = cropPixelsToAspect(buf, w, h, curAspectRatio, outWH);
+                              if (applyDetail) {
+                                  sharpenStripLumaInPlace(cropped, outWH[0], outWH[1], 0.72f);
+                              }
+                              writer = new FullResStripWriter(outWH[0], outWH[1], mirrorSelfie, rotDeg);
+                              writer.writeStrip(0, cropped, 0, outWH[1]);
+                              byte[] rawOut = writer.compressJpeg(99);
+                              return copyExifTags(bytes, rawOut, oriTag);
                           }
-                          int[] buf = new int[w * h];
-                          src.getPixels(buf, 0, w, 0, 0, w, h);
-                          src.recycle();
-                          src = null;
-                          int[] outWH = new int[2];
-                          int[] cropped = cropPixelsToAspect(buf, w, h, curAspectRatio, outWH);
-                          if (applyDetail) {
-                              sharpenStripLumaInPlace(cropped, outWH[0], outWH[1], 0.72f);
+                          // Safe strip path for 50MP-108MP unbinned JPEGs when heap is tight
+                          BitmapRegionDecoder decoder = null;
+                          try {
+                              decoder = BitmapRegionDecoder.newInstance(bytes, 0, bytes.length, false);
+                              int[] cr = computeAspectCropRect(bw, bh, curAspectRatio);
+                              int cropX = cr[0], cropY = cr[1], cropW = cr[2], cropH = cr[3];
+                              boolean doCrop = (cropX != 0 || cropY != 0 || cropW != bw || cropH != bh);
+                              writer = new FullResStripWriter(cropW, cropH, mirrorSelfie, rotDeg);
+                              int stripH = Math.max(768, (cropH + 3) / 4);
+                              int pad = applyDetail ? 3 : 0;
+                              BitmapFactory.Options opts = new BitmapFactory.Options();
+                              opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                              for (int y0 = cropY; y0 < cropY + cropH; y0 += stripH) {
+                                  int y1 = Math.min(cropY + cropH, y0 + stripH);
+                                  int py0 = Math.max(0, y0 - pad);
+                                  int py1 = Math.min(bh, y1 + pad);
+                                  int ph = py1 - py0;
+                                  int rLeft = doCrop ? Math.max(0, cropX - pad) : 0;
+                                  int rRight = doCrop ? Math.min(bw, cropX + cropW + pad) : bw;
+                                  int rw = rRight - rLeft;
+                                  Bitmap strip = decoder.decodeRegion(new Rect(rLeft, py0, rRight, py1), opts);
+                                  if (strip == null) return bytes;
+                                  int[] spx = new int[rw * ph];
+                                  strip.getPixels(spx, 0, rw, 0, 0, rw, ph);
+                                  strip.recycle();
+                                  if (applyDetail) {
+                                      sharpenStripLumaInPlace(spx, rw, ph, 0.68f);
+                                  }
+                                  int stripRows = y1 - y0;
+                                  int dstY0 = y0 - cropY;
+                                  int srcYOff = y0 - py0;
+                                  if (rw == cropW && rLeft == cropX) {
+                                      writer.writeStrip(dstY0, spx, srcYOff, stripRows);
+                                  } else {
+                                      int[] cStrip = new int[cropW * stripRows];
+                                      int xOff = cropX - rLeft;
+                                      for (int r = 0; r < stripRows; r++) {
+                                          System.arraycopy(spx, (srcYOff + r) * rw + xOff, cStrip, r * cropW, cropW);
+                                      }
+                                      writer.writeStrip(dstY0, cStrip, 0, stripRows);
+                                  }
+                              }
+                              byte[] rawOut = writer.compressJpeg(99);
+                              return copyExifTags(bytes, rawOut, oriTag);
+                          } finally {
+                              if (decoder != null) try { decoder.recycle(); } catch (Exception ignored) {}
                           }
-                          writer = new FullResStripWriter(outWH[0], outWH[1], mirrorSelfie, rotDeg);
-                          writer.writeStrip(0, cropped, 0, outWH[1]);
-                          byte[] rawOut = writer.compressJpeg(99);
-                          return copyExifTags(bytes, rawOut, oriTag);
                       } catch (Throwable t) {
                           return bytes;
                       } finally {
@@ -2239,6 +2413,7 @@ jobs:
                                   values.clear();
                                   values.put(MediaStore.MediaColumns.IS_PENDING, 0);
                                   resolver.update(uri, values, null, null);
+                                  lastSavedPhotoUri = uri;
                               }
                           } else {
                               File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM), "FilmSim");
@@ -2248,7 +2423,17 @@ jobs:
                               fos.write(bytes);
                               fos.flush();
                               fos.close();
-                              MediaScannerConnection.scanFile(this, new String[]{ out.getAbsolutePath() }, null, null);
+                              MediaScannerConnection.scanFile(
+                                  this,
+                                  new String[]{ out.getAbsolutePath() },
+                                  new String[]{ mime },
+                                  new MediaScannerConnection.OnScanCompletedListener() {
+                                      @Override
+                                      public void onScanCompleted(String path, Uri uri) {
+                                          if (uri != null) lastSavedPhotoUri = uri;
+                                      }
+                                  }
+                              );
                           }
                       } catch (Exception ignored) {}
                   }
@@ -2266,63 +2451,49 @@ jobs:
                       }
                   }
 
-                  private void tryFinalizeRawCapture() {
-                      final String reqId;
-                      final String format;
+                  private void tryFinalizeRawCapture(final CaptureJob job) {
                       final TotalCaptureResult rawRes;
                       final Image rawImg;
                       final byte[] jpgBytes;
-                      final CameraCharacteristics cc;
-                      final int orientation;
-                      final boolean wantDetail;
-
                       synchronized (camLock) {
-                          if (!"raw".equals(activeBurstMode) || pendingStillRequestId == null) return;
-                          if (pendingRawResult == null || pendingRawImage == null) return;
-                          if ("raw+jpg".equals(pendingRawFormat) && pendingRawJpegBytes == null) return;
-                          reqId = pendingStillRequestId;
-                          format = pendingRawFormat;
-                          rawRes = pendingRawResult;
-                          rawImg = pendingRawImage;
-                          jpgBytes = pendingRawJpegBytes;
-                          cc = curTargetChars != null ? curTargetChars : curOpenChars;
-                          orientation = pendingRawOrientation;
-                          wantDetail = pendingRawWantDetail;
-                          pendingStillRequestId = null;
-                          activeBurstMode = null;
-                          pendingRawResult = null;
-                          pendingRawImage = null;
-                          pendingRawJpegBytes = null;
+                          if (job == null || !"raw".equals(job.mode)) return;
+                          if (job.rawResult == null || job.rawImage == null) return;
+                          if ("raw+jpg".equals(job.rawFormat) && job.rawJpegBytes == null) return;
+                          pendingJobs.remove(job);
+                          rawRes = job.rawResult;
+                          rawImg = job.rawImage;
+                          jpgBytes = job.rawJpegBytes;
+                          job.rawResult = null;
+                          job.rawImage = null;
+                          job.rawJpegBytes = null;
                       }
 
-                      notifyCaptureStatus(reqId, "Writing DNG RAW…");
-                      procExec.execute(new Runnable() {
+                      submitProcTask(job.requestId, new Runnable() {
                           @Override
                           public void run() {
                               DngCreator dng = null;
                               try {
                                   String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
-                                  String dngName = "RAW_" + stamp + "_" + curEquiv35mm + "mm.dng";
-                                  String jpgName = "IMG_" + stamp + "_" + curEquiv35mm + "mm.jpg";
+                                  String dngName = "RAW_" + stamp + "_" + job.equiv35mm + "mm.dng";
+                                  String jpgName = "IMG_" + stamp + "_" + job.equiv35mm + "mm.jpg";
                                   ByteArrayOutputStream dngOut = new ByteArrayOutputStream();
-                                  dng = new DngCreator(cc, rawRes);
-                                  dng.setOrientation(exifOrientationFromDegrees(orientation));
+                                  dng = new DngCreator(job.rawCc, rawRes);
+                                  dng.setOrientation(exifOrientationFromDegrees(job.rawOrientation));
                                   dng.writeImage(dngOut, rawImg);
                                   byte[] dngBytes = dngOut.toByteArray();
 
                                   // Always archive RAW .dng to DCIM/FilmSim on device
                                   saveCopyToDcim(dngBytes, dngName, "image/x-adobe-dng");
 
-                                  if ("raw+jpg".equals(format) && jpgBytes != null) {
-                                      boolean isSelfie = "user".equals(curFacing) && mirrorFrontCamera;
-                                      byte[] finalJpg = processSingleJpegBytes(jpgBytes, wantDetail, isSelfie);
-                                      writeCaptureResult(reqId, finalJpg, jpgName, "image/jpeg");
+                                  if ("raw+jpg".equals(job.rawFormat) && jpgBytes != null) {
+                                      byte[] finalJpg = processSingleJpegBytes(jpgBytes, job.wantDetail, job.isSelfie);
+                                      writeCaptureResult(job.requestId, finalJpg, jpgName, "image/jpeg");
                                   } else {
-                                      writeCaptureResult(reqId, dngBytes, dngName, "image/x-adobe-dng");
+                                      writeCaptureResult(job.requestId, dngBytes, dngName, "image/x-adobe-dng");
                                   }
-                                  notifyNativePhotoReady(reqId, true, "");
+                                  notifyNativePhotoReady(job.requestId, true, "");
                               } catch (Exception e) {
-                                  notifyNativePhotoReady(reqId, false, e.getMessage());
+                                  notifyNativePhotoReady(job.requestId, false, e.getMessage());
                               } finally {
                                   if (dng != null) {
                                       try { dng.close(); } catch (Exception ignored) {}
@@ -2408,6 +2579,81 @@ jobs:
                               nativePreviewView.setTransform(matrix);
                           }
                       });
+                  }
+
+                  private StreamConfigurationMap getMaxResStreamMap(CameraCharacteristics cc) {
+                      if (cc == null || Build.VERSION.SDK_INT < 31) return null;
+                      try {
+                          int[] caps = cc.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES);
+                          if (!intArrayContains(caps, CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_ULTRA_HIGH_RESOLUTION_SENSOR)) {
+                              return null;
+                          }
+                          return cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION);
+                      } catch (Throwable ignored) {
+                          return null;
+                      }
+                  }
+
+                  private Size chooseBestMaxResJpegSize(CameraCharacteristics cc) {
+                      StreamConfigurationMap maxMap = getMaxResStreamMap(cc);
+                      if (maxMap == null) return null;
+                      Size best = null;
+                      long bestPx = 0L;
+                      try {
+                          Size[] std = maxMap.getOutputSizes(ImageFormat.JPEG);
+                          if (std != null) {
+                              for (Size s : std) {
+                                  long px = (long) s.getWidth() * s.getHeight();
+                                  if (px > bestPx) {
+                                      bestPx = px;
+                                      best = s;
+                                  }
+                              }
+                          }
+                          if (Build.VERSION.SDK_INT >= 23) {
+                              Size[] hi = maxMap.getHighResolutionOutputSizes(ImageFormat.JPEG);
+                              if (hi != null) {
+                                  for (Size s : hi) {
+                                      long px = (long) s.getWidth() * s.getHeight();
+                                      if (px > bestPx) {
+                                          bestPx = px;
+                                          best = s;
+                                      }
+                                  }
+                              }
+                          }
+                      } catch (Throwable ignored) {}
+                      return best;
+                  }
+
+                  private double computeStandardMaxJpegMp(CameraCharacteristics cc) {
+                      if (cc == null) return 0;
+                      try {
+                          StreamConfigurationMap map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
+                          if (map == null) return 0;
+                          long maxPx = 0L;
+                          Size[] jpegs = map.getOutputSizes(ImageFormat.JPEG);
+                          if (jpegs != null) {
+                              for (Size s : jpegs) {
+                                  long px = (long) s.getWidth() * s.getHeight();
+                                  if (px > maxPx) maxPx = px;
+                              }
+                          }
+                          if (Build.VERSION.SDK_INT >= 23) {
+                              try {
+                                  Size[] hiJpegs = map.getHighResolutionOutputSizes(ImageFormat.JPEG);
+                                  if (hiJpegs != null) {
+                                      for (Size s : hiJpegs) {
+                                          long px = (long) s.getWidth() * s.getHeight();
+                                          if (px > maxPx) maxPx = px;
+                                      }
+                                  }
+                              } catch (Exception ignored) {}
+                          }
+                          return maxPx / 1_000_000.0;
+                      } catch (Exception e) {
+                          return 0;
+                      }
                   }
 
                   private Size chooseBestJpegSize(StreamConfigurationMap map, boolean includeHighRes) {
@@ -2499,16 +2745,13 @@ jobs:
                   }
 
                   private void closeCameraLocked() {
-                      pendingStillRequestId = null;
-                      activeBurstMode = null;
-                      activeBurstExpected = 0;
-                      activeBurstFrames.clear();
-                      pendingRawResult = null;
-                      if (pendingRawImage != null) {
-                          try { pendingRawImage.close(); } catch (Exception ignored) {}
-                          pendingRawImage = null;
+                      while (!pendingJobs.isEmpty()) {
+                          CaptureJob orphan = pendingJobs.poll();
+                          if (orphan != null && orphan.rawImage != null) {
+                              try { orphan.rawImage.close(); } catch (Exception ignored) {}
+                              orphan.rawImage = null;
+                          }
                       }
-                      pendingRawJpegBytes = null;
                       curSessionHasRaw = false;
                       if (activeSession != null) {
                           try { activeSession.stopRepeating(); } catch (Exception ignored) {}
@@ -2678,21 +2921,49 @@ jobs:
                               map = openCc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
                           }
                           final boolean skipHighRes;
+                          final boolean wantMaxRes;
+                          final boolean skipMaxRes;
                           synchronized (camLock) {
                               skipHighRes = curSkipHighRes;
+                              wantMaxRes = curWantMaxRes;
+                              skipMaxRes = curSkipMaxRes;
                           }
-                          final Size jpegSize = chooseBestJpegSize(map, !skipHighRes);
-                          final boolean usedHighRes = !skipHighRes && isHighResJpegSize(map, jpegSize);
-                          final Size previewSize = chooseBestPreviewSize(map, jpegSize);
                           final boolean wantRawSession;
                           synchronized (camLock) {
                               wantRawSession = curEnableRaw && (supportsRawCamera(targetCc) || supportsRawCamera(openCc));
                           }
-                          final Size rawSize = wantRawSession ? chooseLargestRawSize(map) : null;
+                          final Size stdJpegSize = chooseBestJpegSize(map, !skipHighRes);
+                          final Size maxResJpegSize = (wantMaxRes && !skipMaxRes) ? chooseBestMaxResJpegSize(targetCc) : null;
+                          final long stdPx = (long) stdJpegSize.getWidth() * stdJpegSize.getHeight();
+                          final long maxResPx = maxResJpegSize != null ? ((long) maxResJpegSize.getWidth() * maxResJpegSize.getHeight()) : 0L;
+                          boolean canTryMaxRes = maxResJpegSize != null && maxResPx > stdPx + 2_000_000L;
+                          Size pickedRawSize = null;
+                          boolean rawIsMaxRes = false;
+                          if (wantRawSession) {
+                              if (canTryMaxRes) {
+                                  Size mrRaw = chooseLargestRawSize(getMaxResStreamMap(targetCc));
+                                  if (mrRaw != null) {
+                                      pickedRawSize = mrRaw;
+                                      rawIsMaxRes = true;
+                                  } else {
+                                      // Avoid mixing default RAW_SENSOR with max-res JPEG on RAW+JPG
+                                      canTryMaxRes = false;
+                                  }
+                              }
+                              if (pickedRawSize == null) {
+                                  pickedRawSize = chooseLargestRawSize(map);
+                              }
+                          }
+                          final boolean sessionMaxRes = canTryMaxRes;
+                          final Size jpegSize = sessionMaxRes ? maxResJpegSize : stdJpegSize;
+                          final boolean usedHighRes = !sessionMaxRes && !skipHighRes && isHighResJpegSize(map, jpegSize);
+                          final Size previewSize = chooseBestPreviewSize(map, jpegSize);
+                          final Size rawSize = pickedRawSize;
+                          final boolean sessionRawIsMaxRes = rawIsMaxRes;
                           final boolean sessionHasRaw = rawSize != null;
 
                           final ImageReader reader = ImageReader.newInstance(
-                              jpegSize.getWidth(), jpegSize.getHeight(), ImageFormat.JPEG, usedHighRes ? 4 : 6
+                              jpegSize.getWidth(), jpegSize.getHeight(), ImageFormat.JPEG, sessionMaxRes ? 2 : (usedHighRes ? 4 : 6)
                           );
                           reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
                               @Override
@@ -2707,75 +2978,78 @@ jobs:
                                       image.close();
                                       image = null;
 
-                                      final String reqId;
-                                      final String bMode;
+                                      final CaptureJob job;
                                       final List<byte[]> readyFrames;
-                                      final boolean wantDetail;
+                                      final CaptureJob rawReadyJob;
 
                                       synchronized (camLock) {
-                                          reqId = pendingStillRequestId;
-                                          bMode = activeBurstMode;
-                                          wantDetail = activeBurstDetail;
-                                          if (reqId == null) return;
-
-                                          if ("raw".equals(bMode)) {
-                                              if ("raw+jpg".equals(pendingRawFormat)) {
-                                                  pendingRawJpegBytes = bytes;
-                                                  tryFinalizeRawCapture();
+                                          CaptureJob matched = null;
+                                          for (CaptureJob cand : pendingJobs) {
+                                              if ("raw".equals(cand.mode)) {
+                                                  if ("raw+jpg".equals(cand.rawFormat) && cand.rawJpegBytes == null) {
+                                                      matched = cand;
+                                                      break;
+                                                  }
+                                              } else {
+                                                  matched = cand;
+                                                  break;
                                               }
-                                              return;
                                           }
+                                          if (matched == null) return;
+                                          job = matched;
 
-                                          if (bMode != null && activeBurstExpected > 1) {
-                                              activeBurstFrames.add(bytes);
-                                              if (activeBurstFrames.size() < activeBurstExpected) {
-                                                  notifyCaptureStatus(reqId, "Frame " + (activeBurstFrames.size() + 1) + " / " + activeBurstExpected + "…");
+                                          if ("raw".equals(job.mode)) {
+                                              job.rawJpegBytes = bytes;
+                                              rawReadyJob = job;
+                                              readyFrames = null;
+                                          } else if (job.expectedFrames > 1) {
+                                              rawReadyJob = null;
+                                              job.frames.add(bytes);
+                                              if (job.frames.size() < job.expectedFrames) {
                                                   return;
                                               }
-                                              readyFrames = new ArrayList<>(activeBurstFrames);
-                                              activeBurstFrames.clear();
-                                              pendingStillRequestId = null;
-                                              activeBurstMode = null;
-                                              activeBurstExpected = 0;
+                                              readyFrames = new ArrayList<>(job.frames);
+                                              job.frames.clear();
+                                              pendingJobs.remove(job);
                                           } else {
+                                              rawReadyJob = null;
                                               readyFrames = null;
-                                              pendingStillRequestId = null;
-                                              activeBurstMode = null;
-                                              activeBurstExpected = 0;
+                                              pendingJobs.remove(job);
                                           }
                                       }
 
-                                      final boolean isSelfieShot = "user".equals(curFacing) && mirrorFrontCamera;
+                                      if (rawReadyJob != null) {
+                                          tryFinalizeRawCapture(rawReadyJob);
+                                          return;
+                                      }
+
                                       if (readyFrames == null) {
-                                          procExec.execute(new Runnable() {
+                                          submitProcTask(job.requestId, new Runnable() {
                                               @Override
                                               public void run() {
                                                   try {
-                                                      byte[] finalBytes = processSingleJpegBytes(bytes, wantDetail, isSelfieShot);
+                                                      byte[] finalBytes = processSingleJpegBytes(bytes, job.wantDetail, job.isSelfie);
                                                       String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
-                                                      String name = "IMG_" + stamp + "_" + curEquiv35mm + "mm.jpg";
-                                                      writeCaptureResult(reqId, finalBytes, name, "image/jpeg");
-                                                      notifyNativePhotoReady(reqId, true, "");
+                                                      String name = "IMG_" + stamp + "_" + job.equiv35mm + "mm.jpg";
+                                                      writeCaptureResult(job.requestId, finalBytes, name, "image/jpeg");
+                                                      notifyNativePhotoReady(job.requestId, true, "");
                                                   } catch (Exception e) {
-                                                      notifyNativePhotoReady(reqId, false, e.getMessage());
+                                                      notifyNativePhotoReady(job.requestId, false, e.getMessage());
                                                   }
                                               }
                                           });
                                       } else {
-                                          final String procMode = bMode;
-                                          procExec.execute(new Runnable() {
+                                          final String procMode = job.mode;
+                                          submitProcTask(job.requestId, new Runnable() {
                                               @Override
                                               public void run() {
                                                   try {
                                                       byte[] outBytes;
                                                       if ("hdr".equals(procMode)) {
-                                                          notifyCaptureStatus(reqId, "Merging " + readyFrames.size() + " HDR+ frames…");
-                                                          outBytes = mergeHdrFrames(readyFrames, wantDetail, isSelfieShot);
+                                                          outBytes = mergeHdrFrames(readyFrames, job.wantDetail, job.isSelfie);
                                                       } else if ("denoise".equals(procMode)) {
-                                                          notifyCaptureStatus(reqId, "Aligning & fusing " + readyFrames.size() + " frames…");
-                                                          outBytes = mergeDenoiseFrames(readyFrames, wantDetail, isSelfieShot);
+                                                          outBytes = mergeDenoiseFrames(readyFrames, job.wantDetail, job.isSelfie);
                                                       } else {
-                                                          notifyCaptureStatus(reqId, "Picking sharpest of " + readyFrames.size() + " frames…");
                                                           byte[] best = readyFrames.get(0);
                                                           double bestScore = -1.0;
                                                           for (byte[] frame : readyFrames) {
@@ -2785,25 +3059,28 @@ jobs:
                                                                   best = frame;
                                                               }
                                                           }
-                                                          outBytes = processSingleJpegBytes(best, wantDetail, isSelfieShot);
+                                                          outBytes = processSingleJpegBytes(best, job.wantDetail, job.isSelfie);
                                                       }
                                                       String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
-                                                      String name = "IMG_" + stamp + "_" + curEquiv35mm + "mm.jpg";
-                                                      writeCaptureResult(reqId, outBytes, name, "image/jpeg");
-                                                      notifyNativePhotoReady(reqId, true, "");
+                                                      String name = "IMG_" + stamp + "_" + job.equiv35mm + "mm.jpg";
+                                                      writeCaptureResult(job.requestId, outBytes, name, "image/jpeg");
+                                                      notifyNativePhotoReady(job.requestId, true, "");
                                                   } catch (Exception e) {
-                                                      notifyNativePhotoReady(reqId, false, e.getMessage());
+                                                      notifyNativePhotoReady(job.requestId, false, e.getMessage());
                                                   }
                                               }
                                           });
                                       }
                                   } catch (Exception e) {
-                                      String reqId;
+                                      String reqId = null;
                                       synchronized (camLock) {
-                                          reqId = pendingStillRequestId;
-                                          pendingStillRequestId = null;
-                                          activeBurstMode = null;
-                                          activeBurstFrames.clear();
+                                          CaptureJob failed = pendingJobs.poll();
+                                          if (failed != null) {
+                                              reqId = failed.requestId;
+                                              if (failed.rawImage != null) {
+                                                  try { failed.rawImage.close(); } catch (Exception ignored) {}
+                                              }
+                                          }
                                       }
                                       if (reqId != null) notifyNativePhotoReady(reqId, false, e.getMessage());
                                   } finally {
@@ -2825,19 +3102,23 @@ jobs:
                                       try {
                                           img = r.acquireNextImage();
                                           if (img == null) return;
+                                          CaptureJob rawJob = null;
                                           synchronized (camLock) {
-                                              if (!"raw".equals(activeBurstMode) || pendingStillRequestId == null) {
+                                              for (CaptureJob cand : pendingJobs) {
+                                                  if ("raw".equals(cand.mode) && cand.rawImage == null) {
+                                                      rawJob = cand;
+                                                      break;
+                                                  }
+                                              }
+                                              if (rawJob == null) {
                                                   img.close();
                                                   img = null;
                                                   return;
                                               }
-                                              if (pendingRawImage != null) {
-                                                  try { pendingRawImage.close(); } catch (Exception ignored) {}
-                                              }
-                                              pendingRawImage = img;
+                                              rawJob.rawImage = img;
                                               img = null;
                                           }
-                                          tryFinalizeRawCapture();
+                                          tryFinalizeRawCapture(rawJob);
                                       } catch (Exception e) {
                                           if (img != null) {
                                               try { img.close(); } catch (Exception ignored) {}
@@ -2856,6 +3137,8 @@ jobs:
                               activeImageReader = reader;
                               activeRawReader = rawReader;
                               curSessionHasRaw = sessionHasRaw;
+                              curSessionMaxRes = sessionMaxRes;
+                              curSessionRawIsMaxRes = sessionRawIsMaxRes;
                               curRawSize = rawSize;
                               curOpenChars = openCc;
                               curTargetChars = targetCc;
@@ -2936,6 +3219,7 @@ jobs:
                                                   info.put("previewHeight", previewSize.getHeight());
                                                   info.put("jpegWidth", jpegSize.getWidth());
                                                   info.put("jpegHeight", jpegSize.getHeight());
+                                                  info.put("maxResActive", sessionMaxRes);
                                                   info.put("capabilities", buildCapabilitiesJson(targetCc, openCc));
                                                   float[] fArr = targetCc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS);
                                                   if (fArr != null && fArr.length > 0) {
@@ -2957,6 +3241,11 @@ jobs:
                                               if (sessionHasRaw) {
                                                   synchronized (camLock) {
                                                       curEnableRaw = false;
+                                                      scheduleOpenLocked(forceZoomFallback);
+                                                  }
+                                              } else if (sessionMaxRes) {
+                                                  synchronized (camLock) {
+                                                      curSkipMaxRes = true;
                                                       scheduleOpenLocked(forceZoomFallback);
                                                   }
                                               } else if (usedHighRes) {
@@ -3075,6 +3364,10 @@ jobs:
                       float focalMm;
                       boolean hasFlash;
                       boolean supportsRaw;
+                      boolean supportsMaxRes;
+                      double maxResMp;
+                      int maxResWidth;
+                      int maxResHeight;
                       float minZoom;
                       float maxZoom;
                       double maxMp;
@@ -3142,31 +3435,19 @@ jobs:
                       }
 
                       private double computeMaxJpegMp(CameraCharacteristics cc) {
-                          try {
-                              StreamConfigurationMap map = cc.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP);
-                              if (map == null) return 0;
-                              long maxPx = 0L;
-                              Size[] jpegs = map.getOutputSizes(ImageFormat.JPEG);
-                              if (jpegs != null) {
-                                  for (Size s : jpegs) {
-                                      long px = (long) s.getWidth() * s.getHeight();
-                                      if (px > maxPx) maxPx = px;
-                                  }
+                          return computeStandardMaxJpegMp(cc);
+                      }
+
+                      private void populateMaxResInfo(SensorCandidate sc, CameraCharacteristics cc) {
+                          Size maxRes = chooseBestMaxResJpegSize(cc);
+                          if (maxRes != null) {
+                              double mp = (double) maxRes.getWidth() * maxRes.getHeight() / 1_000_000.0;
+                              if (mp > sc.maxMp + 2.0) {
+                                  sc.supportsMaxRes = true;
+                                  sc.maxResMp = Math.round(mp * 10.0) / 10.0;
+                                  sc.maxResWidth = maxRes.getWidth();
+                                  sc.maxResHeight = maxRes.getHeight();
                               }
-                              if (Build.VERSION.SDK_INT >= 23) {
-                                  try {
-                                      Size[] hiJpegs = map.getHighResolutionOutputSizes(ImageFormat.JPEG);
-                                      if (hiJpegs != null) {
-                                          for (Size s : hiJpegs) {
-                                              long px = (long) s.getWidth() * s.getHeight();
-                                              if (px > maxPx) maxPx = px;
-                                          }
-                                      }
-                                  } catch (Exception ignored) {}
-                              }
-                              return maxPx / 1_000_000.0;
-                          } catch (Exception e) {
-                              return 0;
                           }
                       }
 
@@ -3314,6 +3595,7 @@ jobs:
                                                   sc.minZoom = minZoom;
                                                   sc.maxZoom = maxZoom;
                                                   sc.maxMp = mp;
+                                                  populateMaxResInfo(sc, pcc);
                                                   sc.zoomRatio = 1.0f;
                                                   sc.logicalFallbackId = camId;
                                                   sc.logicalMainMm = computeEquiv35mmOrNull(cc) != null ? computeEquiv35mmOrNull(cc) : rearLogicalMainMm;
@@ -3341,6 +3623,7 @@ jobs:
                                               sc.minZoom = minZoom;
                                               sc.maxZoom = maxZoom;
                                               sc.maxMp = computeMaxJpegMp(cc);
+                                              populateMaxResInfo(sc, cc);
                                               sc.zoomRatio = 1.0f;
                                               sc.logicalFallbackId = "environment".equals(facing) ? rearLogicalId : camId;
                                               sc.logicalMainMm = "environment".equals(facing) ? rearLogicalMainMm : mmObj;
@@ -3384,6 +3667,7 @@ jobs:
                                       sc.minZoom = 1.0f;
                                       sc.maxZoom = 1.0f;
                                       sc.maxMp = mp;
+                                      populateMaxResInfo(sc, hcc);
                                       sc.zoomRatio = 1.0f;
                                       sc.logicalFallbackId = "environment".equals(facing) ? rearLogicalId : probeId;
                                       sc.logicalMainMm = "environment".equals(facing) ? rearLogicalMainMm : hMmObj;
@@ -3431,6 +3715,12 @@ jobs:
                                   obj.put("focalMm", sc.focalMm);
                                   obj.put("hasFlash", sc.hasFlash);
                                   obj.put("supportsRaw", sc.supportsRaw);
+                                  obj.put("supportsMaxRes", sc.supportsMaxRes);
+                                  if (sc.supportsMaxRes) {
+                                      obj.put("maxResMp", sc.maxResMp);
+                                      obj.put("maxResWidth", sc.maxResWidth);
+                                      obj.put("maxResHeight", sc.maxResHeight);
+                                  }
                                   obj.put("minZoom", sc.minZoom);
                                   obj.put("maxZoom", sc.maxZoom);
                                   obj.put("maxMp", Math.round(sc.maxMp * 10.0) / 10.0);
@@ -3475,6 +3765,7 @@ jobs:
                               curFallbackMaxZoom = logicalMaxZoom >= 1.0f ? logicalMaxZoom : 1.0f;
                               curEnableRaw = enableRaw;
                               curSkipHighRes = false;
+                              curSkipMaxRes = false;
                               if (!"environment".equals(curFacing)) nativeTorchEnabled = false;
                           }
                           setWebViewTransparent(true);
@@ -3613,8 +3904,26 @@ jobs:
                       }
 
                       @JavascriptInterface
+                      public void setNativeMaxResMode(final boolean enabled) {
+                          boolean shouldReopen = false;
+                          synchronized (camLock) {
+                              if (curWantMaxRes != enabled) {
+                                  curWantMaxRes = enabled;
+                                  curSkipMaxRes = false;
+                                  shouldReopen = nativeCameraWanted && nativePreviewView != null && nativePreviewView.isAvailable();
+                              }
+                          }
+                          if (shouldReopen) {
+                              synchronized (camLock) {
+                                  scheduleOpenLocked(false);
+                              }
+                          }
+                      }
+
+                      @JavascriptInterface
                       public void applyCameraControls(final String controlsJson) {
                           if (controlsJson == null || controlsJson.isEmpty()) return;
+                          boolean needReopenForMaxRes = false;
                           try {
                               JSONObject parsed = new JSONObject(controlsJson);
                               final JSONObject sJson = parsed.optJSONObject("settings");
@@ -3633,11 +3942,25 @@ jobs:
                                   }
                               }
                               synchronized (camLock) {
+                                  if (parsed.has("maxRes")) {
+                                      boolean mr = parsed.optBoolean("maxRes", curWantMaxRes);
+                                      if (mr != curWantMaxRes) {
+                                          curWantMaxRes = mr;
+                                          curSkipMaxRes = false;
+                                          needReopenForMaxRes = nativeCameraWanted && nativePreviewView != null && nativePreviewView.isAvailable();
+                                      }
+                                  }
                                   if (sJson != null) curSettingsJson = sJson;
                                   if (cJson != null) curCompJson = cJson;
                               }
                               updateGyroRegistration(cJson != null && cJson.optBoolean("stabilize", false));
                           } catch (Exception ignored) {
+                              return;
+                          }
+                          if (needReopenForMaxRes) {
+                              synchronized (camLock) {
+                                  scheduleOpenLocked(false);
+                              }
                               return;
                           }
                           if (camHandler == null) return;
@@ -3679,7 +4002,7 @@ jobs:
                                       CaptureRequest.FLASH_MODE,
                                       enabled ? CaptureRequest.FLASH_MODE_TORCH : CaptureRequest.FLASH_MODE_OFF
                                   );
-                                  activeSession.setRepeatingRequest(activePreviewBuilder.build(), null, camHandler);
+                                  activeSession.setRepeatingRequest(activePreviewBuilder.build(), previewCaptureCallback, camHandler);
                                   return true;
                               } catch (Exception e) {
                                   return false;
@@ -3749,6 +4072,116 @@ jobs:
                       }
 
                       @JavascriptInterface
+                      public void setNativeHardwareShutterEnabled(final boolean enabled) {
+                          hardwareShutterEnabled = enabled;
+                      }
+
+                      @JavascriptInterface
+                      public String getInstalledGalleryApps() {
+                          JSONArray arr = new JSONArray();
+                          try {
+                              PackageManager pm = getPackageManager();
+                              Intent intent = new Intent(Intent.ACTION_VIEW);
+                              intent.setType("image/*");
+                              List<ResolveInfo> resolved = pm.queryIntentActivities(intent, 0);
+                              Set<String> seen = new HashSet<>();
+                              List<JSONObject> items = new ArrayList<>();
+                              String selfPkg = getPackageName();
+                              for (ResolveInfo ri : resolved) {
+                                  if (ri == null || ri.activityInfo == null) continue;
+                                  String pkg = ri.activityInfo.packageName;
+                                  if (pkg == null || pkg.isEmpty() || pkg.equals(selfPkg) || seen.contains(pkg)) continue;
+                                  seen.add(pkg);
+                                  CharSequence labelCs = ri.loadLabel(pm);
+                                  String label = labelCs != null ? labelCs.toString().trim() : pkg;
+                                  JSONObject o = new JSONObject();
+                                  o.put("packageName", pkg);
+                                  o.put("label", label.isEmpty() ? pkg : label);
+                                  items.add(o);
+                              }
+                              Collections.sort(items, new Comparator<JSONObject>() {
+                                  @Override
+                                  public int compare(JSONObject a, JSONObject b) {
+                                      return a.optString("label", "").compareToIgnoreCase(b.optString("label", ""));
+                                  }
+                              });
+                              for (JSONObject o : items) arr.put(o);
+                          } catch (Exception ignored) {}
+                          return arr.toString();
+                      }
+
+                      @JavascriptInterface
+                      public boolean openPreferredGallery(final String preferredPkg) {
+                          try {
+                              Intent intent = new Intent(Intent.ACTION_VIEW);
+                              Uri uri = lastSavedPhotoUri;
+                              if (uri != null) {
+                                  intent.setDataAndType(uri, "image/*");
+                                  intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                              } else {
+                                  intent.setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*");
+                              }
+                              intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                              if (preferredPkg != null && !preferredPkg.trim().isEmpty()) {
+                                  intent.setPackage(preferredPkg.trim());
+                                  if (intent.resolveActivity(getPackageManager()) != null) {
+                                      startActivity(intent);
+                                      return true;
+                                  }
+                                  intent.setPackage(null);
+                              }
+                              Intent chooser = Intent.createChooser(intent, "Open gallery");
+                              chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                              startActivity(chooser);
+                              return true;
+                          } catch (Exception ignored) {
+                              return false;
+                          }
+                      }
+
+                      @JavascriptInterface
+                      public void setNativeAeLock(final boolean locked) {
+                          aeLocked = locked;
+                          if (camHandler == null) return;
+                          camHandler.post(new Runnable() {
+                              @Override
+                              public void run() {
+                                  synchronized (camLock) {
+                                      if (activeSession == null || activePreviewBuilder == null) return;
+                                      try {
+                                          activePreviewBuilder.set(CaptureRequest.CONTROL_AE_LOCK, locked);
+                                          activeSession.setRepeatingRequest(activePreviewBuilder.build(), previewCaptureCallback, camHandler);
+                                      } catch (Exception ignored) {}
+                                  }
+                              }
+                          });
+                      }
+
+                      @JavascriptInterface
+                      public void resetNativeFocus() {
+                          aeLocked = false;
+                          if (camHandler == null) return;
+                          camHandler.post(new Runnable() {
+                              @Override
+                              public void run() {
+                                  synchronized (camLock) {
+                                      if (activeSession == null || activePreviewBuilder == null) return;
+                                      try {
+                                          activePreviewBuilder.set(CaptureRequest.CONTROL_AE_LOCK, false);
+                                          activePreviewBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, null);
+                                          activePreviewBuilder.set(CaptureRequest.CONTROL_AE_REGIONS, null);
+                                          activePreviewBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE);
+                                          activePreviewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_CANCEL);
+                                          activeSession.capture(activePreviewBuilder.build(), null, camHandler);
+                                          activePreviewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE);
+                                          activeSession.setRepeatingRequest(activePreviewBuilder.build(), previewCaptureCallback, camHandler);
+                                      } catch (Exception ignored) {}
+                                  }
+                              }
+                          });
+                      }
+
+                      @JavascriptInterface
                       public void focusNativeAt(final float normX, final float normY) {
                           if (camHandler == null) return;
                           camHandler.post(new Runnable() {
@@ -3758,12 +4191,30 @@ jobs:
                                       if (activeSession == null || activePreviewBuilder == null || curTargetChars == null) return;
                                       Rect active = curTargetChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE);
                                       if (active == null) return;
-                                      float clampedX = Math.max(0f, Math.min(1f, normX));
-                                      float clampedY = Math.max(0f, Math.min(1f, normY));
+                                      float sx = Math.max(0f, Math.min(1f, normX));
+                                      float sy = Math.max(0f, Math.min(1f, normY));
+                                      if ("user".equals(curFacing) && mirrorFrontCamera) {
+                                          sx = 1f - sx;
+                                      }
+                                      // Map view coords onto sensor active array accounting for sensor orientation
+                                      Integer sOriObj = curTargetChars.get(CameraCharacteristics.SENSOR_ORIENTATION);
+                                      int sOri = sOriObj != null ? sOriObj : 90;
+                                      float mx = sx;
+                                      float my = sy;
+                                      if (sOri == 90) {
+                                          mx = sy;
+                                          my = 1f - sx;
+                                      } else if (sOri == 270) {
+                                          mx = 1f - sy;
+                                          my = sx;
+                                      } else if (sOri == 180) {
+                                          mx = 1f - sx;
+                                          my = 1f - sy;
+                                      }
                                       int halfW = Math.max(40, active.width() / 12);
                                       int halfH = Math.max(40, active.height() / 12);
-                                      int cx = active.left + Math.round(clampedX * active.width());
-                                      int cy = active.top + Math.round(clampedY * active.height());
+                                      int cx = active.left + Math.round(mx * active.width());
+                                      int cy = active.top + Math.round(my * active.height());
                                       Rect focusRect = new Rect(
                                           Math.max(active.left, cx - halfW),
                                           Math.max(active.top, cy - halfH),
@@ -3774,6 +4225,7 @@ jobs:
                                       try {
                                           activePreviewBuilder.set(CaptureRequest.CONTROL_AF_REGIONS, new MeteringRectangle[]{ mr });
                                           activePreviewBuilder.set(CaptureRequest.CONTROL_AE_REGIONS, new MeteringRectangle[]{ mr });
+                                          activePreviewBuilder.set(CaptureRequest.CONTROL_AE_LOCK, aeLocked);
                                           activePreviewBuilder.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO);
                                           activePreviewBuilder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START);
                                           activeSession.capture(activePreviewBuilder.build(), null, camHandler);
@@ -3815,6 +4267,9 @@ jobs:
                                       String ar = root.optString("aspectRatio", curAspectRatio);
                                       if (ar != null && !ar.isEmpty()) curAspectRatio = ar;
                                   }
+                                  if (root.has("maxRes")) {
+                                      curWantMaxRes = root.optBoolean("maxRes", curWantMaxRes);
+                                  }
                               } catch (Exception ignored) {}
                           }
                           final JSONObject sJson = parsedSettings != null ? parsedSettings : new JSONObject();
@@ -3851,37 +4306,42 @@ jobs:
                                                   notifyNativePhotoReady(requestId, false, "Native camera not ready");
                                                   return;
                                               }
+                                              CaptureJob enqueuedJob = null;
                                               try {
+                                                  final boolean isSelfieNow = "user".equals(curFacing) && mirrorFrontCamera;
+                                                  final int mmNow = curEquiv35mm;
                                                   boolean doRaw = ("raw".equals(reqFormat) || "raw+jpg".equals(reqFormat));
                                                   if (doRaw) {
                                                       if (!curSessionHasRaw || activeRawReader == null) {
                                                           notifyNativePhotoReady(requestId, false, "RAW sensor stream not active on this lens");
                                                           return;
                                                       }
-                                                      pendingStillRequestId = requestId;
-                                                      activeBurstMode = "raw";
-                                                      pendingRawFormat = reqFormat;
-                                                      pendingRawResult = null;
-                                                      if (pendingRawImage != null) {
-                                                          try { pendingRawImage.close(); } catch (Exception ignored) {}
-                                                          pendingRawImage = null;
-                                                      }
-                                                      pendingRawJpegBytes = null;
-                                                      pendingRawOrientation = computeJpegOrientation(curTargetChars);
-                                                      pendingRawWantDetail = wantDetail;
+                                                      final CameraCharacteristics rawCcNow = curTargetChars != null ? curTargetChars : curOpenChars;
+                                                      final int rawOriNow = computeJpegOrientation(curTargetChars);
+                                                      final CaptureJob rawJob = new CaptureJob(
+                                                          requestId, "raw", 1, wantDetail, isSelfieNow, mmNow, reqFormat, rawOriNow, rawCcNow
+                                                      );
+                                                      pendingJobs.addLast(rawJob);
+                                                      enqueuedJob = rawJob;
 
                                                       CaptureRequest.Builder rawReq = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
                                                       rawReq.addTarget(activeRawReader.getSurface());
                                                       if ("raw+jpg".equals(reqFormat)) {
                                                           rawReq.addTarget(activeImageReader.getSurface());
-                                                          rawReq.set(CaptureRequest.JPEG_ORIENTATION, pendingRawOrientation);
-                                                          rawReq.set(CaptureRequest.JPEG_QUALITY, (byte) 98);
+                                                          rawReq.set(CaptureRequest.JPEG_ORIENTATION, rawOriNow);
+                                                          rawReq.set(CaptureRequest.JPEG_QUALITY, (byte) 99);
                                                       }
                                                       applyControlsToBuilder(rawReq, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, flashMode, null, null);
-                                                      if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
+                                                      boolean useMaxResRaw = Build.VERSION.SDK_INT >= 31
+                                                          && curWantMaxRes
+                                                          && curSessionRawIsMaxRes
+                                                          && ("raw".equals(reqFormat) || curSessionMaxRes);
+                                                      if (useMaxResRaw && Build.VERSION.SDK_INT >= 31) {
+                                                          rawReq.set(CaptureRequest.SENSOR_PIXEL_MODE, CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION);
+                                                      }
+                                                      if (!useMaxResRaw && ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f)) {
                                                           applyZoomOnBuilder(rawReq, curOpenChars, curZoomRatio);
                                                       }
-                                                      notifyCaptureStatus(requestId, "Capturing RAW DNG…");
                                                       activeSession.capture(rawReq.build(), new CameraCaptureSession.CaptureCallback() {
                                                           @Override
                                                           public void onCaptureCompleted(
@@ -3890,9 +4350,9 @@ jobs:
                                                               @NonNull TotalCaptureResult res
                                                           ) {
                                                               synchronized (camLock) {
-                                                                  pendingRawResult = res;
+                                                                  rawJob.rawResult = res;
                                                               }
-                                                              tryFinalizeRawCapture();
+                                                              tryFinalizeRawCapture(rawJob);
                                                           }
                                                       }, camHandler);
                                                       return;
@@ -3903,24 +4363,50 @@ jobs:
                                                       int af = lastAfState;
                                                       if (af == CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN || af == CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN) {
                                                           long afStart = System.currentTimeMillis();
-                                                          while ((System.currentTimeMillis() - afStart) < 280L) {
+                                                          while ((System.currentTimeMillis() - afStart) < 220L) {
                                                               int curAf = lastAfState;
                                                               if (curAf != CaptureResult.CONTROL_AF_STATE_ACTIVE_SCAN && curAf != CaptureResult.CONTROL_AF_STATE_PASSIVE_SCAN) {
                                                                   break;
                                                               }
-                                                              try { Thread.sleep(25L); } catch (InterruptedException ignored) { break; }
+                                                              try { Thread.sleep(20L); } catch (InterruptedException ignored) { break; }
                                                           }
                                                       }
                                                   }
 
+                                                  final boolean useMaxResStill = Build.VERSION.SDK_INT >= 31 && curWantMaxRes && curSessionMaxRes;
+                                                  if (useMaxResStill) {
+                                                      CaptureJob hiJob = new CaptureJob(
+                                                          requestId, null, 1, wantDetail, isSelfieNow, mmNow, "jpg", 0, null
+                                                      );
+                                                      pendingJobs.addLast(hiJob);
+                                                      enqueuedJob = hiJob;
+                                                      CaptureRequest.Builder hiStill = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                                                      hiStill.addTarget(activeImageReader.getSurface());
+                                                      hiStill.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(curTargetChars));
+                                                      hiStill.set(CaptureRequest.JPEG_QUALITY, (byte) 99);
+                                                      applyControlsToBuilder(hiStill, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, flashMode, null, null);
+                                                      if (Build.VERSION.SDK_INT >= 31) {
+                                                          hiStill.set(CaptureRequest.SENSOR_PIXEL_MODE, CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION);
+                                                      }
+                                                      if (Build.VERSION.SDK_INT >= 30 && ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f)) {
+                                                          Range<Float> zr = curOpenChars != null ? curOpenChars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) : null;
+                                                          if (zr != null) {
+                                                              float clampedZ = Math.max(zr.getLower(), Math.min(zr.getUpper(), curZoomRatio));
+                                                              hiStill.set(CaptureRequest.CONTROL_ZOOM_RATIO, clampedZ);
+                                                          }
+                                                      }
+                                                      activeSession.capture(hiStill.build(), null, camHandler);
+                                                      return;
+                                                  }
+
                                                   final int burstCount = Math.max(2, Math.min(7, cJson.optInt("burstCount", 3)));
-                                                  activeBurstFrames.clear();
-                                                  activeBurstDetail = wantDetail;
-                                                  pendingStillRequestId = requestId;
 
                                                   if (wantHdr) {
-                                                      activeBurstMode = "hdr";
-                                                      activeBurstExpected = burstCount;
+                                                      CaptureJob hdrJob = new CaptureJob(
+                                                          requestId, "hdr", burstCount, wantDetail, isSelfieNow, mmNow, "jpg", 0, null
+                                                      );
+                                                      pendingJobs.addLast(hdrJob);
+                                                      enqueuedJob = hdrJob;
                                                       CameraCharacteristics cc = curTargetChars != null ? curTargetChars : curOpenChars;
                                                       Rational evStepRat = cc != null ? cc.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP) : null;
                                                       float evStep = (evStepRat != null && evStepRat.floatValue() > 0f) ? evStepRat.floatValue() : (1f / 3f);
@@ -3937,7 +4423,6 @@ jobs:
                                                           b.set(CaptureRequest.JPEG_QUALITY, (byte) 100);
                                                           int evSteps = Math.round((baseEv + stop) / evStep);
                                                           applyControlsToBuilder(b, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, "off", evSteps, mult);
-                                                          // Keep hardware demosaic sharpening & fast NR ON (never EDGE_MODE_OFF which causes mushy JPEGs!)
                                                           if (intArrayContains(nrModes, CameraMetadata.NOISE_REDUCTION_MODE_FAST)) {
                                                               b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST);
                                                           }
@@ -3949,14 +4434,17 @@ jobs:
                                                           }
                                                           burst.add(b.build());
                                                       }
-                                                      notifyCaptureStatus(requestId, "Frame 1 / " + burstCount + " (HDR+)…");
                                                       activeSession.captureBurst(burst, null, camHandler);
                                                       return;
                                                   }
 
                                                   if (wantDenoise || wantAntiBlur) {
-                                                      activeBurstMode = wantDenoise ? "denoise" : "antiblur";
-                                                      activeBurstExpected = burstCount;
+                                                      String bMode = wantDenoise ? "denoise" : "antiblur";
+                                                      CaptureJob bJob = new CaptureJob(
+                                                          requestId, bMode, burstCount, wantDetail, isSelfieNow, mmNow, "jpg", 0, null
+                                                      );
+                                                      pendingJobs.addLast(bJob);
+                                                      enqueuedJob = bJob;
                                                       CameraCharacteristics cc = curTargetChars != null ? curTargetChars : curOpenChars;
                                                       int[] nrModes = cc != null ? cc.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) : null;
                                                       int[] edgeModes = cc != null ? cc.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) : null;
@@ -3980,14 +4468,16 @@ jobs:
                                                           }
                                                           burst.add(b.build());
                                                       }
-                                                      notifyCaptureStatus(requestId, "Frame 1 / " + burstCount + "…");
                                                       activeSession.captureBurst(burst, null, camHandler);
                                                       return;
                                                   }
 
-                                                  // Fast single-shot path using full vendor HIGH_QUALITY ISP pipeline
-                                                  activeBurstMode = null;
-                                                  activeBurstExpected = 1;
+                                                  // Fast non-blocking single-shot path using full vendor HIGH_QUALITY ISP pipeline
+                                                  CaptureJob singleJob = new CaptureJob(
+                                                      requestId, null, 1, wantDetail, isSelfieNow, mmNow, "jpg", 0, null
+                                                  );
+                                                  pendingJobs.addLast(singleJob);
+                                                  enqueuedJob = singleJob;
                                                   CaptureRequest.Builder still = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
                                                   still.addTarget(activeImageReader.getSurface());
                                                   still.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(curTargetChars));
@@ -3998,9 +4488,12 @@ jobs:
                                                   }
                                                   activeSession.capture(still.build(), null, camHandler);
                                               } catch (Exception e) {
-                                                  pendingStillRequestId = null;
-                                                  activeBurstMode = null;
-                                                  activeBurstFrames.clear();
+                                                  if (enqueuedJob != null) {
+                                                      pendingJobs.remove(enqueuedJob);
+                                                      if (enqueuedJob.rawImage != null) {
+                                                          try { enqueuedJob.rawImage.close(); } catch (Exception ignored) {}
+                                                      }
+                                                  }
                                                   notifyNativePhotoReady(requestId, false, e.getMessage());
                                               }
                                           }
@@ -4200,12 +4693,18 @@ jobs:
                                   ContentValues done = new ContentValues();
                                   done.put(MediaStore.MediaColumns.IS_PENDING, 0);
                                   context.getContentResolver().update(session.uri, done, null, null);
+                                  lastSavedPhotoUri = session.uri;
                               } else if (session.legacyFile != null) {
                                   MediaScannerConnection.scanFile(
                                       context,
                                       new String[]{ session.legacyFile.getAbsolutePath() },
                                       null,
-                                      null
+                                      new MediaScannerConnection.OnScanCompletedListener() {
+                                          @Override
+                                          public void onScanCompleted(String path, Uri uri) {
+                                              if (uri != null) lastSavedPhotoUri = uri;
+                                          }
+                                      }
                                   );
                               }
                               res.put("saved", true);

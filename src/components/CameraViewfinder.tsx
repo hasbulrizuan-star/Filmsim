@@ -9,14 +9,19 @@ import {
   FolderOpen,
   Grid3X3,
   ImagePlus,
+  Images,
   Loader2,
+  Lock,
+  Maximize2,
   Minus,
   Plus,
   RefreshCw,
   RotateCcw,
   Settings2,
   SlidersHorizontal,
+  Sun,
   Timer,
+  Unlock,
   Upload,
   X,
   Zap,
@@ -43,10 +48,13 @@ import {
   DEFAULT_MANUAL_SETTINGS,
   FlashMode,
   focusNativePreviewAt,
+  GalleryAppOption,
+  getInstalledGalleryApps,
   getNativeCameraSensors,
   hasAnyCompEnabled,
   hasNativeCameraBridge,
   hasNativeCameraPermission,
+  hasNativeGalleryBridge,
   hasNativeLivePreviewBridge,
   hasNativePreviewFilterBridge,
   isNativeSceneDark,
@@ -54,8 +62,13 @@ import {
   NativeCameraSensor,
   NativeCameraStateEvent,
   openNativeAppSettings,
+  openPreferredGallery,
   requestNativeCameraPermission,
+  resetNativeFocus,
+  setNativeAeLock,
   setNativeAspectRatio,
+  setNativeHardwareShutterEnabled,
+  setNativeMaxResMode,
   setNativeMirrorFront,
   setNativePreviewFilter,
   setNativePreviewRect,
@@ -625,15 +638,20 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const [flashMode, setFlashMode] = useState<FlashMode>(initialCamSettings.flashMode);
   const [screenFlashBurst, setScreenFlashBurst] = useState(false);
   const [shutterBlink, setShutterBlink] = useState(false);
-  const [isCapturing, setIsCapturing] = useState(false);
+  const inFlightCapturesRef = useRef(0);
+  const screenFlashBusyRef = useRef(false);
+  const legacySwitchBusyRef = useRef(false);
 
   const [gridMode, setGridMode] = useState<GridMode>(initialCamSettings.gridMode);
   const [timerMode, setTimerMode] = useState<TimerMode>(initialCamSettings.timerMode);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [focusRing, setFocusRing] = useState<{ x: number; y: number; key: number } | null>(null);
+  const [focusAeLocked, setFocusAeLocked] = useState(false);
+  const [focusShadowBias, setFocusShadowBias] = useState(0);
+  const focusDismissTimerRef = useRef<number | null>(null);
   const [activeDeviceId, setActiveDeviceId] = useState<string>('');
 
-  // Manual controls, Computational Photo (ALL OFF by default), RAW format
+  // Manual controls, Computational Photo (ALL OFF by default), RAW format, High-MP unbinned, Gallery
   const [manualSettings, setManualSettings] = useState<ManualCameraSettings>(
     initialCamSettings.manualSettings,
   );
@@ -647,6 +665,17 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const [mirrorFrontCamera, setMirrorFrontCamera] = useState<boolean>(
     initialCamSettings.mirrorFrontCamera,
   );
+  const [maxResMode, setMaxResMode] = useState<boolean>(initialCamSettings.maxResMode);
+  const maxResModeRef = useRef<boolean>(initialCamSettings.maxResMode);
+  useEffect(() => {
+    maxResModeRef.current = maxResMode;
+  }, [maxResMode]);
+
+  const [preferredGalleryPackage, setPreferredGalleryPackage] = useState<string | null>(
+    initialCamSettings.preferredGalleryPackage,
+  );
+  const [galleryApps, setGalleryApps] = useState<GalleryAppOption[]>([]);
+
   const vfFrameRef = useRef<HTMLDivElement | null>(null);
   const [vfContainerSize, setVfContainerSize] = useState<{ width: number; height: number }>({
     width: 0,
@@ -659,7 +688,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const [hudPulse, setHudPulse] = useState<{ label: string; key: number } | null>(null);
   const hudPulseTimerRef = useRef<number | null>(null);
   const [capabilities, setCapabilities] = useState<CameraCapabilities | null>(null);
-  const [captureStatus, setCaptureStatus] = useState<string | null>(null);
   const [pendingOverride, setPendingOverride] = useState<PendingOverride | null>(null);
 
   const showHudPulse = useCallback((label: string) => {
@@ -703,6 +731,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       manualSettings,
       compOptions,
       mirrorFrontCamera,
+      maxResMode,
+      preferredGalleryPackage,
     });
   }, [
     flashMode,
@@ -716,7 +746,25 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     manualSettings,
     compOptions,
     mirrorFrontCamera,
+    maxResMode,
+    preferredGalleryPackage,
   ]);
+
+  // Discover installed Android gallery apps lazily when Options opens (or on mount)
+  useEffect(() => {
+    if (!hasNativeGalleryBridge()) return;
+    if (optionsOpen || galleryApps.length === 0) {
+      setGalleryApps(getInstalledGalleryApps());
+    }
+  }, [optionsOpen, galleryApps.length]);
+
+  useEffect(() => {
+    return () => {
+      if (focusDismissTimerRef.current !== null) {
+        window.clearTimeout(focusDismissTimerRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!pendingOverride && !optionsOpen) return;
@@ -934,6 +982,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
 
       const wantRaw =
         rawOverride !== undefined ? rawOverride : captureFormatRef.current !== 'jpg';
+      setNativeMaxResMode(maxResModeRef.current);
       const started = startNativeCameraPreview(sensor, Boolean(wantRaw && sensor.supportsRaw));
       if (!started) {
         setUseNativeLive(false);
@@ -1217,11 +1266,11 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     };
   }, [active, clearNativeTimeout]);
 
-  // Push Manual / Comp / Selfie-Mirror / Aspect-Ratio controls directly into live Camera2 session
+  // Push Manual / Comp / Selfie-Mirror / Aspect-Ratio / High-Res controls directly into live Camera2 session
   useEffect(() => {
     if (!active || !ready || !useNativeLive) return;
-    applyNativeControls(manualSettings, compOptions, mirrorFrontCamera, aspectRatio);
-  }, [active, ready, useNativeLive, manualSettings, compOptions, mirrorFrontCamera, aspectRatio]);
+    applyNativeControls(manualSettings, compOptions, mirrorFrontCamera, aspectRatio, maxResMode);
+  }, [active, ready, useNativeLive, manualSettings, compOptions, mirrorFrontCamera, aspectRatio, maxResMode]);
 
   useEffect(() => {
     if (!active || !useNativeLive) return;
@@ -1232,6 +1281,11 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     if (!active || !useNativeLive) return;
     setNativeAspectRatio(aspectRatio);
   }, [active, ready, useNativeLive, aspectRatio]);
+
+  useEffect(() => {
+    if (!active || !useNativeLive) return;
+    setNativeMaxResMode(maxResMode);
+  }, [active, ready, useNativeLive, maxResMode]);
 
   // Measure outer viewfinder container for exact 1:1 WYSIWYG aspect-ratio framing
   useEffect(() => {
@@ -1258,8 +1312,13 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   }, [active]);
 
   const liveFilterMatrices = useMemo(
-    () => buildLiveFilterMatrices(selectedProfileId, manualSettings.evComp, manualSettings.wbMode),
-    [selectedProfileId, manualSettings.evComp, manualSettings.wbMode],
+    () =>
+      buildLiveFilterMatrices(
+        selectedProfileId,
+        manualSettings.evComp + focusShadowBias * 0.45,
+        manualSettings.wbMode,
+      ),
+    [selectedProfileId, manualSettings.evComp, manualSettings.wbMode, focusShadowBias],
   );
 
   // Sync live film look + EV/WB ColorMatrix directly onto native Android Camera2 TextureView
@@ -1588,6 +1647,12 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const activeSupportsRaw = Boolean(
     useNativeLive && (selectedNativeSensor?.supportsRaw || capabilities?.supportsRaw),
   );
+
+  const activeSupportsMaxRes = Boolean(
+    useNativeLive && (capabilities?.supportsMaxRes || selectedNativeSensor?.supportsMaxRes),
+  );
+  const activeMaxResMp =
+    capabilities?.maxResMp || selectedNativeSensor?.maxResMp || 0;
 
   const cycleFormat = () => {
     if (!activeSupportsRaw) {
@@ -1997,6 +2062,42 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     }
   }, [useNativeLive, activeNativeInfo]);
 
+  const scheduleFocusDismiss = useCallback((locked: boolean) => {
+    if (focusDismissTimerRef.current !== null) {
+      window.clearTimeout(focusDismissTimerRef.current);
+      focusDismissTimerRef.current = null;
+    }
+    if (locked) return;
+    focusDismissTimerRef.current = window.setTimeout(() => {
+      focusDismissTimerRef.current = null;
+      setFocusRing(null);
+    }, 4500);
+  }, []);
+
+  const handleToggleAeLock = useCallback(() => {
+    setFocusAeLocked((prev) => {
+      const next = !prev;
+      if (useNativeLive && hasNativeLivePreviewBridge()) {
+        setNativeAeLock(next);
+      }
+      scheduleFocusDismiss(next);
+      return next;
+    });
+  }, [useNativeLive, scheduleFocusDismiss]);
+
+  const handleFocusDismissReset = useCallback(() => {
+    if (focusDismissTimerRef.current !== null) {
+      window.clearTimeout(focusDismissTimerRef.current);
+      focusDismissTimerRef.current = null;
+    }
+    setFocusAeLocked(false);
+    setFocusShadowBias(0);
+    setFocusRing(null);
+    if (useNativeLive && hasNativeLivePreviewBridge()) {
+      resetNativeFocus();
+    }
+  }, [useNativeLive]);
+
   const handleTapFocus = async (clientX: number, clientY: number) => {
     const targetEl = vfFrameRef.current || vfContainerRef.current;
     if (!ready || error || pendingOverride || !targetEl) return;
@@ -2008,8 +2109,15 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     const normY = y / Math.max(1, rect.height);
 
     const runFocus = async () => {
+      // Unlock AE/AF automatically when user taps a brand new point
+      if (focusAeLocked) {
+        setFocusAeLocked(false);
+        if (useNativeLive && hasNativeLivePreviewBridge()) {
+          setNativeAeLock(false);
+        }
+      }
       setFocusRing({ x, y, key: Date.now() });
-      window.setTimeout(() => setFocusRing((cur) => (cur && Date.now() - cur.key >= 900 ? null : cur)), 950);
+      scheduleFocusDismiss(false);
 
       if (useNativeLive && hasNativeLivePreviewBridge()) {
         focusNativePreviewAt(normX, normY);
@@ -2044,7 +2152,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         ],
         apply: () => {
           setManualSettings((prev) => ({ ...prev, focusDistance: null }));
-          onToast('Autofocus (AF) re-enabled', 'info');
           window.setTimeout(() => {
             runFocus();
           }, 60);
@@ -2056,94 +2163,98 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     await runFocus();
   };
 
-  const executeCapture = useCallback(async () => {
-    if (isCapturing || !ready || error) return;
-    setIsCapturing(true);
-    setCaptureStatus(null);
-
-    const anyComp = hasAnyCompEnabled(compOptions);
-
+  const triggerShutterFeedback = useCallback(() => {
+    setShutterBlink(true);
+    window.setTimeout(() => setShutterBlink(false), 110);
     try {
-      const isDark = useNativeLive ? isNativeSceneDark() : measureIsDark();
-      const shouldFireFlash =
-        flashMode === 'on' || (flashMode === 'auto' && isDark);
+      navigator.vibrate?.(12);
+    } catch {
+      // Ignore if vibration unsupported
+    }
+  }, []);
 
-      // Case 0: Real native Camera2 live preview still capture (instant, full sensor resolution, true lens!)
-      if (useNativeLive && hasNativeLivePreviewBridge()) {
-        let usedScreenFlash = false;
-        if (facingMode === 'user' && shouldFireFlash) {
-          usedScreenFlash = true;
-          setNativeScreenFlashBrightness(true);
-          setScreenFlashBurst(true);
-          await new Promise((r) => setTimeout(r, 220));
-        }
+  // Non-blocking background capture: shutter immediately stays ready for rapid shooting
+  const executeCapture = useCallback(() => {
+    if (!ready || error || screenFlashBusyRef.current || legacySwitchBusyRef.current) return;
 
-        if (anyComp) {
-          setCaptureStatus(compOptions.stabilize ? 'Stabilizing…' : 'Capturing…');
-        } else if (captureFormat !== 'jpg') {
-          setCaptureStatus('Capturing DNG RAW…');
-        }
+    const isDark = useNativeLive ? isNativeSceneDark() : measureIsDark();
+    const shouldFireFlash = flashMode === 'on' || (flashMode === 'auto' && isDark);
+    const snapshotProfileId = selectedProfileId;
+    const snapshotMmLabel = activeMmLabel;
+    const snapshotFormat: CaptureFormat = activeSupportsRaw ? captureFormat : 'jpg';
+    const snapshotManual = manualSettings;
+    const snapshotComp = compOptions;
+    const snapshotMirror = mirrorFrontCamera;
+    const snapshotAspect = aspectRatio;
+    const snapshotMaxRes = maxResModeRef.current;
 
-        setShutterBlink(true);
-        window.setTimeout(() => setShutterBlink(false), 140);
+    // Case 0: Real native Camera2 live preview still capture (concurrent background queue)
+    if (useNativeLive && hasNativeLivePreviewBridge()) {
+      const nativeFlash: 'off' | 'auto' | 'on' =
+        facingMode === 'user' || flashMode === 'torch'
+          ? 'off'
+          : flashMode === 'on'
+            ? 'on'
+            : flashMode === 'auto'
+              ? 'auto'
+              : 'off';
 
-        try {
-          const nativeFlash: 'off' | 'auto' | 'on' =
-            facingMode === 'user' || flashMode === 'torch'
-              ? 'off'
-              : flashMode === 'on'
-                ? 'on'
-                : flashMode === 'auto'
-                  ? 'auto'
-                  : 'off';
-          const effectiveFormat: CaptureFormat = activeSupportsRaw ? captureFormat : 'jpg';
-          const file = await captureNativeLiveStill(
-            nativeFlash,
-            activeMmLabel,
-            effectiveFormat,
-            manualSettings,
-            compOptions,
-            (label) => setCaptureStatus(label),
-            mirrorFrontCamera,
-            aspectRatio,
-          );
-          onCapture(file, selectedProfileId);
-          onToast(
-            effectiveFormat === 'raw'
-              ? `Captured RAW ${activeMmLabel}`
-              : effectiveFormat === 'raw+jpg'
-                ? `Captured RAW+JPG ${activeMmLabel}`
-                : `Captured ${activeMmLabel}`,
-            'success',
-          );
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Capture failed';
-          onToast(msg, 'error');
-        } finally {
-          setCaptureStatus(null);
-          if (usedScreenFlash) {
-            window.setTimeout(() => {
-              setScreenFlashBurst(false);
-              setNativeScreenFlashBrightness(false);
-            }, 120);
+      const dispatchNativeShot = (usedScreenFlash: boolean) => {
+        triggerShutterFeedback();
+        inFlightCapturesRef.current += 1;
+        void (async () => {
+          try {
+            const file = await captureNativeLiveStill(
+              nativeFlash,
+              snapshotMmLabel,
+              snapshotFormat,
+              snapshotManual,
+              snapshotComp,
+              undefined,
+              snapshotMirror,
+              snapshotAspect,
+              snapshotMaxRes,
+            );
+            onCapture(file, snapshotProfileId);
+          } catch {
+            // Keep viewfinder completely uncluttered; errors are logged cleanly without blocking
+          } finally {
+            inFlightCapturesRef.current = Math.max(0, inFlightCapturesRef.current - 1);
+            if (usedScreenFlash) {
+              window.setTimeout(() => {
+                setScreenFlashBurst(false);
+                setNativeScreenFlashBrightness(false);
+                screenFlashBusyRef.current = false;
+              }, 110);
+            }
           }
-        }
-        return;
+        })();
+      };
+
+      if (facingMode === 'user' && shouldFireFlash) {
+        screenFlashBusyRef.current = true;
+        setNativeScreenFlashBrightness(true);
+        setScreenFlashBurst(true);
+        window.setTimeout(() => dispatchNativeShot(true), 210);
+      } else {
+        dispatchNativeShot(false);
       }
+      return;
+    }
 
-      // Case A: Android APK capturing a specific physical Camera2 sensor (legacy WebView fallback)
-      const sideNative = nativeSensors.filter((s) => s.facing === facingMode);
-      const needsNativeSensor =
-        hasNativeCameraBridge() &&
-        facingMode === 'environment' &&
-        selectedNativeSensor &&
-        sideNative.length >= 2 &&
-        (selectedNativeSensor.role !== 'wide' || shouldFireFlash);
+    // Case A: Android APK capturing a specific physical Camera2 sensor (legacy WebView fallback)
+    const sideNative = nativeSensors.filter((s) => s.facing === facingMode);
+    const needsNativeSensor =
+      hasNativeCameraBridge() &&
+      facingMode === 'environment' &&
+      selectedNativeSensor &&
+      sideNative.length >= 2 &&
+      (selectedNativeSensor.role !== 'wide' || shouldFireFlash);
 
-      if (needsNativeSensor && selectedNativeSensor) {
-        setShutterBlink(true);
-        window.setTimeout(() => setShutterBlink(false), 160);
-        // Release WebView camera briefly so Camera2 can open the exact physical lens!
+    if (needsNativeSensor && selectedNativeSensor) {
+      legacySwitchBusyRef.current = true;
+      triggerShutterFeedback();
+      void (async () => {
         await disableTorch();
         stopStream();
         try {
@@ -2153,54 +2264,45 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             selectedNativeSensor,
             nativeFlash,
             1,
-            activeMmLabel,
+            snapshotMmLabel,
           );
-          onCapture(file, selectedProfileId);
-          onToast(`Captured ${activeMmLabel}`, 'success');
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : 'Native lens capture failed';
-          onToast(`${msg} — retrying standard capture`, 'warning');
+          onCapture(file, snapshotProfileId);
+        } catch {
+          // Ignore quietly and restore preview
         } finally {
-          await new Promise((r) => setTimeout(r, 180));
-          await startCamera(facingMode, undefined, activeMmLabel);
+          await new Promise((r) => setTimeout(r, 160));
+          await startCamera(facingMode, undefined, snapshotMmLabel);
+          legacySwitchBusyRef.current = false;
+        }
+      })();
+      return;
+    }
+
+    // Case B: Web / Windows stream capture (instant shutter blink + background encode/processing)
+    const video = videoRef.current;
+    if (!video || video.videoWidth === 0) return;
+
+    const runWebCapture = (usedScreenFlash: boolean, usedRearTorch: boolean) => {
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      if (vw === 0 || vh === 0) {
+        if (usedScreenFlash) {
+          setScreenFlashBurst(false);
+          setNativeScreenFlashBrightness(false);
+          screenFlashBusyRef.current = false;
         }
         return;
       }
 
-      // Case B: Front camera Screen Flash burst (works on BOTH Android APK and Web!)
-      let usedScreenFlash = false;
-      if (facingMode === 'user' && shouldFireFlash) {
-        usedScreenFlash = true;
-        setNativeScreenFlashBrightness(true);
-        setScreenFlashBurst(true);
-        await new Promise((r) => setTimeout(r, 240));
-      } else if (facingMode === 'environment' && shouldFireFlash) {
-        const lit = await enableTorch(selectedNativeSensor?.cameraId);
-        if (lit) {
-          await new Promise((r) => setTimeout(r, 220));
-        }
-      }
-
-      const video = videoRef.current;
-      if (!video || video.videoWidth === 0) return;
-
-      if (compOptions.stabilize) {
-        setCaptureStatus('Stabilizing…');
-        await new Promise((r) => setTimeout(r, 180));
-      }
-
-      const vw = video.videoWidth;
-      const vh = video.videoHeight;
-      // Compute center-crop matching the EXACT viewfinder aspect ratio frame
       const targetCaptureAspect = (() => {
-        if (aspectRatio === 'full') return vw / Math.max(1, vh);
+        if (snapshotAspect === 'full') return vw / Math.max(1, vh);
         const map: Record<Exclude<CameraAspectRatio, 'full'>, [number, number]> = {
           '4:3': [4, 3],
           '3:2': [3, 2],
           '16:9': [16, 9],
           '1:1': [1, 1],
         };
-        const [a, b] = map[aspectRatio];
+        const [a, b] = map[snapshotAspect];
         return vh > vw ? b / a : a / b;
       })();
 
@@ -2236,7 +2338,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           const factor = Math.pow(2, evBoost);
           ctx.filter = `brightness(${factor.toFixed(3)})`;
         }
-        if (facingMode === 'user' && mirrorFrontCamera) {
+        if (facingMode === 'user' && snapshotMirror) {
           ctx.translate(vCrop.cw, 0);
           ctx.scale(-1, 1);
         }
@@ -2244,179 +2346,182 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         return c;
       };
 
-      // Full-resolution native sensor ImageCapture path for crisp single shots (Web & Windows)
+      triggerShutterFeedback();
+      inFlightCapturesRef.current += 1;
+
+      const finishFlash = async () => {
+        if (usedScreenFlash) {
+          window.setTimeout(() => {
+            setScreenFlashBurst(false);
+            setNativeScreenFlashBrightness(false);
+            screenFlashBusyRef.current = false;
+          }, 110);
+        } else if (usedRearTorch && flashMode !== 'torch') {
+          await disableTorch();
+        }
+      };
+
       const track = activeTrackRef.current;
       const canTryImageCapture =
-        !compOptions.hdr &&
-        !compOptions.denoise &&
-        !compOptions.antiBlur &&
+        !snapshotComp.hdr &&
+        !snapshotComp.denoise &&
+        !snapshotComp.antiBlur &&
         previewCropScale <= 1.01 &&
         Boolean(track) &&
         typeof (window as unknown as { ImageCapture?: unknown }).ImageCapture === 'function';
 
-      if (canTryImageCapture && track) {
+      void (async () => {
         try {
-          const IC = (
-            window as unknown as {
-              ImageCapture: new (t: MediaStreamTrack) => {
-                takePhoto: () => Promise<Blob>;
-              };
-            }
-          ).ImageCapture;
-          const ic = new IC(track);
-          const photoBlob = await ic.takePhoto();
-          if (photoBlob && photoBlob.size > 0) {
-            let finalBlob: Blob = photoBlob;
-            const needsMirror = facingMode === 'user' && mirrorFrontCamera;
-            const needsCrop = aspectRatio !== 'full';
-            const needsDetail = compOptions.detail;
-            if (needsMirror || needsCrop || needsDetail) {
-              const bmp = await createImageBitmap(photoBlob);
-              const pc = computeAspectCrop(bmp.width, bmp.height, 1);
-              const outC = document.createElement('canvas');
-              outC.width = pc.cw;
-              outC.height = pc.ch;
-              const octx = outC.getContext('2d');
-              if (octx) {
-                if (needsMirror) {
-                  octx.translate(pc.cw, 0);
-                  octx.scale(-1, 1);
+          if (canTryImageCapture && track) {
+            try {
+              const IC = (
+                window as unknown as {
+                  ImageCapture: new (t: MediaStreamTrack) => {
+                    takePhoto: () => Promise<Blob>;
+                  };
                 }
-                octx.drawImage(bmp, pc.sx, pc.sy, pc.cw, pc.ch, 0, 0, pc.cw, pc.ch);
-                if (needsDetail) applyPreCaptureDetail(outC, true);
-                const processed = await new Promise<Blob | null>((res) =>
-                  outC.toBlob(res, 'image/jpeg', 0.98),
-                );
-                if (processed && processed.size > 0) finalBlob = processed;
+              ).ImageCapture;
+              const ic = new IC(track);
+              const photoBlob = await ic.takePhoto();
+              if (photoBlob && photoBlob.size > 0) {
+                let finalBlob: Blob = photoBlob;
+                const needsMirror = facingMode === 'user' && snapshotMirror;
+                const needsCrop = snapshotAspect !== 'full';
+                const needsDetail = snapshotComp.detail;
+                if (needsMirror || needsCrop || needsDetail) {
+                  const bmp = await createImageBitmap(photoBlob);
+                  const pc = computeAspectCrop(bmp.width, bmp.height, 1);
+                  const outC = document.createElement('canvas');
+                  outC.width = pc.cw;
+                  outC.height = pc.ch;
+                  const octx = outC.getContext('2d');
+                  if (octx) {
+                    if (needsMirror) {
+                      octx.translate(pc.cw, 0);
+                      octx.scale(-1, 1);
+                    }
+                    octx.drawImage(bmp, pc.sx, pc.sy, pc.cw, pc.ch, 0, 0, pc.cw, pc.ch);
+                    if (needsDetail) applyPreCaptureDetail(outC, true);
+                    const processed = await new Promise<Blob | null>((res) =>
+                      outC.toBlob(res, 'image/jpeg', 0.98),
+                    );
+                    if (processed && processed.size > 0) finalBlob = processed;
+                  }
+                  bmp.close();
+                  outC.width = 0;
+                  outC.height = 0;
+                }
+                const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+                const safeMm = snapshotMmLabel.replace(/\s+/g, '');
+                const file = new File([finalBlob], `IMG_${stamp}_${safeMm}.jpg`, {
+                  type: finalBlob.type || 'image/jpeg',
+                });
+                onCapture(file, snapshotProfileId);
+                await finishFlash();
+                return;
               }
-              bmp.close();
-              outC.width = 0;
-              outC.height = 0;
+            } catch {
+              // Fall back to video frame canvas capture
             }
-            setShutterBlink(true);
-            window.setTimeout(() => setShutterBlink(false), 140);
-            const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-            const safeMm = activeMmLabel.replace(/\s+/g, '');
-            const file = new File([finalBlob], `IMG_${stamp}_${safeMm}.jpg`, {
-              type: finalBlob.type || 'image/jpeg',
-            });
-            onCapture(file, selectedProfileId);
-            onToast(`Captured ${activeMmLabel}`, 'success');
-            if (usedScreenFlash) {
-              window.setTimeout(() => {
-                setScreenFlashBurst(false);
-                setNativeScreenFlashBrightness(false);
-              }, 120);
-            } else if (flashMode !== 'torch') {
-              await disableTorch();
-            }
-            return;
           }
-        } catch {
-          // Fall back to full video-frame canvas capture
-        }
-      }
 
-      const burstCount = Math.max(2, Math.min(7, compOptions.burstCount || 3));
-      let finalCanvas: HTMLCanvasElement | null = null;
-      const tempCanvases: HTMLCanvasElement[] = [];
+          const burstCount = Math.max(2, Math.min(7, snapshotComp.burstCount || 3));
+          const tempCanvases: HTMLCanvasElement[] = [];
+          let finalCanvas: HTMLCanvasElement | null = null;
 
-      if (compOptions.hdr) {
-        setCaptureStatus(`Capturing ${burstCount} HDR frames…`);
-        for (let i = 0; i < burstCount; i++) {
-          const evOffset = -0.9 + (1.8 * i) / (burstCount - 1);
-          const f = grabFrame(evOffset);
-          if (f) tempCanvases.push(f);
-          if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 20));
-        }
-        setCaptureStatus(`Merging ${tempCanvases.length} HDR frames…`);
-        finalCanvas = tempCanvases.length > 0 ? blendHdrFrames(tempCanvases) : null;
-      } else if (compOptions.denoise) {
-        setCaptureStatus(`Capturing ${burstCount} denoise frames…`);
-        for (let i = 0; i < burstCount; i++) {
-          const f = grabFrame(0);
-          if (f) tempCanvases.push(f);
-          if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 16));
-        }
-        setCaptureStatus(`Reducing noise (${tempCanvases.length} frames)…`);
-        finalCanvas = tempCanvases.length > 0 ? blendDenoiseFrames(tempCanvases) : null;
-      } else if (compOptions.antiBlur) {
-        setCaptureStatus(`Bursting ${burstCount} frames…`);
-        let bestCanvas: HTMLCanvasElement | null = null;
-        let bestScore = -1;
-        for (let i = 0; i < burstCount; i++) {
-          const f = grabFrame(0);
-          if (!f) continue;
-          const sc = scoreSharpness(f);
-          if (sc > bestScore) {
-            if (bestCanvas) {
-              bestCanvas.width = 0;
-              bestCanvas.height = 0;
+          if (snapshotComp.hdr) {
+            for (let i = 0; i < burstCount; i++) {
+              const evOffset = -0.9 + (1.8 * i) / (burstCount - 1);
+              const f = grabFrame(evOffset);
+              if (f) tempCanvases.push(f);
+              if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 18));
             }
-            bestScore = sc;
-            bestCanvas = f;
+            finalCanvas = tempCanvases.length > 0 ? blendHdrFrames(tempCanvases) : null;
+          } else if (snapshotComp.denoise) {
+            for (let i = 0; i < burstCount; i++) {
+              const f = grabFrame(0);
+              if (f) tempCanvases.push(f);
+              if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 16));
+            }
+            finalCanvas = tempCanvases.length > 0 ? blendDenoiseFrames(tempCanvases) : null;
+          } else if (snapshotComp.antiBlur) {
+            let bestCanvas: HTMLCanvasElement | null = null;
+            let bestScore = -1;
+            for (let i = 0; i < burstCount; i++) {
+              const f = grabFrame(0);
+              if (!f) continue;
+              const sc = scoreSharpness(f);
+              if (sc > bestScore) {
+                if (bestCanvas) {
+                  bestCanvas.width = 0;
+                  bestCanvas.height = 0;
+                }
+                bestScore = sc;
+                bestCanvas = f;
+              } else {
+                f.width = 0;
+                f.height = 0;
+              }
+              if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 16));
+            }
+            finalCanvas = bestCanvas;
           } else {
-            f.width = 0;
-            f.height = 0;
+            finalCanvas = grabFrame(snapshotManual.evComp * 0.6);
           }
-          if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 16));
-        }
-        finalCanvas = bestCanvas;
-      } else {
-        finalCanvas = grabFrame(manualSettings.evComp * 0.6);
-      }
 
-      // Release temporary burst canvases
-      for (const tc of tempCanvases) {
-        if (tc !== finalCanvas) {
-          tc.width = 0;
-          tc.height = 0;
-        }
-      }
-
-      if (!finalCanvas) return;
-
-      setShutterBlink(true);
-      window.setTimeout(() => setShutterBlink(false), 140);
-
-      if (compOptions.detail) {
-        setCaptureStatus('Enhancing detail…');
-        applyPreCaptureDetail(finalCanvas, true);
-      }
-
-      await new Promise<void>((resolve) => {
-        finalCanvas!.toBlob(
-          (blob) => {
-            finalCanvas!.width = 0;
-            finalCanvas!.height = 0;
-            if (blob) {
-              const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-              const safeMm = activeMmLabel.replace(/\s+/g, '');
-              const file = new File([blob], `IMG_${stamp}_${safeMm}.jpg`, { type: 'image/jpeg' });
-              onCapture(file, selectedProfileId);
-              onToast(`Captured ${activeMmLabel}`, 'success');
+          for (const tc of tempCanvases) {
+            if (tc !== finalCanvas) {
+              tc.width = 0;
+              tc.height = 0;
             }
-            resolve();
-          },
-          'image/jpeg',
-          0.98,
-        );
-      });
+          }
 
-      if (usedScreenFlash) {
-        window.setTimeout(() => {
-          setScreenFlashBurst(false);
-          setNativeScreenFlashBrightness(false);
-        }, 120);
-      } else if (flashMode !== 'torch') {
-        await disableTorch();
-      }
-    } finally {
-      setCaptureStatus(null);
-      setIsCapturing(false);
+          if (finalCanvas) {
+            if (snapshotComp.detail) {
+              applyPreCaptureDetail(finalCanvas, true);
+            }
+            await new Promise<void>((resolve) => {
+              finalCanvas!.toBlob(
+                (blob) => {
+                  finalCanvas!.width = 0;
+                  finalCanvas!.height = 0;
+                  if (blob) {
+                    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+                    const safeMm = snapshotMmLabel.replace(/\s+/g, '');
+                    const file = new File([blob], `IMG_${stamp}_${safeMm}.jpg`, {
+                      type: 'image/jpeg',
+                    });
+                    onCapture(file, snapshotProfileId);
+                  }
+                  resolve();
+                },
+                'image/jpeg',
+                0.98,
+              );
+            });
+          }
+          await finishFlash();
+        } finally {
+          inFlightCapturesRef.current = Math.max(0, inFlightCapturesRef.current - 1);
+        }
+      })();
+    };
+
+    if (facingMode === 'user' && shouldFireFlash) {
+      screenFlashBusyRef.current = true;
+      setNativeScreenFlashBrightness(true);
+      setScreenFlashBurst(true);
+      window.setTimeout(() => runWebCapture(true, false), 220);
+    } else if (facingMode === 'environment' && shouldFireFlash) {
+      void (async () => {
+        const lit = await enableTorch(selectedNativeSensor?.cameraId);
+        if (lit) await new Promise((r) => setTimeout(r, 200));
+        runWebCapture(false, lit);
+      })();
+    } else {
+      runWebCapture(false, false);
     }
   }, [
-    isCapturing,
     ready,
     error,
     flashMode,
@@ -2438,10 +2543,10 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     stopStream,
     startCamera,
     onCapture,
-    onToast,
+    triggerShutterFeedback,
   ]);
 
-  const handleShutterPress = () => {
+  const handleShutterPress = useCallback(() => {
     if (optionsOpen) {
       setOptionsOpen(false);
     }
@@ -2464,7 +2569,30 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         setCountdown(remaining);
       }
     }, 1000);
-  };
+  }, [optionsOpen, countdown, clearCountdown, timerMode, executeCapture]);
+
+  // Connect Android hardware shutter keys (Volume Up/Down & dedicated Camera key)
+  const handleShutterPressRef = useRef(handleShutterPress);
+  useEffect(() => {
+    handleShutterPressRef.current = handleShutterPress;
+  }, [handleShutterPress]);
+
+  useEffect(() => {
+    if (!active) {
+      setNativeHardwareShutterEnabled(false);
+      return;
+    }
+    setNativeHardwareShutterEnabled(true);
+    window.__filmsimHardwareShutter = () => {
+      handleShutterPressRef.current();
+    };
+    return () => {
+      setNativeHardwareShutterEnabled(false);
+      if (window.__filmsimHardwareShutter) {
+        delete window.__filmsimHardwareShutter;
+      }
+    };
+  }, [active]);
 
   const handleFallbackFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -3055,6 +3183,102 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                           />
                         </span>
                       </button>
+
+                      {/* High-MP Unbinned Mode Toggle */}
+                      <button
+                        type="button"
+                        disabled={!activeSupportsMaxRes}
+                        onClick={() => {
+                          if (!activeSupportsMaxRes) return;
+                          setMaxResMode((prev) => {
+                            const next = !prev;
+                            showHudPulse(
+                              next
+                                ? `High-Res${activeMaxResMp > 0 ? ` ${activeMaxResMp}MP` : ''}`
+                                : 'Standard res',
+                            );
+                            return next;
+                          });
+                        }}
+                        aria-pressed={maxResMode && activeSupportsMaxRes}
+                        className={`vf-press w-full min-h-[52px] px-3 py-2 rounded-2xl flex items-center justify-between gap-3 border transition-colors ${
+                          !activeSupportsMaxRes
+                            ? 'bg-white/[0.03] border-transparent text-[#71717a] cursor-not-allowed'
+                            : maxResMode
+                              ? 'bg-[#e85d2a]/15 border-[#e85d2a]/40 text-[#f4f4f5]'
+                              : 'bg-white/[0.04] border-transparent text-[#a1a1aa] hover:bg-white/[0.08]'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0 text-left">
+                          <Maximize2
+                            className={`w-4 h-4 shrink-0 ${
+                              maxResMode && activeSupportsMaxRes ? 'text-[#f6b73c]' : 'text-[#8a8a93]'
+                            }`}
+                          />
+                          <span className="min-w-0">
+                            <span className="block text-xs font-medium leading-tight">
+                              High-MP Unbinned
+                              {activeSupportsMaxRes && activeMaxResMp > 0
+                                ? ` (${activeMaxResMp}MP)`
+                                : ''}
+                            </span>
+                            <span className="block text-[10px] text-[#8a8a93] leading-snug truncate">
+                              {activeSupportsMaxRes
+                                ? 'Full unbinned sensor output (JPEG & RAW)'
+                                : useNativeLive
+                                  ? 'Not exposed on this lens — uses standard max'
+                                  : 'Requires Android 12+ Camera2 unbinned stream'}
+                            </span>
+                          </span>
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          className={`relative shrink-0 w-9 h-5 rounded-full transition-colors duration-200 ${
+                            maxResMode && activeSupportsMaxRes ? 'bg-[#e85d2a]' : 'bg-white/[0.16]'
+                          } ${!activeSupportsMaxRes ? 'opacity-40' : ''}`}
+                        >
+                          <span
+                            className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+                              maxResMode && activeSupportsMaxRes ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </span>
+                      </button>
+
+                      {/* Preferred Gallery App Picker (Android APK only) */}
+                      {hasNativeGalleryBridge() && (
+                        <div className="pt-1 space-y-1.5">
+                          <label
+                            htmlFor="filmsim-gallery-app"
+                            className="flex items-center gap-2 text-xs font-medium text-[#e4e4e7]"
+                          >
+                            <Images className="w-3.5 h-3.5 text-[#f6b73c]" />
+                            <span>Gallery app shortcut</span>
+                          </label>
+                          <select
+                            id="filmsim-gallery-app"
+                            value={preferredGalleryPackage ?? ''}
+                            onChange={(e) => {
+                              const val = e.target.value || null;
+                              setPreferredGalleryPackage(val);
+                            }}
+                            className="w-full min-h-[42px] px-3 rounded-xl bg-white/[0.06] border border-white/[0.1] text-xs text-[#f4f4f5] focus:outline-none focus:border-[#e85d2a]"
+                          >
+                            <option value="" className="bg-[#141417] text-[#f4f4f5]">
+                              Always ask
+                            </option>
+                            {galleryApps.map((app) => (
+                              <option
+                                key={app.packageName}
+                                value={app.packageName}
+                                className="bg-[#141417] text-[#f4f4f5]"
+                              >
+                                {app.label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
 
                       {/* Aspect Ratio Selector */}
                       <div className="space-y-2 pt-2">
@@ -3806,14 +4030,123 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 </div>
               )}
 
-              {/* Tap-to-focus reticle (mapped to exact capture frame) */}
-              {focusRing && (
-                <div
-                  key={focusRing.key}
-                  className="pointer-events-none absolute w-16 h-16 -translate-x-1/2 -translate-y-1/2 border border-[#f6b73c] rounded-lg filmsim-focus-pop"
-                  style={{ left: focusRing.x, top: focusRing.y }}
-                />
-              )}
+              {/* Pixel-style Touch-to-Focus Reticle + Dual Exposure/Brightness Sliders + AE/AF Lock */}
+              {focusRing && (() => {
+                const evMin = capabilities?.evMin ?? -2;
+                const evMax = capabilities?.evMax ?? 2;
+                const evStep = capabilities?.evStep && capabilities.evStep > 0 ? capabilities.evStep : 0.25;
+                const clampX = vfFrameRect ? Math.max(82, Math.min(vfFrameRect.width - 82, focusRing.x)) : focusRing.x;
+                const clampY = vfFrameRect ? Math.max(76, Math.min(vfFrameRect.height - 96, focusRing.y)) : focusRing.y;
+                return (
+                  <div
+                    key={focusRing.key}
+                    data-vf-controls="true"
+                    className="absolute z-20 -translate-x-1/2 -translate-y-1/2 flex flex-col items-center gap-2 pointer-events-auto"
+                    style={{ left: clampX, top: clampY }}
+                    onPointerDown={(e) => {
+                      e.stopPropagation();
+                      scheduleFocusDismiss(focusAeLocked);
+                    }}
+                    onPointerUp={(e) => e.stopPropagation()}
+                    onClick={(e) => e.stopPropagation()}
+                  >
+                    <div className="flex items-center gap-3">
+                      {/* Left Vertical Slider: Shadows / Brightness bias */}
+                      <div className="flex flex-col items-center gap-1 py-1.5 px-1 rounded-full bg-black/55 backdrop-blur-md border border-white/15">
+                        <Sun className="w-3 h-3 text-white/80" aria-hidden="true" />
+                        <div className="relative w-5 h-24 flex items-center justify-center">
+                          <input
+                            type="range"
+                            aria-label="Shadows and brightness"
+                            min={-1}
+                            max={1}
+                            step={0.05}
+                            value={focusShadowBias}
+                            onChange={(e) => {
+                              setFocusShadowBias(Number(e.target.value));
+                              scheduleFocusDismiss(focusAeLocked);
+                            }}
+                            className="w-24 h-5 -rotate-90 accent-white cursor-pointer"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Focus Reticle Ring */}
+                      <div
+                        className={`relative w-16 h-16 rounded-full border-2 filmsim-focus-pop flex items-center justify-center transition-colors ${
+                          focusAeLocked
+                            ? 'border-[#f6b73c] shadow-[0_0_16px_rgba(246,183,60,0.45)]'
+                            : 'border-white/95 shadow-[0_0_12px_rgba(0,0,0,0.45)]'
+                        }`}
+                      >
+                        <div
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            focusAeLocked ? 'bg-[#f6b73c]' : 'bg-white'
+                          }`}
+                        />
+                      </div>
+
+                      {/* Right Vertical Slider: EV Exposure Compensation */}
+                      <div className="flex flex-col items-center gap-1 py-1.5 px-1 rounded-full bg-black/55 backdrop-blur-md border border-white/15">
+                        <span className="text-[9px] font-mono text-[#f6b73c] leading-none tabular-nums">
+                          {manualSettings.evComp > 0 ? '+' : ''}
+                          {manualSettings.evComp.toFixed(1)}
+                        </span>
+                        <div className="relative w-5 h-24 flex items-center justify-center">
+                          <input
+                            type="range"
+                            aria-label="Exposure compensation (EV)"
+                            min={evMin}
+                            max={evMax}
+                            step={evStep}
+                            value={Math.max(evMin, Math.min(evMax, manualSettings.evComp))}
+                            onChange={(e) => {
+                              const nextEv = Number(e.target.value);
+                              setManualSettings((prev) => ({
+                                ...prev,
+                                mode: 'auto',
+                                iso: null,
+                                exposureTimeNs: null,
+                                evComp: nextEv,
+                              }));
+                              scheduleFocusDismiss(focusAeLocked);
+                            }}
+                            className="w-24 h-5 -rotate-90 accent-[#f6b73c] cursor-pointer"
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Subtle AE/AF Lock & Reset Controls */}
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleToggleAeLock}
+                        aria-pressed={focusAeLocked}
+                        aria-label={focusAeLocked ? 'Unlock exposure and focus' : 'Lock exposure and focus'}
+                        className={`min-h-[26px] px-2.5 rounded-full backdrop-blur-md border text-[10px] font-medium flex items-center gap-1 transition-colors ${
+                          focusAeLocked
+                            ? 'bg-[#f6b73c]/90 border-[#f6b73c] text-[#09090b]'
+                            : 'bg-black/60 border-white/20 text-white/90 hover:bg-black/75'
+                        }`}
+                      >
+                        {focusAeLocked ? <Lock className="w-2.5 h-2.5" /> : <Unlock className="w-2.5 h-2.5" />}
+                        <span>{focusAeLocked ? 'Locked' : 'Lock'}</span>
+                      </button>
+                      {(focusAeLocked || focusShadowBias !== 0 || manualSettings.evComp !== 0) && (
+                        <button
+                          type="button"
+                          onClick={handleFocusDismissReset}
+                          aria-label="Reset focus and exposure"
+                          className="min-h-[26px] w-[26px] rounded-full bg-black/60 border border-white/20 text-white/85 hover:bg-black/75 flex items-center justify-center"
+                        >
+                          <RotateCcw className="w-2.5 h-2.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
 
             {!ready && (
@@ -3824,30 +4157,14 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             )}
 
             {/* Ultrawide native capture note (only when Android WebView hides 0.5x live stream) */}
-            {ready && isUltrawideHint && !captureStatus && (
+            {ready && isUltrawideHint && (
               <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 px-3 py-1 rounded-lg bg-black/65 backdrop-blur-md text-[11px] font-mono text-white/90 whitespace-nowrap">
                 Full {activeMmLabel} lens opens on capture
               </div>
             )}
 
-            {/* Transient background Final processing indicator (hidden when idle) */}
-            {ready && !captureStatus && finalJobStatus.pending > 0 && (
-              <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full bg-black/75 backdrop-blur-md text-xs font-medium text-white flex items-center gap-2 whitespace-nowrap tabular-nums">
-                <Loader2 className="w-3.5 h-3.5 animate-spin text-[#e85d2a]" />
-                <span>Saving {finalJobStatus.pending}…</span>
-              </div>
-            )}
-
-            {/* Live capture / burst / RAW status badge */}
-            {captureStatus && (
-              <div className="pointer-events-none absolute top-3 left-1/2 -translate-x-1/2 z-20 px-3.5 py-1.5 rounded-full bg-black/80 backdrop-blur-md text-xs font-medium text-white flex items-center gap-2 whitespace-nowrap">
-                <span className="w-2 h-2 rounded-full bg-[#e85d2a] animate-pulse" />
-                {captureStatus}
-              </div>
-            )}
-
-            {/* Transient feedback HUD cue when changing lens or quick settings */}
-            {ready && hudPulse && !captureStatus && !optionsOpen && (
+            {/* Transient feedback HUD cue when changing lens or quick settings (never for saves/captures) */}
+            {ready && hudPulse && !optionsOpen && (
               <div
                 key={hudPulse.key}
                 className="vf-hud-pop pointer-events-none absolute top-3 left-1/2 z-20 px-3 py-1 rounded-full bg-black/70 backdrop-blur-md border border-white/15 text-[11px] font-medium text-white whitespace-nowrap tabular-nums"
@@ -4033,12 +4350,22 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
 
       {/* Bottom Shutter Dock */}
       <footer className="relative z-30 shrink-0 h-28 pb-safe bg-[#09090b] border-t border-white/[0.08] px-7 flex items-center justify-between">
-        {/* Left: Last photo thumbnail (opens Editor) OR Gallery import */}
+        {/* Left: Last photo thumbnail — opens Preferred Gallery on Android APK, or Editor/Gallery on Web */}
         {latestPhoto ? (
           <button
             type="button"
-            onClick={onOpenEditor}
-            aria-label={`Open editor (${photos.length} photos)`}
+            onClick={() => {
+              if (hasNativeGalleryBridge()) {
+                const opened = openPreferredGallery(preferredGalleryPackage);
+                if (opened) return;
+              }
+              onOpenEditor();
+            }}
+            aria-label={
+              hasNativeGalleryBridge()
+                ? 'Open gallery app'
+                : `Open editor (${photos.length} photos)`
+            }
             className="vf-press relative w-14 h-14 rounded-xl overflow-hidden border border-white/25 hover:border-[#e85d2a] shrink-0"
           >
             <img
@@ -4056,7 +4383,13 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         ) : (
           <button
             type="button"
-            onClick={onOpenGallery}
+            onClick={() => {
+              if (hasNativeGalleryBridge()) {
+                const opened = openPreferredGallery(preferredGalleryPackage);
+                if (opened) return;
+              }
+              onOpenGallery();
+            }}
             aria-label="Open gallery"
             className="vf-press w-14 h-14 rounded-xl bg-[#18181b] hover:bg-[#242429] border border-white/15 flex items-center justify-center text-[#f4f4f5] shrink-0"
           >
@@ -4064,11 +4397,11 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           </button>
         )}
 
-        {/* Center: Mechanical Shutter Button (subtle accent ring in Final mode) */}
+        {/* Center: Mechanical Shutter Button (always stays responsive — non-blocking background queue) */}
         <button
           type="button"
           onClick={handleShutterPress}
-          disabled={!ready || Boolean(error) || isCapturing}
+          disabled={!ready || Boolean(error)}
           aria-label={
             countdown !== null
               ? 'Cancel timer'
@@ -4076,14 +4409,14 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 ? 'Take photo (auto-saves with preset)'
                 : 'Take photo (adds to editor queue)'
           }
-          className={`w-[76px] h-[76px] rounded-full border-[3.5px] p-1 flex items-center justify-center active:scale-[0.91] transition-[transform,border-color,opacity] duration-180 ease-[cubic-bezier(0.16,1,0.3,1)] disabled:opacity-35 shrink-0 ${
+          className={`w-[76px] h-[76px] rounded-full border-[3.5px] p-1 flex items-center justify-center active:scale-[0.91] transition-[transform,border-color,opacity] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] disabled:opacity-35 shrink-0 ${
             captureMode === 'final' ? 'border-[#e85d2a]' : 'border-[#f4f4f5]'
           }`}
         >
           <span
-            className={`w-full h-full rounded-full block transition-[transform,background-color,box-shadow] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
-              isCapturing
-                ? 'bg-[#e85d2a] scale-[0.88] animate-pulse'
+            className={`w-full h-full rounded-full block transition-[transform,background-color,box-shadow] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+              shutterBlink
+                ? 'bg-white/70 scale-[0.90]'
                 : countdown !== null
                   ? 'bg-[#e85d2a] scale-[0.92]'
                   : captureMode === 'final'

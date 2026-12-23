@@ -251,8 +251,11 @@ void main() {
   lin *= exp2(clamp(uAutoEv + uExposure, -4.0, 4.0));
   float peak = max(luma709(lin), max(lin.r, max(lin.g, lin.b)));
   float excess = max(peak - 0.85, 0.0);
-  float energy = excess / (0.18 + excess);
-  gl_FragColor = vec4(vec3(clamp(energy, 0.0, 1.0)), 1.0);
+  float haloEnergy = excess / (0.18 + excess);
+  float lum = luma709(lin);
+  float bloomMask = smoothstep(0.45, 0.92, max(lum, peak * 0.85));
+  vec3 bloomRgb = clamp(lin, 0.0, 2.0) * bloomMask * 0.65;
+  gl_FragColor = vec4(clamp(bloomRgb, 0.0, 1.0), clamp(haloEnergy, 0.0, 1.0));
 }
 `;
 
@@ -264,12 +267,12 @@ uniform vec2 uDirection;
 uniform vec2 uTexelSize;
 void main() {
   vec2 stepUv = uDirection * uTexelSize;
-  vec3 sum = texture2D(uTex, vUv).rgb * 0.22702703;
-  sum += texture2D(uTex, vUv + stepUv * 1.38461538).rgb * 0.31621622;
-  sum += texture2D(uTex, vUv - stepUv * 1.38461538).rgb * 0.31621622;
-  sum += texture2D(uTex, vUv + stepUv * 3.23076923).rgb * 0.07027027;
-  sum += texture2D(uTex, vUv - stepUv * 3.23076923).rgb * 0.07027027;
-  gl_FragColor = vec4(clamp(sum, 0.0, 1.0), 1.0);
+  vec4 sum = texture2D(uTex, vUv) * 0.22702703;
+  sum += texture2D(uTex, vUv + stepUv * 1.38461538) * 0.31621622;
+  sum += texture2D(uTex, vUv - stepUv * 1.38461538) * 0.31621622;
+  sum += texture2D(uTex, vUv + stepUv * 3.23076923) * 0.07027027;
+  sum += texture2D(uTex, vUv - stepUv * 3.23076923) * 0.07027027;
+  gl_FragColor = clamp(sum, 0.0, 1.0);
 }
 `;
 
@@ -335,6 +338,7 @@ uniform float uAtlasRows;
 uniform float uLutStrength;
 
 uniform float uHalation;
+uniform float uBloom;
 uniform float uGrain;
 uniform float uGrainScale;
 uniform float uVignette;
@@ -585,11 +589,19 @@ void main() {
 
   vec3 outLin = clamp(mix(neutralLin, film, clamp(uStrength, 0.0, 1.0)), 0.0, 16.0);
 
-  // 6. Physical Halation
-  if (uHalation > 0.001) {
-    float halo = texture2D(uHalationTex, vUv).r;
-    vec3 halationTint = vec3(1.0, 0.2, 0.098);
-    outLin += halationTint * halo * uHalation * 0.85;
+  // 6. Physical Halation + Highlight Bloom (Screen blend)
+  if (uHalation > 0.001 || uBloom > 0.001) {
+    vec4 glowSample = texture2D(uHalationTex, vUv);
+    if (uHalation > 0.001) {
+      vec3 halationTint = vec3(1.0, 0.2, 0.098);
+      outLin += halationTint * glowSample.a * uHalation * 0.85;
+    }
+    if (uBloom > 0.001) {
+      vec3 bRgb = clamp(glowSample.rgb * uBloom * 0.95, 0.0, 1.0);
+      vec3 base01 = clamp(outLin, 0.0, 1.0);
+      vec3 screened = 1.0 - (1.0 - base01) * (1.0 - bRgb);
+      outLin = screened + max(outLin - vec3(1.0), vec3(0.0));
+    }
   }
 
   // 7. Silver Halide Grain
@@ -1178,6 +1190,7 @@ export class FilmSimEngine {
     const adj = params.adjustments;
     const autoOn = params.autoBaseEnabled;
     const halationAmt = params.compareOriginal ? 0 : adj.halation / 100;
+    const bloomAmt = params.compareOriginal ? 0 : (adj.bloom ?? 0) / 100;
     const hasCurve = this.uploadCurve(adj);
     const hasHsl = hasAnyHslEdit(adj.hsl);
     const hasGrading = hasAnyGradingEdit(adj.grading);
@@ -1189,7 +1202,7 @@ export class FilmSimEngine {
     gl.colorMask(true, true, true, true);
 
     let halationTex: WebGLTexture = this.dummyTex;
-    if (halationAmt > 0.001) {
+    if (halationAmt > 0.001 || bloomAmt > 0.001) {
       const bw = Math.max(16, Math.round(w / 4));
       const bh = Math.max(16, Math.round(h / 4));
       this.fboBright = this.ensureFbo(this.fboBright, bw, bh);
@@ -1382,6 +1395,7 @@ export class FilmSimEngine {
     gl.uniform1f(gl.getUniformLocation(p, 'uLutStrength'), params.lutStrength / 100);
 
     gl.uniform1f(gl.getUniformLocation(p, 'uHalation'), halationAmt);
+    gl.uniform1f(gl.getUniformLocation(p, 'uBloom'), bloomAmt);
     gl.uniform1f(gl.getUniformLocation(p, 'uGrain'), adj.grain / 100);
     gl.uniform1f(gl.getUniformLocation(p, 'uGrainScale'), profile.grainScale);
     gl.uniform1f(gl.getUniformLocation(p, 'uVignette'), adj.vignette / 100);
@@ -1557,6 +1571,62 @@ export function renderFallback2D(
   const m = profile.matrix;
   const grainAmt = (adj.grain / 100) * 0.14;
   const halationAmt = adj.halation / 100;
+  const bloomAmt = (adj.bloom ?? 0) / 100;
+  let bloomBuf: Float32Array | null = null;
+  let bloomW = 0;
+  let bloomH = 0;
+  if (bloomAmt > 0.001 && w > 0 && h > 0) {
+    bloomW = Math.max(16, Math.round(w / 4));
+    bloomH = Math.max(16, Math.round(h / 4));
+    const rawB = new Float32Array(bloomW * bloomH * 3);
+    const tmpB = new Float32Array(bloomW * bloomH * 3);
+    bloomBuf = new Float32Array(bloomW * bloomH * 3);
+    const expGainB = Math.pow(2, Math.max(-4, Math.min(4, (params.autoBaseEnabled ? params.autoBase.ev : 0) + adj.exposure)));
+    for (let by = 0; by < bloomH; by++) {
+      const sy = Math.min(h - 1, Math.floor((by / bloomH) * h));
+      for (let bx = 0; bx < bloomW; bx++) {
+        const sx = Math.min(w - 1, Math.floor((bx / bloomW) * w));
+        const si = (sy * w + sx) * 4;
+        const lr = SRGB_TO_LIN[d[si]] * expGainB;
+        const lg = SRGB_TO_LIN[d[si + 1]] * expGainB;
+        const lb = SRGB_TO_LIN[d[si + 2]] * expGainB;
+        const lum = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+        const peak = Math.max(lum, lr, lg, lb);
+        const t = Math.max(0, Math.min(1, (Math.max(lum, peak * 0.85) - 0.45) / (0.92 - 0.45)));
+        const mask = t * t * (3 - 2 * t) * 0.65;
+        const bi = (by * bloomW + bx) * 3;
+        rawB[bi] = Math.min(1, Math.max(0, Math.min(2, lr) * mask));
+        rawB[bi + 1] = Math.min(1, Math.max(0, Math.min(2, lg) * mask));
+        rawB[bi + 2] = Math.min(1, Math.max(0, Math.min(2, lb) * mask));
+      }
+    }
+    const kw = [0.06136, 0.24477, 0.38774, 0.24477, 0.06136];
+    const runBlur = (src: Float32Array, dst: Float32Array, step: number, horiz: boolean) => {
+      for (let by = 0; by < bloomH; by++) {
+        for (let bx = 0; bx < bloomW; bx++) {
+          let sr = 0, sg = 0, sb = 0;
+          for (let k = -2; k <= 2; k++) {
+            const ox = horiz ? Math.max(0, Math.min(bloomW - 1, bx + k * step)) : bx;
+            const oy = horiz ? by : Math.max(0, Math.min(bloomH - 1, by + k * step));
+            const oi = (oy * bloomW + ox) * 3;
+            const wt = kw[k + 2];
+            sr += src[oi] * wt;
+            sg += src[oi + 1] * wt;
+            sb += src[oi + 2] * wt;
+          }
+          const di = (by * bloomW + bx) * 3;
+          dst[di] = sr;
+          dst[di + 1] = sg;
+          dst[di + 2] = sb;
+        }
+      }
+    };
+    const bStep = Math.max(1, Math.min(4, Math.round(Math.max(w, h) / 900)));
+    runBlur(rawB, tmpB, bStep, true);
+    runBlur(tmpB, bloomBuf, bStep, false);
+    runBlur(bloomBuf, tmpB, bStep * 2, true);
+    runBlur(tmpB, bloomBuf, bStep * 2, false);
+  }
   const vigAmt = adj.vignette / 100;
   const vigInner = 0.18 + ((adj.vignetteMidpoint ?? 50) / 100) * 0.6;
   const vigFeather = Math.max(0.08, 0.08 + ((adj.vignetteFeather ?? 65) / 100) * 0.7);
@@ -1706,6 +1776,18 @@ export function renderFallback2D(
           const hVal = ((peak - 0.85) / (0.18 + peak - 0.85)) * halationAmt * 0.55;
           or += hVal; og += hVal * 0.2; ob += hVal * 0.098;
         }
+      }
+
+      if (bloomBuf && bloomAmt > 0.001) {
+        const bx = Math.min(bloomW - 1, Math.floor((x / Math.max(1, w)) * bloomW));
+        const by = Math.min(bloomH - 1, Math.floor((y / Math.max(1, h)) * bloomH));
+        const bi = (by * bloomW + bx) * 3;
+        const br = Math.min(1, bloomBuf[bi] * bloomAmt * 0.95);
+        const bg = Math.min(1, bloomBuf[bi + 1] * bloomAmt * 0.95);
+        const bb = Math.min(1, bloomBuf[bi + 2] * bloomAmt * 0.95);
+        or = (1 - (1 - Math.max(0, Math.min(1, or))) * (1 - br)) + Math.max(0, or - 1);
+        og = (1 - (1 - Math.max(0, Math.min(1, og))) * (1 - bg)) + Math.max(0, og - 1);
+        ob = (1 - (1 - Math.max(0, Math.min(1, ob))) * (1 - bb)) + Math.max(0, ob - 1);
       }
 
       if (grainAmt > 0.0001) {

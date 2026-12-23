@@ -1171,6 +1171,17 @@ export const EffectsPanel: React.FC<EffectsPanelProps> = ({
       onChange={(v) => onChange('halation', v)}
       onCommit={onCommit}
     />
+    <DarkroomSlider
+      id={`${prefix}-bloom`}
+      label="Bloom"
+      value={adjustments.bloom ?? 0}
+      min={0}
+      max={100}
+      defaultValue={0}
+      formatValue={(v) => `${Math.round(v)}%`}
+      onChange={(v) => onChange('bloom', v)}
+      onCommit={onCommit}
+    />
   </div>
 );
 

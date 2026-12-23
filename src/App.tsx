@@ -273,7 +273,7 @@ const EDITOR_TOOLS: Array<{
   { id: 'light', label: 'Light', hint: 'Exposure, tone & curve', icon: Sun },
   { id: 'color', label: 'Color', hint: 'White balance, HSL & grading', icon: Palette },
   { id: 'masking', label: 'Mask', hint: 'Smart subjects & local edits', icon: Layers },
-  { id: 'effects', label: 'Effects', hint: 'Grain, halation & vignette', icon: Droplets },
+  { id: 'effects', label: 'Effects', hint: 'Grain, halation, bloom & vignette', icon: Droplets },
   { id: 'detail', label: 'Detail', hint: 'Sharpening & noise reduction', icon: Triangle },
   { id: 'crop', label: 'Crop', hint: 'Aspect, straighten & rotate', icon: CropIcon },
   { id: 'optics', label: 'Optics', hint: 'Distortion & color fringe', icon: Aperture },
@@ -3432,7 +3432,7 @@ export function App() {
 
       <ExportModal progress={exportProgress} onCancel={() => { cancelBatchRef.current = true; }} />
 
-      <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      {appMode !== 'camera' && <ToastStack toasts={toasts} onDismiss={dismissToast} />}
     </div>
   );
 }
