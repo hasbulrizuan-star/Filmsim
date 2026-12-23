@@ -1,4 +1,4 @@
-import { getMaxEdgePx } from './types';
+import { getMaxEdgePx, LinearHdrBuffer } from './types';
 
 interface TiffIfd {
   width: number;
@@ -32,8 +32,15 @@ interface TiffIfd {
   little: boolean;
 }
 
+export interface DngDecodeOptions {
+  maxEdge?: number;
+  includeLinear?: boolean;
+  linearOnly?: boolean;
+}
+
 export interface DngDecodeResult {
   canvas: HTMLCanvasElement;
+  linear?: LinearHdrBuffer;
   orientation: number;
   width: number;
   height: number;
@@ -550,6 +557,7 @@ function decodeCfaBayerIfd(
   forwardMatrixFallback: number[] | null,
   wbFallback: [number, number, number] | null,
   whiteXyFallback: [number, number] | null,
+  options?: DngDecodeOptions,
 ): DngDecodeResult | null {
   const readSample = makePixelReader(ifd, bytes, view);
   if (!readSample) return null;
@@ -576,8 +584,12 @@ function decodeCfaBayerIfd(
   const srcH = cropY1 - cropY0;
   if (srcW < 16 || srcH < 16) return null;
 
-  // Decode at full native resolution up to adaptive device cap (4K mobile web, 6K-12K native)
-  const scale = Math.min(1, getMaxEdgePx() / Math.max(srcW, srcH));
+  const maxEdge = options?.maxEdge ?? getMaxEdgePx();
+  const wantLinear = Boolean(options?.includeLinear || options?.linearOnly);
+  const linearOnly = Boolean(options?.linearOnly);
+
+  // Decode at full native resolution up to adaptive device cap
+  const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
   const useSuperpixel = scale < 0.999;
   const outW = Math.max(1, Math.round(srcW * scale));
   const outH = Math.max(1, Math.round(srcH * scale));
@@ -590,13 +602,14 @@ function decodeCfaBayerIfd(
   const blackH = ifd.blackRepeatH || 1;
   const blackArr = ifd.blackLevel;
 
+  // Preserve real sensor highlight headroom (after WB gains, bright white reaches 1.8..3.5+ linear)
   const sampleNorm = (x: number, y: number): number => {
     const raw = readSample(x, y, 0);
     const bIdx = (y % blackH) * blackW + (x % blackW);
     const black = blackArr[bIdx % blackArr.length] ?? blackArr[0] ?? 0;
     const denom = Math.max(1, white - black);
     const v = (raw - black) / denom;
-    return v < 0 ? 0 : v > 1.4 ? 1.4 : v;
+    return v < 0 ? 0 : v > 4.0 ? 4.0 : v;
   };
 
   const cfaColor = (x: number, y: number): number => {
@@ -615,13 +628,20 @@ function decodeCfaBayerIfd(
   const m = buildCamWbToSrgbMatrix(cm, fm);
 
   const canvas = document.createElement('canvas');
-  canvas.width = outW;
-  canvas.height = outH;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
+  let ctx: CanvasRenderingContext2D | null = null;
+  let img: ImageData | null = null;
+  let dst: Uint8ClampedArray | null = null;
+  if (!linearOnly) {
+    canvas.width = outW;
+    canvas.height = outH;
+    ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    img = ctx.createImageData(outW, outH);
+    dst = img.data;
+  }
 
-  const img = ctx.createImageData(outW, outH);
-  const dst = img.data;
+  const linData = wantLinear ? new Float32Array(outW * outH * 4) : null;
+  let peakLin = 0;
 
   for (let oy = 0; oy < outH; oy++) {
     const sy = useSuperpixel
@@ -636,7 +656,7 @@ function decodeCfaBayerIfd(
       let b = 0;
 
       if (useSuperpixel) {
-        // Superpixel sampling over the local 2x2 Bayer cell (alias-free at 4096px)
+        // Alias-free 2x2 Bayer cell sampling preserving full linear bit depth
         let rc = 0;
         let gc = 0;
         let bc = 0;
@@ -664,70 +684,99 @@ function decodeCfaBayerIfd(
         g = gc ? g / gc : 0;
         b = bc ? b / bc : 0;
       } else {
-        // Full-res bilinear Bayer demosaic
+        // Edge-directed gradient-aware Bayer demosaic (much sharper than plain bilinear)
         const c = cfaColor(sx, sy);
         const v = sampleNorm(sx, sy);
-        if (c === 0) {
-          r = v;
-          g =
-            (sampleNorm(sx - 1, sy) +
-              sampleNorm(sx + 1, sy) +
-              sampleNorm(sx, sy - 1) +
-              sampleNorm(sx, sy + 1)) *
-            0.25;
-          b =
+        if (c === 0 || c === 2) {
+          const gL = sampleNorm(sx - 1, sy);
+          const gR = sampleNorm(sx + 1, sy);
+          const gU = sampleNorm(sx, sy - 1);
+          const gD = sampleNorm(sx, sy + 1);
+          const hGrad = Math.abs(gL - gR) + Math.abs(2 * v - sampleNorm(sx - 2, sy) - sampleNorm(sx + 2, sy)) * 0.5;
+          const vGrad = Math.abs(gU - gD) + Math.abs(2 * v - sampleNorm(sx, sy - 2) - sampleNorm(sx, sy + 2)) * 0.5;
+          const gEdge =
+            hGrad * 1.15 < vGrad
+              ? (gL + gR) * 0.5
+              : vGrad * 1.15 < hGrad
+                ? (gU + gD) * 0.5
+                : (gL + gR + gU + gD) * 0.25;
+          const oppDiag =
             (sampleNorm(sx - 1, sy - 1) +
               sampleNorm(sx + 1, sy - 1) +
               sampleNorm(sx - 1, sy + 1) +
               sampleNorm(sx + 1, sy + 1)) *
             0.25;
-        } else if (c === 2) {
-          b = v;
-          g =
-            (sampleNorm(sx - 1, sy) +
-              sampleNorm(sx + 1, sy) +
-              sampleNorm(sx, sy - 1) +
-              sampleNorm(sx, sy + 1)) *
-            0.25;
-          r =
-            (sampleNorm(sx - 1, sy - 1) +
-              sampleNorm(sx + 1, sy - 1) +
-              sampleNorm(sx - 1, sy + 1) +
-              sampleNorm(sx + 1, sy + 1)) *
-            0.25;
+          if (c === 0) {
+            r = v;
+            g = gEdge;
+            b = oppDiag;
+          } else {
+            b = v;
+            g = gEdge;
+            r = oppDiag;
+          }
         } else {
           g = v;
           const horizColor = cfaColor(sx + 1, sy);
+          const hAvg = (sampleNorm(sx - 1, sy) + sampleNorm(sx + 1, sy)) * 0.5;
+          const vAvg = (sampleNorm(sx, sy - 1) + sampleNorm(sx, sy + 1)) * 0.5;
           if (horizColor === 0) {
-            r = (sampleNorm(sx - 1, sy) + sampleNorm(sx + 1, sy)) * 0.5;
-            b = (sampleNorm(sx, sy - 1) + sampleNorm(sx, sy + 1)) * 0.5;
+            r = hAvg;
+            b = vAvg;
           } else {
-            b = (sampleNorm(sx - 1, sy) + sampleNorm(sx + 1, sy)) * 0.5;
-            r = (sampleNorm(sx, sy - 1) + sampleNorm(sx, sy + 1)) * 0.5;
+            b = hAvg;
+            r = vAvg;
           }
         }
       }
 
-      // Apply white balance gains FIRST, then convert WB camera RGB -> Linear sRGB
-      const wr = r * wb[0];
-      const wg = g * wb[1];
-      const wbB = b * wb[2];
+      // Highlight magenta protection ONLY when all raw channels hit saturation
+      const allSaturated = r >= 0.992 && g >= 0.992 && b >= 0.992;
+      let wr = r * wb[0];
+      let wg = g * wb[1];
+      let wbB = b * wb[2];
+      if (allSaturated) {
+        const satPeak = Math.max(wr, wg, wbB);
+        wr = wg = wbB = satPeak;
+      }
 
-      const sr = m[0] * wr + m[1] * wg + m[2] * wbB;
-      const sg = m[3] * wr + m[4] * wg + m[5] * wbB;
-      const sb = m[6] * wr + m[7] * wg + m[8] * wbB;
+      const srRaw = m[0] * wr + m[1] * wg + m[2] * wbB;
+      const sgRaw = m[3] * wr + m[4] * wg + m[5] * wbB;
+      const sbRaw = m[6] * wr + m[7] * wg + m[8] * wbB;
+      const sr = srRaw < 0 ? 0 : srRaw > 8.0 ? 8.0 : srRaw;
+      const sg = sgRaw < 0 ? 0 : sgRaw > 8.0 ? 8.0 : sgRaw;
+      const sb = sbRaw < 0 ? 0 : sbRaw > 8.0 ? 8.0 : sbRaw;
 
       const idx = (oy * outW + ox) * 4;
-      dst[idx] = linToSrgbByte(softHighlightRolloff(sr));
-      dst[idx + 1] = linToSrgbByte(softHighlightRolloff(sg));
-      dst[idx + 2] = linToSrgbByte(softHighlightRolloff(sb));
-      dst[idx + 3] = 255;
+      if (linData) {
+        linData[idx] = sr;
+        linData[idx + 1] = sg;
+        linData[idx + 2] = sb;
+        linData[idx + 3] = 1;
+        if (sr > peakLin) peakLin = sr;
+        if (sg > peakLin) peakLin = sg;
+        if (sb > peakLin) peakLin = sb;
+      }
+      if (dst) {
+        dst[idx] = linToSrgbByte(softHighlightRolloff(sr));
+        dst[idx + 1] = linToSrgbByte(softHighlightRolloff(sg));
+        dst[idx + 2] = linToSrgbByte(softHighlightRolloff(sb));
+        dst[idx + 3] = 255;
+      }
     }
   }
 
-  ctx.putImageData(img, 0, 0);
+  if (ctx && img) {
+    ctx.putImageData(img, 0, 0);
+  }
   const orientation = ifd.orientation > 1 ? ifd.orientation : rootOrientation;
-  return { canvas, orientation, width: outW, height: outH };
+  return {
+    canvas,
+    linear: linData ? { width: outW, height: outH, data: linData, peak: peakLin } : undefined,
+    orientation,
+    width: outW,
+    height: outH,
+  };
 }
 
 function decodeRgbIfd(
@@ -740,6 +789,7 @@ function decodeRgbIfd(
   forwardMatrixFallback: number[] | null,
   wbFallback: [number, number, number] | null,
   whiteXyFallback: [number, number] | null,
+  options?: DngDecodeOptions,
 ): DngDecodeResult | null {
   const readSample = makePixelReader(ifd, bytes, view);
   if (!readSample) return null;
@@ -749,8 +799,11 @@ function decodeRgbIfd(
   const black = ifd.blackLevel[0] ?? 0;
   const denom = Math.max(1, maxVal - black);
 
-  // Decode at full native resolution up to adaptive device cap (4K mobile web, 6K-12K native)
-  const scale = Math.min(1, getMaxEdgePx() / Math.max(ifd.width, ifd.height));
+  const maxEdge = options?.maxEdge ?? getMaxEdgePx();
+  const wantLinear = isLinearRaw && Boolean(options?.includeLinear || options?.linearOnly);
+  const linearOnly = isLinearRaw && Boolean(options?.linearOnly);
+
+  const scale = Math.min(1, maxEdge / Math.max(ifd.width, ifd.height));
   const outW = Math.max(1, Math.round(ifd.width * scale));
   const outH = Math.max(1, Math.round(ifd.height * scale));
 
@@ -766,45 +819,74 @@ function decodeRgbIfd(
   const m = isLinearRaw ? buildCamWbToSrgbMatrix(cm, fm) : null;
 
   const canvas = document.createElement('canvas');
-  canvas.width = outW;
-  canvas.height = outH;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
+  let ctx: CanvasRenderingContext2D | null = null;
+  let img: ImageData | null = null;
+  let dst: Uint8ClampedArray | null = null;
+  if (!linearOnly) {
+    canvas.width = outW;
+    canvas.height = outH;
+    ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    img = ctx.createImageData(outW, outH);
+    dst = img.data;
+  }
 
-  const img = ctx.createImageData(outW, outH);
-  const dst = img.data;
+  const linData = wantLinear ? new Float32Array(outW * outH * 4) : null;
+  let peakLin = 0;
 
   for (let oy = 0; oy < outH; oy++) {
     const sy = Math.min(ifd.height - 1, Math.floor(oy / scale));
     for (let ox = 0; ox < outW; ox++) {
       const sx = Math.min(ifd.width - 1, Math.floor(ox / scale));
-      const rRaw = (readSample(sx, sy, 0) - black) / denom;
-      const gRaw = (readSample(sx, sy, 1) - black) / denom;
-      const bRaw = (readSample(sx, sy, 2) - black) / denom;
+      const rRaw = Math.max(0, (readSample(sx, sy, 0) - black) / denom);
+      const gRaw = Math.max(0, (readSample(sx, sy, 1) - black) / denom);
+      const bRaw = Math.max(0, (readSample(sx, sy, 2) - black) / denom);
       const idx = (oy * outW + ox) * 4;
 
       if (isLinearRaw) {
         const wr = rRaw * wb[0];
         const wg = gRaw * wb[1];
         const wbB = bRaw * wb[2];
-        const sr = m ? m[0] * wr + m[1] * wg + m[2] * wbB : wr;
-        const sg = m ? m[3] * wr + m[4] * wg + m[5] * wbB : wg;
-        const sb = m ? m[6] * wr + m[7] * wg + m[8] * wbB : wbB;
-        dst[idx] = linToSrgbByte(softHighlightRolloff(sr));
-        dst[idx + 1] = linToSrgbByte(softHighlightRolloff(sg));
-        dst[idx + 2] = linToSrgbByte(softHighlightRolloff(sb));
-      } else {
+        const srRaw = m ? m[0] * wr + m[1] * wg + m[2] * wbB : wr;
+        const sgRaw = m ? m[3] * wr + m[4] * wg + m[5] * wbB : wg;
+        const sbRaw = m ? m[6] * wr + m[7] * wg + m[8] * wbB : wbB;
+        const sr = srRaw < 0 ? 0 : srRaw > 8.0 ? 8.0 : srRaw;
+        const sg = sgRaw < 0 ? 0 : sgRaw > 8.0 ? 8.0 : sgRaw;
+        const sb = sbRaw < 0 ? 0 : sbRaw > 8.0 ? 8.0 : sbRaw;
+        if (linData) {
+          linData[idx] = sr;
+          linData[idx + 1] = sg;
+          linData[idx + 2] = sb;
+          linData[idx + 3] = 1;
+          if (sr > peakLin) peakLin = sr;
+          if (sg > peakLin) peakLin = sg;
+          if (sb > peakLin) peakLin = sb;
+        }
+        if (dst) {
+          dst[idx] = linToSrgbByte(softHighlightRolloff(sr));
+          dst[idx + 1] = linToSrgbByte(softHighlightRolloff(sg));
+          dst[idx + 2] = linToSrgbByte(softHighlightRolloff(sb));
+        }
+      } else if (dst) {
         dst[idx] = Math.max(0, Math.min(255, Math.round(rRaw * 255)));
         dst[idx + 1] = Math.max(0, Math.min(255, Math.round(gRaw * 255)));
         dst[idx + 2] = Math.max(0, Math.min(255, Math.round(bRaw * 255)));
       }
-      dst[idx + 3] = 255;
+      if (dst) dst[idx + 3] = 255;
     }
   }
 
-  ctx.putImageData(img, 0, 0);
+  if (ctx && img) {
+    ctx.putImageData(img, 0, 0);
+  }
   const orientation = ifd.orientation > 1 ? ifd.orientation : rootOrientation;
-  return { canvas, orientation, width: outW, height: outH };
+  return {
+    canvas,
+    linear: linData ? { width: outW, height: outH, data: linData, peak: peakLin } : undefined,
+    orientation,
+    width: outW,
+    height: outH,
+  };
 }
 
 function describeCompression(code: number): string {
@@ -827,7 +909,10 @@ function describeCompression(code: number): string {
 
 const SUPPORTED_BPS = new Set([8, 10, 12, 14, 16]);
 
-export function decodeUncompressedDng(buffer: ArrayBuffer): DngInspectSummary {
+export function decodeUncompressedDng(
+  buffer: ArrayBuffer,
+  options?: DngDecodeOptions,
+): DngInspectSummary {
   const bytes = new Uint8Array(buffer);
   const view = new DataView(buffer);
   if (bytes.length < 16) {
@@ -880,6 +965,7 @@ export function decodeUncompressedDng(buffer: ArrayBuffer): DngInspectSummary {
       forwardMatrixFallback,
       wbFallback,
       whiteXyFallback,
+      options,
     );
     if (decoded) return { result: decoded, diagnostic: null };
   }
@@ -909,6 +995,7 @@ export function decodeUncompressedDng(buffer: ArrayBuffer): DngInspectSummary {
       forwardMatrixFallback,
       wbFallback,
       whiteXyFallback,
+      options,
     );
     if (decoded) return { result: decoded, diagnostic: null };
   }

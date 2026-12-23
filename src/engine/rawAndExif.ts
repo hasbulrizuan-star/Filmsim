@@ -1,10 +1,13 @@
+import { orientLinearHdrBuffer } from './cropGeometry';
 import { decodeUncompressedDng } from './dngDecoder';
 import { analyzeSceneAndExposure } from './sceneMeter';
 import {
   AutoBase,
   DEFAULT_AUTO_BASE,
+  getEditHdrMaxEdgePx,
   getMaxEdgePx,
-  PREVIEW_MAX_EDGE_PX,
+  getPreviewMaxEdgePx,
+  LinearHdrBuffer,
   RawSourceKind,
   SceneAnalysis,
   THUMB_MAX_EDGE_PX,
@@ -619,6 +622,7 @@ export interface DecodedPhotoResult {
   isRaw: boolean;
   rawSource: RawSourceKind;
   exportBlob?: Blob;
+  linearPreview?: LinearHdrBuffer;
   originalWidth: number;
   originalHeight: number;
   width: number;
@@ -629,6 +633,27 @@ export interface DecodedPhotoResult {
   previewCanvas: HTMLCanvasElement;
   autoBase: AutoBase;
   sceneAnalysis: SceneAnalysis;
+}
+
+/**
+ * Decodes an uncompressed RAW/DNG file directly into full-resolution linear floating-point
+ * RGBA data (up to adaptive getMaxEdgePx()) with ZERO 8-bit JPEG compression or early highlight clipping.
+ */
+export async function decodeRawLinearFullRes(file: File): Promise<LinearHdrBuffer | null> {
+  try {
+    const buffer = await file.arrayBuffer();
+    const headerOri = readExifOrientation(buffer);
+    const attempt = decodeUncompressedDng(buffer, {
+      maxEdge: getMaxEdgePx(),
+      linearOnly: true,
+    });
+    const res = attempt.result;
+    if (!res?.linear) return null;
+    const effOri = res.orientation || headerOri;
+    return effOri > 1 ? orientLinearHdrBuffer(res.linear, effOri) : res.linear;
+  } catch {
+    return null;
+  }
 }
 
 async function tryLibRawDecode(buffer: ArrayBuffer): Promise<HTMLCanvasElement | null> {
@@ -735,7 +760,7 @@ export async function upgradeRawToFullRes(file: File): Promise<FullResUpgradeRes
     return null;
   }
 
-  const previewCanvas = drawOriented(decodedCanvas, width, height, PREVIEW_MAX_EDGE_PX, 1);
+  const previewCanvas = drawOriented(decodedCanvas, width, height, getPreviewMaxEdgePx(), 1);
   decodedCanvas.width = 0;
   decodedCanvas.height = 0;
 
@@ -772,6 +797,7 @@ export async function decodeImageFile(file: File): Promise<DecodedPhotoResult> {
   }
   let rawSource: RawSourceKind = 'none';
   let exportBlob: Blob | undefined;
+  let linearPreview: LinearHdrBuffer | undefined;
   let sourceCanvasForFull: HTMLCanvasElement | null = null;
   let orientation = 1;
 
@@ -801,17 +827,20 @@ export async function decodeImageFile(file: File): Promise<DecodedPhotoResult> {
       // Expected on Chrome/Firefox/Android
     }
 
-    // 2. Built-in offline TIFF/DNG decoder (uncompressed 8/10/12/14/16-bit Bayer CFA, LinearRaw, RGB)
+    // 2. Built-in offline TIFF/DNG decoder (true 10/12/14/16-bit LINEAR floating-point Bayer CFA / LinearRaw)
     if (!decoded) {
       try {
-        const dngAttempt = decodeUncompressedDng(buffer);
+        const dngAttempt = decodeUncompressedDng(buffer, {
+          maxEdge: getEditHdrMaxEdgePx(),
+          includeLinear: true,
+        });
         dngDiagnostic = dngAttempt.diagnostic;
         if (dngAttempt.result) {
           const r = dngAttempt.result;
-          // If the DNG only yielded a thumbnail (< 2000px), check for a larger embedded JPEG first
+          // Only replace with embedded JPEG if the TIFF directory held a tiny thumbnail (< 640px)
           const longestDng = Math.max(r.width, r.height);
           let replacedByPreview = false;
-          if (longestDng < 2000) {
+          if (longestDng < 640) {
             const embeddedCheck = extractBestEmbeddedJpeg(buffer);
             if (embeddedCheck) {
               try {
@@ -833,9 +862,12 @@ export async function decodeImageFile(file: File): Promise<DecodedPhotoResult> {
           }
           if (!replacedByPreview) {
             const effOri = r.orientation || orientation;
+            if (r.linear) {
+              linearPreview = effOri > 1 ? orientLinearHdrBuffer(r.linear, effOri) : r.linear;
+            }
             const oriented =
               effOri > 1
-                ? drawOriented(r.canvas, r.width, r.height, getMaxEdgePx(), effOri)
+                ? drawOriented(r.canvas, r.width, r.height, getPreviewMaxEdgePx(), effOri)
                 : r.canvas;
             if (oriented !== r.canvas) {
               r.canvas.width = 0;
@@ -855,9 +887,12 @@ export async function decodeImageFile(file: File): Promise<DecodedPhotoResult> {
                 c.height = 0;
               },
             };
-            exportBlob = await new Promise<Blob | undefined>((res) =>
-              c.toBlob((b) => res(b ?? undefined), 'image/jpeg', 0.96),
-            );
+            // Do NOT quantize true linear DNG to an 8-bit JPEG exportBlob when linearPreview exists!
+            if (!linearPreview) {
+              exportBlob = await new Promise<Blob | undefined>((res) =>
+                c.toBlob((b) => res(b ?? undefined), 'image/jpeg', 0.96),
+              );
+            }
           }
         }
       } catch {
@@ -932,7 +967,7 @@ export async function decodeImageFile(file: File): Promise<DecodedPhotoResult> {
       decoded.source,
       decoded.width,
       decoded.height,
-      PREVIEW_MAX_EDGE_PX,
+      getPreviewMaxEdgePx(),
       effectiveOrientation,
     );
 
@@ -956,6 +991,7 @@ export async function decodeImageFile(file: File): Promise<DecodedPhotoResult> {
       isRaw: rawFlag,
       rawSource,
       exportBlob,
+      linearPreview,
       originalWidth,
       originalHeight,
       width,

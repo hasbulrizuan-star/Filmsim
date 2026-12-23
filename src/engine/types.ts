@@ -1,6 +1,39 @@
 export const MAX_EDGE_PX = 4096;
-export const PREVIEW_MAX_EDGE_PX = 1600;
+export const PREVIEW_MAX_EDGE_PX = 2048;
 export const THUMB_MAX_EDGE_PX = 180;
+
+export interface LinearHdrBuffer {
+  width: number;
+  height: number;
+  /** Linear RGBA float pixels (1.0 = sensor white clip, >1.0 = unclipped highlight headroom). */
+  data: Float32Array;
+  peak: number;
+}
+
+/**
+ * Adaptive preview / live-edit resolution cap so zooming and slider pulls stay sharp
+ * while keeping mobile WebView memory safely bounded.
+ */
+export function getPreviewMaxEdgePx(): number {
+  if (typeof window === 'undefined') return PREVIEW_MAX_EDGE_PX;
+  const native = window.filmsimNative;
+  if (native?.isDesktop || native?.isNative) return 2560;
+  const isMobile =
+    typeof navigator !== 'undefined' &&
+    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+  return isMobile ? 2048 : 2560;
+}
+
+export function getEditHdrMaxEdgePx(): number {
+  if (typeof window === 'undefined') return 2048;
+  const native = window.filmsimNative;
+  if (native?.isDesktop) return 2560;
+  if (native?.isNative) return 2048;
+  const isMobile =
+    typeof navigator !== 'undefined' &&
+    /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+  return isMobile ? 1800 : 2560;
+}
 
 export interface FilmsimNativeBridge {
   isNative: boolean;
@@ -489,6 +522,8 @@ export interface PhotoItem {
   isBelowHd: boolean;
   thumbUrl: string;
   previewCanvas: HTMLCanvasElement;
+  /** Optional linear floating-point RAW edit buffer (preserves 14-bit sensor dynamic range). */
+  linearPreview?: LinearHdrBuffer;
   autoBase: AutoBase;
   autoBaseEnabled: boolean;
   autoEdited: boolean;

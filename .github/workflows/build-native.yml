@@ -252,16 +252,60 @@ jobs:
                   private int curEquiv35mm = 24;
 
                   private static final float[] WELL_EXP_LUT = new float[256];
-                  private static final int[] TONE_MAP_LUT = new int[256];
+                  private static final float[] SRGB_TO_LIN = new float[256];
+                  private static final int[] LIN_TO_SRGB_4096 = new int[4096];
                   static {
-                      float invTwoSigmaSq = 1f / (2f * 0.21f * 0.21f);
+                      float invTwoSigmaSq = 1f / (2f * 0.24f * 0.24f);
                       for (int i = 0; i < 256; i++) {
                           float v = i / 255f;
-                          float d = v - 0.48f;
-                          WELL_EXP_LUT[i] = (float) Math.exp(-(d * d) * invTwoSigmaSq) + 0.006f;
-                          float lifted = v / (v + (1f - v) * 0.88f);
-                          TONE_MAP_LUT[i] = Math.max(0, Math.min(255, Math.round((lifted * 0.5f + v * 0.5f) * 255f)));
+                          SRGB_TO_LIN[i] = v <= 0.04045f ? (v / 12.92f) : (float) Math.pow((v + 0.055f) / 1.055f, 2.4f);
+                          float d = v - 0.50f;
+                          WELL_EXP_LUT[i] = (float) Math.exp(-(d * d) * invTwoSigmaSq) + 0.008f;
                       }
+                      for (int i = 0; i < 4096; i++) {
+                          float l = i / 4095f;
+                          float s = l <= 0.0031308f ? (l * 12.92f) : (1.055f * (float) Math.pow(l, 1f / 2.4f) - 0.055f);
+                          LIN_TO_SRGB_4096[i] = s <= 0f ? 0 : (s >= 1f ? 255 : Math.round(s * 255f));
+                      }
+                  }
+
+                  /**
+                   * Black-point-preserving C1 highlight shoulder (zero haze, zero lifted blacks).
+                   * Linear 0..0.72 stays untouched for rich shadows & crisp midtone contrast;
+                   * recovered HDR highlights >0.72 roll off smoothly toward 1.0.
+                   */
+                  private static float hdrToneMapScalar(float x) {
+                      if (x <= 0f) return 0f;
+                      if (x <= 0.72f) return x;
+                      float excess = x - 0.72f;
+                      return 0.72f + (0.28f * excess) / (0.28f + excess);
+                  }
+
+                  private static int linToSrgbByteFast(float l) {
+                      if (l <= 0f) return 0;
+                      if (l >= 1f) return 255;
+                      return LIN_TO_SRGB_4096[(int) (l * 4095f + 0.5f)];
+                  }
+
+                  private static int packToneMappedHdrPixel(float rL, float gL, float bL) {
+                      float lHdr = 0.2126f * rL + 0.7152f * gL + 0.0722f * bL;
+                      if (lHdr > 0.72f) {
+                          float lMapped = hdrToneMapScalar(lHdr);
+                          float scale = lMapped / lHdr;
+                          rL *= scale;
+                          gL *= scale;
+                          bL *= scale;
+                          if (lHdr > 1.6f) {
+                              float desat = Math.min(0.42f, (lHdr - 1.6f) * 0.22f);
+                              rL += (lMapped - rL) * desat;
+                              gL += (lMapped - gL) * desat;
+                              bL += (lMapped - bL) * desat;
+                          }
+                      }
+                      if (rL > 0.88f) rL = hdrToneMapScalar(rL);
+                      if (gL > 0.88f) gL = hdrToneMapScalar(gL);
+                      if (bL > 0.88f) bL = hdrToneMapScalar(bL);
+                      return 0xFF000000 | (linToSrgbByteFast(rL) << 16) | (linToSrgbByteFast(gL) << 8) | linToSrgbByteFast(bL);
                   }
 
                   private interface RowTask {
@@ -1693,7 +1737,7 @@ jobs:
 
                       final int fw = w;
                       final int fh = h;
-                      final float sharpenStrength = applyDetail ? 0.80f : 0.48f;
+                      final float sharpenStrength = applyDetail ? 0.72f : 0.42f;
                       FullResStripWriter writer = null;
                       final boolean useInMemory = canDecodeBurstInMemory(fw, fh, n);
 
@@ -1707,25 +1751,61 @@ jobs:
                               final int[][] allPx = framePx;
                               final int refI = refIdx;
                               final int[][] shifts = new int[n][2];
+                              final float[] linGains = new float[n];
                               FrameProxy refProxy = proxies.get(refIdx);
                               for (int i = 0; i < n; i++) {
-                                  if (i == refIdx || allPx[i] == null || allPx[refIdx] == null) continue;
+                                  if (i == refIdx || allPx[i] == null || allPx[refIdx] == null) {
+                                      linGains[i] = 1f;
+                                      continue;
+                                  }
                                   int[] est = estimateFullShift(refProxy, proxies.get(i), fw, fh, true);
                                   shifts[i] = refineShiftInMemory(
                                       allPx[refIdx], allPx[i], fw, fh, est[0], est[1], true,
                                       refProxy != null ? refProxy.mean : 128f,
                                       proxies.get(i) != null ? proxies.get(i).mean : 128f
                                   );
+                                  // Measure linear exposure ratio from overlapping unclipped midtones
+                                  int step = Math.max(4, Math.min(fw, fh) / 64);
+                                  double rSum = 0.0, cSum = 0.0;
+                                  int cnt = 0;
+                                  int[] rArr = allPx[refIdx];
+                                  int[] cArr = allPx[i];
+                                  int sdx = shifts[i][0], sdy = shifts[i][1];
+                                  for (int sy = step; sy < fh - step; sy += step) {
+                                      int my = sy + sdy;
+                                      if (my < 0 || my >= fh) continue;
+                                      for (int sx = step; sx < fw - step; sx += step) {
+                                          int mx = sx + sdx;
+                                          if (mx < 0 || mx >= fw) continue;
+                                          int rc = rArr[sy * fw + sx];
+                                          int cc = cArr[my * fw + mx];
+                                          int rr0 = (rc >> 16) & 255, rg0 = (rc >> 8) & 255, rb0 = rc & 255;
+                                          int cr0 = (cc >> 16) & 255, cg0 = (cc >> 8) & 255, cb0 = cc & 255;
+                                          int rM = Math.max(rr0, Math.max(rg0, rb0)), rm = Math.min(rr0, Math.min(rg0, rb0));
+                                          int cM = Math.max(cr0, Math.max(cg0, cb0)), cm = Math.min(cr0, Math.min(cg0, cb0));
+                                          if (rM < 232 && rm > 14 && cM < 232 && cm > 14) {
+                                              float rl = 0.2126f * SRGB_TO_LIN[rr0] + 0.7152f * SRGB_TO_LIN[rg0] + 0.0722f * SRGB_TO_LIN[rb0];
+                                              float cl = 0.2126f * SRGB_TO_LIN[cr0] + 0.7152f * SRGB_TO_LIN[cg0] + 0.0722f * SRGB_TO_LIN[cb0];
+                                              if (rl > 0.015f && cl > 0.015f) {
+                                                  rSum += rl;
+                                                  cSum += cl;
+                                                  cnt++;
+                                              }
+                                          }
+                                      }
+                                  }
+                                  if (cnt >= 16 && cSum > 1e-4) {
+                                      linGains[i] = Math.max(0.08f, Math.min(12.0f, (float) (rSum / cSum)));
+                                  } else {
+                                      FrameProxy fp = proxies.get(i);
+                                      float rLin = (float) Math.pow(Math.max(8f, refProxy != null ? refProxy.mean : 128f) / 255f, 2.2);
+                                      float fLin = (float) Math.pow(Math.max(8f, fp != null ? fp.mean : 128f) / 255f, 2.2);
+                                      linGains[i] = Math.max(0.08f, Math.min(12.0f, rLin / Math.max(1e-4f, fLin)));
+                                  }
                               }
 
                               final int[] merged = new int[fw * fh];
                               final int frameCount = n;
-                              final float refMeanHdr = refProxy != null ? refProxy.mean : 128f;
-                              final float[] frameGains = new float[n];
-                              for (int i = 0; i < n; i++) {
-                                  FrameProxy fp = proxies.get(i);
-                                  frameGains[i] = (i != refI && fp != null && fp.mean > 8f) ? (refMeanHdr / fp.mean) : 1f;
-                              }
                               runRowParallel(fh, new RowTask() {
                                   @Override
                                   public void run(int y0, int y1) {
@@ -1733,11 +1813,14 @@ jobs:
                                       for (int y = y0; y < y1; y++) {
                                           int outRow = y * fw;
                                           for (int x = 0; x < fw; x++) {
-                                              float refLum = 128f;
-                                              if (rPx != null) {
-                                                  int rc0 = rPx[outRow + x];
-                                                  refLum = 0.2126f * ((rc0 >> 16) & 255) + 0.7152f * ((rc0 >> 8) & 255) + 0.0722f * (rc0 & 255);
-                                              }
+                                              int rc0 = rPx != null ? rPx[outRow + x] : 0;
+                                              int refR = (rc0 >> 16) & 255;
+                                              int refG = (rc0 >> 8) & 255;
+                                              int refB = rc0 & 255;
+                                              int refMax = refR > refG ? (refR > refB ? refR : refB) : (refG > refB ? refG : refB);
+                                              int refMin = refR < refG ? (refR < refB ? refR : refB) : (refG < refB ? refG : refB);
+                                              float refLinLum = 0.2126f * SRGB_TO_LIN[refR] + 0.7152f * SRGB_TO_LIN[refG] + 0.0722f * SRGB_TO_LIN[refB];
+
                                               float rSum = 0f, gSum = 0f, bSum = 0f, wSum = 0f;
                                               for (int i = 0; i < frameCount; i++) {
                                                   int[] spx = allPx[i];
@@ -1750,48 +1833,74 @@ jobs:
                                                   int rv = (c >> 16) & 255;
                                                   int gv = (c >> 8) & 255;
                                                   int bv = c & 255;
-                                                  float lum = 0.2126f * rv + 0.7152f * gv + 0.0722f * bv;
-                                                  int lumIdx = (int) lum;
-                                                  float wellExp = WELL_EXP_LUT[lumIdx > 255 ? 255 : lumIdx];
+                                                  int sMax = rv > gv ? (rv > bv ? rv : bv) : (gv > bv ? gv : bv);
+                                                  int sMin = rv < gv ? (rv < bv ? rv : bv) : (gv < bv ? gv : bv);
+
+                                                  float rLin = SRGB_TO_LIN[rv];
+                                                  float gLin = SRGB_TO_LIN[gv];
+                                                  float bLin = SRGB_TO_LIN[bv];
+                                                  float lumLin = 0.2126f * rLin + 0.7152f * gLin + 0.0722f * bLin;
+                                                  float gain = linGains[i];
 
                                                   boolean isAnchor = (i == refI);
-                                                  float ghostW = 1.0f;
-                                                  if (!isAnchor) {
-                                                      if (refLum > 55f && refLum < 210f) {
-                                                          float diff = Math.abs(lum * frameGains[i] - refLum);
-                                                          if (diff > 48f) continue;
-                                                          if (diff > 20f) ghostW = Math.max(0.15f, 1f - (diff - 20f) / 32f);
+                                                  float wt = 0f;
+                                                  if (isAnchor) {
+                                                      float clipFade = refMax >= 232 ? Math.max(0.05f, 1f - (refMax - 232f) / 22f) : 1.0f;
+                                                      float crushFade = (refMin <= 10 && refLinLum < 0.008f) ? 0.45f : 1.0f;
+                                                      wt = 2.4f * clipFade * crushFade;
+                                                  } else if (refMax < 238 && refMin > 12) {
+                                                      float normLum = lumLin * gain;
+                                                      float relDiff = Math.abs(normLum - refLinLum) / Math.max(0.04f, refLinLum);
+                                                      if (relDiff > 0.65f) continue;
+                                                      float ghostFade = relDiff > 0.25f ? Math.max(0.05f, 1f - (relDiff - 0.25f) / 0.40f) : 1.0f;
+                                                      int mL = mx > 1 ? spx[mRow + mx - 2] : c;
+                                                      int mR = mx < fw - 2 ? spx[mRow + mx + 2] : c;
+                                                      int mU = my > 1 ? spx[(my - 2) * fw + mx] : c;
+                                                      int mD = my < fh - 2 ? spx[(my + 2) * fw + mx] : c;
+                                                      float lL = 0.299f * ((mL >> 16) & 255) + 0.587f * ((mL >> 8) & 255) + 0.114f * (mL & 255);
+                                                      float lR = 0.299f * ((mR >> 16) & 255) + 0.587f * ((mR >> 8) & 255) + 0.114f * (mR & 255);
+                                                      float lU = 0.299f * ((mU >> 16) & 255) + 0.587f * ((mU >> 8) & 255) + 0.114f * (mU & 255);
+                                                      float lD = 0.299f * ((mD >> 16) & 255) + 0.587f * ((mD >> 8) & 255) + 0.114f * (mD & 255);
+                                                      float contrastW = 0.45f + (Math.abs(lR - lL) + Math.abs(lD - lU)) * 0.00313725f;
+                                                      int lumIdx = (int) (0.2126f * rv + 0.7152f * gv + 0.0722f * bv);
+                                                      float wellExp = WELL_EXP_LUT[lumIdx > 255 ? 255 : lumIdx];
+                                                      wt = wellExp * contrastW * ghostFade * 0.95f;
+                                                  } else if (refMax >= 232) {
+                                                      if (gain > 1.25f && sMax < 246) {
+                                                          float headroom = Math.min(1f, (250f - sMax) / 40f);
+                                                          float satBonus = 1f + ((sMax - sMin) / 255f) * 0.75f;
+                                                          wt = 3.8f * headroom * satBonus;
+                                                      } else if (sMax < 242) {
+                                                          wt = 1.6f;
+                                                      } else {
+                                                          wt = 0.05f;
                                                       }
-                                                      if (refLum >= 205f && lum < 235f) ghostW *= 1.85f;
-                                                      else if (refLum <= 62f && lum > 22f) ghostW *= 1.75f;
-                                                      else ghostW *= 0.60f;
+                                                  } else {
+                                                      if (gain < 0.80f && sMax < 238 && sMin > 2) {
+                                                          float cleanFade = Math.min(1f, sMax / 45f);
+                                                          wt = 1.85f * cleanFade;
+                                                      } else {
+                                                          wt = 0.45f;
+                                                      }
                                                   }
-
-                                                  int mL = mx > 1 ? spx[mRow + mx - 2] : c;
-                                                  int mR = mx < fw - 2 ? spx[mRow + mx + 2] : c;
-                                                  int mU = my > 1 ? spx[(my - 2) * fw + mx] : c;
-                                                  int mD = my < fh - 2 ? spx[(my + 2) * fw + mx] : c;
-                                                  float lL = 0.299f * ((mL >> 16) & 255) + 0.587f * ((mL >> 8) & 255) + 0.114f * (mL & 255);
-                                                  float lR = 0.299f * ((mR >> 16) & 255) + 0.587f * ((mR >> 8) & 255) + 0.114f * (mR & 255);
-                                                  float lU = 0.299f * ((mU >> 16) & 255) + 0.587f * ((mU >> 8) & 255) + 0.114f * (mU & 255);
-                                                  float lD = 0.299f * ((mD >> 16) & 255) + 0.587f * ((mD >> 8) & 255) + 0.114f * (mD & 255);
-                                                  float contrastW = 0.35f + (Math.abs(lR - lL) + Math.abs(lD - lU)) * 0.00352941f;
-
-                                                  int mxC = rv > gv ? (rv > bv ? rv : bv) : (gv > bv ? gv : bv);
-                                                  int mnC = rv < gv ? (rv < bv ? rv : bv) : (gv < bv ? gv : bv);
-                                                  float satW = 0.55f + (mxC - mnC) * 0.0025490196f;
-
-                                                  float wt = wellExp * contrastW * satW * (isAnchor ? 2.15f : ghostW);
-                                                  rSum += rv * wt;
-                                                  gSum += gv * wt;
-                                                  bSum += bv * wt;
+                                                  if (wt <= 0.001f) continue;
+                                                  rSum += (rLin * gain) * wt;
+                                                  gSum += (gLin * gain) * wt;
+                                                  bSum += (bLin * gain) * wt;
                                                   wSum += wt;
                                               }
-                                              float inv = wSum > 0f ? (1f / wSum) : 1f;
-                                              int ri = clampByte(rSum * inv);
-                                              int gi = clampByte(gSum * inv);
-                                              int bi = clampByte(bSum * inv);
-                                              merged[outRow + x] = 0xFF000000 | (TONE_MAP_LUT[ri] << 16) | (TONE_MAP_LUT[gi] << 8) | TONE_MAP_LUT[bi];
+                                              float rL, gL, bL;
+                                              if (wSum > 0.0001f) {
+                                                  float inv = 1f / wSum;
+                                                  rL = rSum * inv;
+                                                  gL = gSum * inv;
+                                                  bL = bSum * inv;
+                                              } else {
+                                                  rL = SRGB_TO_LIN[refR];
+                                                  gL = SRGB_TO_LIN[refG];
+                                                  bL = SRGB_TO_LIN[refB];
+                                              }
+                                              merged[outRow + x] = packToneMappedHdrPixel(rL, gL, bL);
                                           }
                                       }
                                   }
@@ -1819,10 +1928,18 @@ jobs:
                               decoders[i] = BitmapRegionDecoder.newInstance(frames.get(i), 0, frames.get(i).length, false);
                           }
                           int[][] shifts = new int[n][2];
+                          final float[] stripLinGains = new float[n];
                           FrameProxy refProxy = proxies.get(refIdx);
                           for (int i = 0; i < n; i++) {
-                              if (i == refIdx) continue;
+                              if (i == refIdx) {
+                                  stripLinGains[i] = 1f;
+                                  continue;
+                              }
                               shifts[i] = estimateFullShift(refProxy, proxies.get(i), fw, fh, true);
+                              FrameProxy fp = proxies.get(i);
+                              float rLin = (float) Math.pow(Math.max(8f, refProxy != null ? refProxy.mean : 128f) / 255f, 2.2);
+                              float fLin = (float) Math.pow(Math.max(8f, fp != null ? fp.mean : 128f) / 255f, 2.2);
+                              stripLinGains[i] = Math.max(0.08f, Math.min(12.0f, rLin / Math.max(1e-4f, fLin)));
                           }
 
                           final int[] cr = computeAspectCropRect(fw, fh, curAspectRatio);
@@ -1846,6 +1963,21 @@ jobs:
                               final float[] bAcc = new float[nPx];
                               final float[] wAcc = new float[nPx];
 
+                              // Decode anchor strip first so every other bracket frame does ghost rejection & highlight recovery against it
+                              int[] refStripPx = null;
+                              int refSW = 0, refSH = 0;
+                              Bitmap refStrip = decoders[refIdx].decodeRegion(new Rect(0, py0, fw, py1), opts);
+                              if (refStrip != null) {
+                                  refSW = refStrip.getWidth();
+                                  refSH = refStrip.getHeight();
+                                  refStripPx = new int[refSW * refSH];
+                                  refStrip.getPixels(refStripPx, 0, refSW, 0, 0, refSW, refSH);
+                                  refStrip.recycle();
+                              }
+                              final int[] fRefPx = refStripPx;
+                              final int fRefSW = refSW;
+                              final int fRefSH = refSH;
+
                               for (int i = 0; i < n; i++) {
                                   final int dx = shifts[i][0];
                                   final int dy = shifts[i][1];
@@ -1855,16 +1987,26 @@ jobs:
                                   final int rb = Math.min(fh, py1 + dy);
                                   if (rr <= rl || rb <= rt) continue;
 
-                                  Bitmap strip = decoders[i].decodeRegion(new Rect(rl, rt, rr, rb), opts);
-                                  if (strip == null) continue;
-                                  final int sw = strip.getWidth();
-                                  final int sh = strip.getHeight();
-                                  final int[] spx = new int[sw * sh];
-                                  strip.getPixels(spx, 0, sw, 0, 0, sw, sh);
-                                  strip.recycle();
+                                  final int[] spx;
+                                  final int sw;
+                                  final int sh;
+                                  if (i == refIdx && fRefPx != null) {
+                                      spx = fRefPx;
+                                      sw = fRefSW;
+                                      sh = fRefSH;
+                                  } else {
+                                      Bitmap strip = decoders[i].decodeRegion(new Rect(rl, rt, rr, rb), opts);
+                                      if (strip == null) continue;
+                                      sw = strip.getWidth();
+                                      sh = strip.getHeight();
+                                      spx = new int[sw * sh];
+                                      strip.getPixels(spx, 0, sw, 0, 0, sw, sh);
+                                      strip.recycle();
+                                  }
 
                                   final int fPy0 = py0;
-                                  final float anchorBoost = (i == refIdx) ? 1.15f : 1.0f;
+                                  final boolean isAnchor = (i == refIdx);
+                                  final float gain = stripLinGains[i];
                                   runRowParallel(ph, new RowTask() {
                                       @Override
                                       public void run(int sStart, int sEnd) {
@@ -1873,6 +2015,7 @@ jobs:
                                               if (my < 0 || my >= sh) continue;
                                               int mRow = my * sw;
                                               int oRow = sy * fw;
+                                              int rRow = (sy < fRefSH) ? sy * fRefSW : -1;
                                               for (int sx = 0; sx < fw; sx++) {
                                                   int mx = (sx + dx) - rl;
                                                   if (mx < 0 || mx >= sw) continue;
@@ -1880,28 +2023,59 @@ jobs:
                                                   int rv = (c >> 16) & 255;
                                                   int gv = (c >> 8) & 255;
                                                   int bv = c & 255;
-                                                  int lumIdx = (int) (0.2126f * rv + 0.7152f * gv + 0.0722f * bv);
-                                                  float wellExp = WELL_EXP_LUT[lumIdx > 255 ? 255 : lumIdx];
+                                                  int sMax = rv > gv ? (rv > bv ? rv : bv) : (gv > bv ? gv : bv);
+                                                  int sMin = rv < gv ? (rv < bv ? rv : bv) : (gv < bv ? gv : bv);
+                                                  float rLin = SRGB_TO_LIN[rv];
+                                                  float gLin = SRGB_TO_LIN[gv];
+                                                  float bLin = SRGB_TO_LIN[bv];
+                                                  float lumLin = 0.2126f * rLin + 0.7152f * gLin + 0.0722f * bLin;
 
-                                                  int mL = mx > 1 ? spx[mRow + mx - 2] : c;
-                                                  int mR = mx < sw - 2 ? spx[mRow + mx + 2] : c;
-                                                  int mU = my > 1 ? spx[(my - 2) * sw + mx] : c;
-                                                  int mD = my < sh - 2 ? spx[(my + 2) * sw + mx] : c;
-                                                  float lL = 0.299f * ((mL >> 16) & 255) + 0.587f * ((mL >> 8) & 255) + 0.114f * (mL & 255);
-                                                  float lR = 0.299f * ((mR >> 16) & 255) + 0.587f * ((mR >> 8) & 255) + 0.114f * (mR & 255);
-                                                  float lU = 0.299f * ((mU >> 16) & 255) + 0.587f * ((mU >> 8) & 255) + 0.114f * (mU & 255);
-                                                  float lD = 0.299f * ((mD >> 16) & 255) + 0.587f * ((mD >> 8) & 255) + 0.114f * (mD & 255);
-                                                  float contrastW = 0.35f + (Math.abs(lR - lL) + Math.abs(lD - lU)) * 0.002745098f;
+                                                  int refR = rv, refG = gv, refB = bv;
+                                                  if (!isAnchor && fRefPx != null && rRow >= 0 && sx < fRefSW) {
+                                                      int rc0 = fRefPx[rRow + sx];
+                                                      refR = (rc0 >> 16) & 255;
+                                                      refG = (rc0 >> 8) & 255;
+                                                      refB = rc0 & 255;
+                                                  }
+                                                  int refMax = refR > refG ? (refR > refB ? refR : refB) : (refG > refB ? refG : refB);
+                                                  int refMin = refR < refG ? (refR < refB ? refR : refB) : (refG < refB ? refG : refB);
+                                                  float refLinLum = 0.2126f * SRGB_TO_LIN[refR] + 0.7152f * SRGB_TO_LIN[refG] + 0.0722f * SRGB_TO_LIN[refB];
 
-                                                  int mxC = rv > gv ? (rv > bv ? rv : bv) : (gv > bv ? gv : bv);
-                                                  int mnC = rv < gv ? (rv < bv ? rv : bv) : (gv < bv ? gv : bv);
-                                                  float satW = 0.55f + (mxC - mnC) * 0.0025490196f;
-
-                                                  float wt = wellExp * contrastW * satW * anchorBoost;
+                                                  float wt = 0f;
+                                                  if (isAnchor) {
+                                                      float clipFade = refMax >= 232 ? Math.max(0.05f, 1f - (refMax - 232f) / 22f) : 1.0f;
+                                                      float crushFade = (refMin <= 10 && refLinLum < 0.008f) ? 0.45f : 1.0f;
+                                                      wt = 2.4f * clipFade * crushFade;
+                                                  } else if (refMax < 238 && refMin > 12) {
+                                                      float normLum = lumLin * gain;
+                                                      float relDiff = Math.abs(normLum - refLinLum) / Math.max(0.04f, refLinLum);
+                                                      if (relDiff > 0.65f) continue;
+                                                      float ghostFade = relDiff > 0.25f ? Math.max(0.05f, 1f - (relDiff - 0.25f) / 0.40f) : 1.0f;
+                                                      int lumIdx = (int) (0.2126f * rv + 0.7152f * gv + 0.0722f * bv);
+                                                      float wellExp = WELL_EXP_LUT[lumIdx > 255 ? 255 : lumIdx];
+                                                      wt = wellExp * ghostFade * 0.95f;
+                                                  } else if (refMax >= 232) {
+                                                      if (gain > 1.25f && sMax < 246) {
+                                                          float headroom = Math.min(1f, (250f - sMax) / 40f);
+                                                          float satBonus = 1f + ((sMax - sMin) / 255f) * 0.75f;
+                                                          wt = 3.8f * headroom * satBonus;
+                                                      } else if (sMax < 242) {
+                                                          wt = 1.6f;
+                                                      } else {
+                                                          wt = 0.05f;
+                                                      }
+                                                  } else {
+                                                      if (gain < 0.80f && sMax < 238 && sMin > 2) {
+                                                          wt = 1.85f * Math.min(1f, sMax / 45f);
+                                                      } else {
+                                                          wt = 0.45f;
+                                                      }
+                                                  }
+                                                  if (wt <= 0.001f) continue;
                                                   int oi = oRow + sx;
-                                                  rAcc[oi] += rv * wt;
-                                                  gAcc[oi] += gv * wt;
-                                                  bAcc[oi] += bv * wt;
+                                                  rAcc[oi] += (rLin * gain) * wt;
+                                                  gAcc[oi] += (gLin * gain) * wt;
+                                                  bAcc[oi] += (bLin * gain) * wt;
                                                   wAcc[oi] += wt;
                                               }
                                           }
@@ -1910,17 +2084,32 @@ jobs:
                               }
 
                               final int[] merged = new int[nPx];
+                              final int[] fallbackRef = fRefPx;
+                              final int fallbackRefW = fRefSW;
+                              final int fallbackRefH = fRefSH;
                               runRowParallel(ph, new RowTask() {
                                   @Override
                                   public void run(int sStart, int sEnd) {
                                       for (int sy = sStart; sy < sEnd; sy++) {
                                           int base = sy * fw;
-                                          for (int k = base; k < base + fw; k++) {
-                                              float inv = wAcc[k] > 0f ? (1f / wAcc[k]) : 1f;
-                                              int ri = clampByte(rAcc[k] * inv);
-                                              int gi = clampByte(gAcc[k] * inv);
-                                              int bi = clampByte(bAcc[k] * inv);
-                                              merged[k] = 0xFF000000 | (TONE_MAP_LUT[ri] << 16) | (TONE_MAP_LUT[gi] << 8) | TONE_MAP_LUT[bi];
+                                          for (int sx = 0; sx < fw; sx++) {
+                                              int k = base + sx;
+                                              float aw = wAcc[k];
+                                              float rL, gL, bL;
+                                              if (aw > 0.0001f) {
+                                                  float inv = 1f / aw;
+                                                  rL = rAcc[k] * inv;
+                                                  gL = gAcc[k] * inv;
+                                                  bL = bAcc[k] * inv;
+                                              } else if (fallbackRef != null && sy < fallbackRefH && sx < fallbackRefW) {
+                                                  int rc0 = fallbackRef[sy * fallbackRefW + sx];
+                                                  rL = SRGB_TO_LIN[(rc0 >> 16) & 255];
+                                                  gL = SRGB_TO_LIN[(rc0 >> 8) & 255];
+                                                  bL = SRGB_TO_LIN[rc0 & 255];
+                                              } else {
+                                                  rL = 0f; gL = 0f; bL = 0f;
+                                              }
+                                              merged[k] = packToneMappedHdrPixel(rL, gL, bL);
                                           }
                                       }
                                   }
@@ -2647,11 +2836,11 @@ jobs:
                                   saveCopyToDcim(dngBytes, dngName, "image/x-adobe-dng");
 
                                   if ("raw+jpg".equals(job.rawFormat) && jpgBytes != null) {
+                                      // Archive processed JPEG to DCIM/FilmSim too, and send the real 14-bit .dng to the editor
                                       byte[] finalJpg = processSingleJpegBytes(jpgBytes, job.wantDetail, job.isSelfie, job.wantPortrait);
-                                      writeCaptureResult(job.requestId, finalJpg, jpgName, "image/jpeg");
-                                  } else {
-                                      writeCaptureResult(job.requestId, dngBytes, dngName, "image/x-adobe-dng");
+                                      saveCopyToDcim(finalJpg, jpgName, "image/jpeg");
                                   }
+                                  writeCaptureResult(job.requestId, dngBytes, dngName, "image/x-adobe-dng");
                                   notifyNativePhotoReady(job.requestId, true, "");
                               } catch (Exception e) {
                                   notifyNativePhotoReady(job.requestId, false, e.getMessage());

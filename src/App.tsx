@@ -48,7 +48,11 @@ import { BrushToolSettings, MaskOverlay } from './components/MaskOverlay';
 import { MeteringOverlay } from './components/MeteringOverlay';
 import { ToastStack } from './components/ToastStack';
 import { computeAutoEdit } from './engine/autoEdit';
-import { buildCroppedCanvas, getRotatedDimensions } from './engine/cropGeometry';
+import {
+  buildCroppedCanvas,
+  buildCroppedLinearHdr,
+  getRotatedDimensions,
+} from './engine/cropGeometry';
 import { parseCubeLut } from './engine/cubeLut';
 import {
   chooseDesktopSaveDir,
@@ -99,6 +103,7 @@ import {
 import {
   ACCEPTED_FILE_TYPES,
   decodeImageFile,
+  decodeRawLinearFullRes,
   FullResUpgradeResult,
   isAndroidBrowser,
   loadFullResolutionCanvas,
@@ -122,6 +127,7 @@ import {
   getMaxEdgePx,
   GradingPreset,
   isCropModified,
+  LinearHdrBuffer,
   LinearMaskParams,
   LutData,
   MaskAdjustments,
@@ -512,6 +518,7 @@ export function App() {
   const cancelBatchRef = useRef(false);
   const compareDownAtRef = useRef<number>(0);
   const croppedPreviewRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null);
+  const croppedLinearRef = useRef<{ key: string; buffer: LinearHdrBuffer } | null>(null);
   const aiMeteredIdsRef = useRef<Set<string>>(new Set());
   const photosRef = useRef<PhotoItem[]>(photos);
   photosRef.current = photos;
@@ -630,6 +637,36 @@ export function App() {
     [],
   );
 
+  const getPreviewLinearSource = useCallback(
+    (photo: PhotoItem, editingCrop: boolean): LinearHdrBuffer | undefined => {
+      const lin = photo.linearPreview;
+      if (!lin) return undefined;
+      const crop = photo.recipe.crop ?? DEFAULT_CROP;
+      if (editingCrop) {
+        const baseTransform: CropData = {
+          ...DEFAULT_CROP,
+          rotation90: crop.rotation90,
+          straighten: crop.straighten,
+          flipX: crop.flipX,
+          flipY: crop.flipY,
+        };
+        if (!isCropModified(baseTransform)) return lin;
+        const key = `${photo.id}|edit|${crop.rotation90}|${crop.straighten.toFixed(1)}|${crop.flipX}|${crop.flipY}`;
+        if (croppedLinearRef.current?.key === key) return croppedLinearRef.current.buffer;
+        const built = buildCroppedLinearHdr(lin, baseTransform);
+        croppedLinearRef.current = { key, buffer: built };
+        return built;
+      }
+      if (!isCropModified(crop)) return lin;
+      const key = `${photo.id}|final|${crop.x.toFixed(3)},${crop.y.toFixed(3)},${crop.w.toFixed(3)},${crop.h.toFixed(3)}|${crop.rotation90}|${crop.straighten.toFixed(1)}|${crop.flipX}|${crop.flipY}`;
+      if (croppedLinearRef.current?.key === key) return croppedLinearRef.current.buffer;
+      const built = buildCroppedLinearHdr(lin, crop);
+      croppedLinearRef.current = { key, buffer: built };
+      return built;
+    },
+    [],
+  );
+
   // Initialize / dispose WebGL engine when in Edit mode with a photo
   const shouldRenderCanvas = appMode === 'edit' && Boolean(activePhoto);
   useEffect(() => {
@@ -690,6 +727,7 @@ export function App() {
     rafRef.current = requestAnimationFrame(() => {
       rafRef.current = null;
       const src = getPreviewSource(photo, isEditingCrop);
+      const linearSource = getPreviewLinearSource(photo, isEditingCrop);
       const masks = photo.recipe.masks ?? [];
       const enabledMasks = masks.filter((m) => m.enabled).slice(0, 8);
 
@@ -756,6 +794,7 @@ export function App() {
         maskTexToken,
         maskOverlayIndex: activeOverlayIdx,
         maskOverlayMode: maskOverlayMode === 'bw' ? ('bw' as const) : ('red' as const),
+        linearSource,
       };
 
       if (useCpuFallback) {
@@ -794,6 +833,7 @@ export function App() {
     isEditingCrop,
     useCpuFallback,
     getPreviewSource,
+    getPreviewLinearSource,
     activeTool,
     activeMaskId,
     maskOverlayMode,
@@ -861,6 +901,7 @@ export function App() {
             isBelowHd: decoded.isBelowHd,
             thumbUrl: decoded.thumbUrl,
             previewCanvas: decoded.previewCanvas,
+            linearPreview: decoded.linearPreview,
             autoBase: decoded.autoBase,
             autoBaseEnabled: decoded.isRaw,
             autoEdited: false,
@@ -976,6 +1017,7 @@ export function App() {
         const createdMaskIds: string[] = [];
         let previewCanvas: HTMLCanvasElement | null = null;
         let fullCanvas: HTMLCanvasElement | null = null;
+        let fullLinear: LinearHdrBuffer | undefined;
         try {
           const decoded = await decodeImageFile(job.file);
           previewCanvas = decoded.previewCanvas;
@@ -1004,7 +1046,12 @@ export function App() {
             }
           }
 
-          fullCanvas = await loadFullResolutionCanvas(job.file, effectiveBlob);
+          if (decoded.isRaw && decoded.rawSource === 'decoded') {
+            fullLinear = (await decodeRawLinearFullRes(job.file)) ?? decoded.linearPreview;
+            fullCanvas = previewCanvas;
+          } else {
+            fullCanvas = await loadFullResolutionCanvas(job.file, effectiveBlob);
+          }
           const profileId = job.preset?.recipe.profileId ?? job.profileId;
           const profile = PROFILE_MAP[profileId];
           const adjustments = job.preset
@@ -1066,6 +1113,7 @@ export function App() {
               maskTex1: packed.tex1,
               maskTexToken: -1,
               maskOverlayIndex: -1,
+              linearSource: fullLinear,
             },
             job.exportOpts.format,
             job.exportOpts.quality / 100,
@@ -1114,7 +1162,8 @@ export function App() {
           for (const mid of createdMaskIds) {
             deleteCachedMaskRaster(tempPhotoId, mid);
           }
-          if (fullCanvas) {
+          fullLinear = undefined;
+          if (fullCanvas && fullCanvas !== previewCanvas) {
             fullCanvas.width = 0;
             fullCanvas.height = 0;
           }
@@ -2097,6 +2146,10 @@ export function App() {
         if (target) {
           target.previewCanvas.width = 0;
           target.previewCanvas.height = 0;
+          target.linearPreview = undefined;
+        }
+        if (croppedLinearRef.current?.key.startsWith(`${id}|`)) {
+          croppedLinearRef.current = null;
         }
         const next = prev.filter((p) => p.id !== id);
         if (activeId === id) {
@@ -2116,7 +2169,9 @@ export function App() {
     photosRef.current.forEach((p) => {
       p.previewCanvas.width = 0;
       p.previewCanvas.height = 0;
+      p.linearPreview = undefined;
     });
+    croppedLinearRef.current = null;
     engineRef.current?.releaseFrameMemory();
     setPhotos([]);
     setActiveId(null);
@@ -2287,12 +2342,57 @@ export function App() {
 
     onStage?.('Rendering full resolution…');
     await new Promise((r) => setTimeout(r, 16));
-    const fullCanvas = await loadFullResolutionCanvas(item.file, effectiveExportBlob);
     const maxEdge =
       exportOptions.resize === 'original' ? undefined : Number(exportOptions.resize);
-    const transformed = buildCroppedCanvas(fullCanvas, item.recipe.crop ?? DEFAULT_CROP, maxEdge);
+    const crop = item.recipe.crop ?? DEFAULT_CROP;
+    const exportMasks = (item.recipe.masks ?? []).filter((m) => m.enabled).slice(0, 8);
+
+    // For true decoded RAW/DNG files, decode the actual original file at full native resolution
+    // directly into linear floating-point RGBA (never via an 8-bit JPEG intermediate!).
+    if (item.isRaw && item.rawSource === 'decoded') {
+      const fullLinear = (await decodeRawLinearFullRes(item.file)) ?? item.linearPreview;
+      if (fullLinear) {
+        const transformedLinear = buildCroppedLinearHdr(fullLinear, crop, maxEdge);
+        const maskBase =
+          exportMasks.length > 0 ? buildCroppedCanvas(item.previewCanvas, crop) : item.previewCanvas;
+        try {
+          const exportPacked =
+            exportMasks.length > 0
+              ? packMasksToRgba(exportMasks, maskBase, item.id, 768)
+              : { tex0: null, tex1: null, count: 0 };
+          return await renderPhotoToBlob(
+            item.previewCanvas,
+            {
+              profileId: item.recipe.profileId,
+              adjustments: item.recipe.adjustments,
+              autoBase: effectiveAutoBase,
+              autoBaseEnabled: item.autoBaseEnabled,
+              lut,
+              lutStrength: item.recipe.lutStrength,
+              compareOriginal: false,
+              showClipping: false,
+              masks: exportMasks,
+              maskTex0: exportPacked.tex0,
+              maskTex1: exportPacked.tex1,
+              maskTexToken: -1,
+              maskOverlayIndex: -1,
+              linearSource: transformedLinear,
+            },
+            exportOptions.format,
+            exportOptions.quality / 100,
+          );
+        } finally {
+          if (maskBase !== item.previewCanvas) {
+            maskBase.width = 0;
+            maskBase.height = 0;
+          }
+        }
+      }
+    }
+
+    const fullCanvas = await loadFullResolutionCanvas(item.file, effectiveExportBlob);
+    const transformed = buildCroppedCanvas(fullCanvas, crop, maxEdge);
     try {
-      const exportMasks = (item.recipe.masks ?? []).filter((m) => m.enabled).slice(0, 8);
       const exportPacked =
         exportMasks.length > 0
           ? packMasksToRgba(exportMasks, transformed, item.id, 768)

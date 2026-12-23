@@ -11,6 +11,7 @@ import {
   hasAnyHslEdit,
   hasAnyToneCurveEdit,
   HSL_CHANNELS,
+  LinearHdrBuffer,
   LutData,
   MaskItem,
   Mat3,
@@ -37,6 +38,8 @@ export interface RenderParams {
   maskTexToken?: number;
   maskOverlayIndex?: number; // -1 = off, 0..7 = enabled mask index
   maskOverlayMode?: 'red' | 'bw';
+  /** Optional linear floating-point RAW source (preserves 14-bit sensor highlight & shadow headroom). */
+  linearSource?: LinearHdrBuffer;
 }
 
 function toColumnMajor(m: Mat3): Float32Array {
@@ -114,6 +117,25 @@ vec3 linearToSrgb(vec3 c) {
   vec3 low = cl * 12.92;
   vec3 high = 1.055 * safePow3(cl, vec3(1.0 / 2.4)) - 0.055;
   return clamp(mix(low, high, step(vec3(0.0031308), cl)), 0.0, 1.0);
+}
+
+// Decodes texture sample into scene-referred linear light:
+// encoding 0 = 8-bit sRGB, encoding 1 = true linear float RGBA, encoding 2 = sqrt-HDR [0..4.0]
+vec3 decodeSourceLinear(vec3 raw, float encoding) {
+  if (encoding > 1.5) {
+    vec3 c = max(raw, vec3(0.0));
+    return c * c * 4.0;
+  }
+  if (encoding > 0.5) {
+    return max(raw, vec3(0.0));
+  }
+  return srgbToLinear(raw);
+}
+
+vec3 softPreviewRolloff(vec3 lin) {
+  vec3 v = max(lin, vec3(0.0));
+  vec3 excess = max(v - vec3(0.85), vec3(0.0));
+  return mix(v, vec3(0.85) + (0.15 * excess) / (vec3(0.15) + excess), step(vec3(0.85), v));
 }
 
 float luma709(vec3 c) {
@@ -245,9 +267,10 @@ varying vec2 vUv;
 uniform sampler2D uImage;
 uniform float uExposure;
 uniform float uAutoEv;
+uniform float uSourceEncoding;
 ${COMMON_MATH_GLSL}
 void main() {
-  vec3 lin = srgbToLinear(texture2D(uImage, vUv).rgb);
+  vec3 lin = decodeSourceLinear(texture2D(uImage, vUv).rgb, uSourceEncoding);
   lin *= exp2(clamp(uAutoEv + uExposure, -4.0, 4.0));
   float peak = max(luma709(lin), max(lin.r, max(lin.g, lin.b)));
   float excess = max(peak - 0.85, 0.0);
@@ -286,6 +309,7 @@ uniform sampler2D uLutAtlas;
 uniform sampler2D uCurveTex;
 
 uniform float uCompare;
+uniform float uSourceEncoding;
 uniform float uStrength;
 uniform float uExposure;
 uniform float uContrast;
@@ -467,11 +491,16 @@ vec3 applyHslMix(vec3 srgb) {
 void main() {
   vec3 src = sampleLensRgb(vUv);
   if (uCompare > 0.5) {
-    gl_FragColor = vec4(src, 1.0);
+    if (uSourceEncoding > 0.5) {
+      vec3 disp = linearToSrgb(softPreviewRolloff(decodeSourceLinear(src, uSourceEncoding)));
+      gl_FragColor = vec4(disp, 1.0);
+    } else {
+      gl_FragColor = vec4(src, 1.0);
+    }
     return;
   }
 
-  vec3 lin = srgbToLinear(src);
+  vec3 lin = decodeSourceLinear(src, uSourceEncoding);
   vec2 texel = 1.0 / max(uResolution, vec2(1.0));
 
   // 1. Optional Golden-Angle Disc Bokeh (smooth portrait depth-of-field blur)
@@ -492,7 +521,7 @@ void main() {
         float r = sqrt(fk / 16.0);
         float a = fk * GOLDEN;
         vec2 off = vec2(cos(a), sin(a)) * r * radUv;
-        vec3 s = srgbToLinear(sampleLensRgb(clamp(vUv + off, 0.0, 1.0)));
+        vec3 s = decodeSourceLinear(sampleLensRgb(clamp(vUv + off, 0.0, 1.0)), uSourceEncoding);
         // Weight bright specular highlights higher for creamy optical bokeh circles
         float l = luma709(s);
         float w = 1.0 + smoothstep(0.55, 1.2, l) * 2.2 * coc;
@@ -508,14 +537,14 @@ void main() {
   if (needFine) {
     float rad = clamp(max(uResolution.x, uResolution.y) / 1400.0, 0.75, 2.2);
     vec2 stepUv = texel * rad;
-    vec3 n0 = srgbToLinear(sampleLensRgb(vUv + vec2(-stepUv.x, -stepUv.y)));
-    vec3 n1 = srgbToLinear(sampleLensRgb(vUv + vec2( 0.0,      -stepUv.y)));
-    vec3 n2 = srgbToLinear(sampleLensRgb(vUv + vec2( stepUv.x, -stepUv.y)));
-    vec3 n3 = srgbToLinear(sampleLensRgb(vUv + vec2(-stepUv.x,  0.0     )));
-    vec3 n5 = srgbToLinear(sampleLensRgb(vUv + vec2( stepUv.x,  0.0     )));
-    vec3 n6 = srgbToLinear(sampleLensRgb(vUv + vec2(-stepUv.x,  stepUv.y)));
-    vec3 n7 = srgbToLinear(sampleLensRgb(vUv + vec2( 0.0,       stepUv.y)));
-    vec3 n8 = srgbToLinear(sampleLensRgb(vUv + vec2( stepUv.x,  stepUv.y)));
+    vec3 n0 = decodeSourceLinear(sampleLensRgb(vUv + vec2(-stepUv.x, -stepUv.y)), uSourceEncoding);
+    vec3 n1 = decodeSourceLinear(sampleLensRgb(vUv + vec2( 0.0,      -stepUv.y)), uSourceEncoding);
+    vec3 n2 = decodeSourceLinear(sampleLensRgb(vUv + vec2( stepUv.x, -stepUv.y)), uSourceEncoding);
+    vec3 n3 = decodeSourceLinear(sampleLensRgb(vUv + vec2(-stepUv.x,  0.0     )), uSourceEncoding);
+    vec3 n5 = decodeSourceLinear(sampleLensRgb(vUv + vec2( stepUv.x,  0.0     )), uSourceEncoding);
+    vec3 n6 = decodeSourceLinear(sampleLensRgb(vUv + vec2(-stepUv.x,  stepUv.y)), uSourceEncoding);
+    vec3 n7 = decodeSourceLinear(sampleLensRgb(vUv + vec2( 0.0,       stepUv.y)), uSourceEncoding);
+    vec3 n8 = decodeSourceLinear(sampleLensRgb(vUv + vec2( stepUv.x,  stepUv.y)), uSourceEncoding);
     vec3 blur = (n1 + n3 + n5 + n7) * 0.125 + (n0 + n2 + n6 + n8) * 0.0625 + lin * 0.25;
     float lC = luma709(lin);
     float lB = luma709(blur);
@@ -542,7 +571,7 @@ void main() {
     if (abs(fineBoost) > 0.001) {
       float detail = lC - lB;
       float damped = detail / (1.0 + abs(detail) * 6.0);
-      float lGain = clamp(lC + damped * fineBoost, 0.0, 4.0);
+      float lGain = clamp(lC + damped * fineBoost, 0.0, 12.0);
       float ratio = lC > 0.0005 ? lGain / lC : 1.0;
       lin = max(lin * clamp(ratio, 0.25, 2.5), vec3(0.0));
     }
@@ -552,15 +581,15 @@ void main() {
   if (abs(uClarity) > 0.001) {
     float cRad = clamp(max(uResolution.x, uResolution.y) / 260.0, 2.5, 9.0);
     vec2 sUv = texel * cRad;
-    vec3 b0 = srgbToLinear(sampleLensRgb(vUv + vec2(-sUv.x, 0.0)));
-    vec3 b1 = srgbToLinear(sampleLensRgb(vUv + vec2( sUv.x, 0.0)));
-    vec3 b2 = srgbToLinear(sampleLensRgb(vUv + vec2(0.0, -sUv.y)));
-    vec3 b3 = srgbToLinear(sampleLensRgb(vUv + vec2(0.0,  sUv.y)));
+    vec3 b0 = decodeSourceLinear(sampleLensRgb(vUv + vec2(-sUv.x, 0.0)), uSourceEncoding);
+    vec3 b1 = decodeSourceLinear(sampleLensRgb(vUv + vec2( sUv.x, 0.0)), uSourceEncoding);
+    vec3 b2 = decodeSourceLinear(sampleLensRgb(vUv + vec2(0.0, -sUv.y)), uSourceEncoding);
+    vec3 b3 = decodeSourceLinear(sampleLensRgb(vUv + vec2(0.0,  sUv.y)), uSourceEncoding);
     float lC = luma709(lin);
     float lWide = luma709((b0 + b1 + b2 + b3) * 0.25);
     float midMask = clamp(4.0 * lC * (1.0 - lC), 0.0, 1.0);
     float diff = (lC - lWide) * uClarity * 1.35 * midMask;
-    float lOut = clamp(lC + diff / (1.0 + abs(diff) * 2.2), 0.0, 4.0);
+    float lOut = clamp(lC + diff / (1.0 + abs(diff) * 2.2), 0.0, 12.0);
     float ratio = lC > 0.0005 ? lOut / lC : 1.0;
     lin = max(lin * clamp(ratio, 0.3, 2.4), vec3(0.0));
   }
@@ -845,6 +874,11 @@ export class FilmSimEngine {
 
   private sourceTex: WebGLTexture | null = null;
   private sourceKey: HTMLCanvasElement | null = null;
+  private sourceLinearKey: Float32Array | null = null;
+  private sourceEncoding = 0;
+  private isWebGL2 = false;
+  private hasFloatTex = false;
+  private hasFloatLinear = false;
   private lutTex: WebGLTexture | null = null;
   private curveTex: WebGLTexture | null = null;
   private curveKey: string | null = null;
@@ -890,6 +924,10 @@ export class FilmSimEngine {
       return;
     }
     this.gl = gl;
+    this.isWebGL2 =
+      typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext;
+    this.hasFloatTex = this.isWebGL2 || Boolean(gl.getExtension('OES_texture_float'));
+    this.hasFloatLinear = Boolean(gl.getExtension('OES_texture_float_linear'));
 
     this.canvas.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
@@ -899,11 +937,15 @@ export class FilmSimEngine {
       this.contextLost = false;
       this.failed = false;
       this.sourceKey = null;
+      this.sourceLinearKey = null;
+      this.sourceEncoding = 0;
       this.lutKey = null;
       this.curveKey = null;
       this.maskTex0 = null;
       this.maskTex1 = null;
       this.maskTexToken = -1;
+      this.hasFloatTex = this.isWebGL2 || Boolean(gl.getExtension('OES_texture_float'));
+      this.hasFloatLinear = Boolean(gl.getExtension('OES_texture_float_linear'));
       this.setupAndVerify();
     });
 
@@ -1080,7 +1122,7 @@ export class FilmSimEngine {
   private uploadSource(source: HTMLCanvasElement): void {
     const gl = this.gl;
     if (!gl) return;
-    if (this.sourceKey === source && this.sourceTex) return;
+    if (this.sourceKey === source && this.sourceLinearKey === null && this.sourceTex) return;
 
     if (this.sourceTex) gl.deleteTexture(this.sourceTex);
     const tex = gl.createTexture();
@@ -1097,6 +1139,75 @@ export class FilmSimEngine {
     gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
     this.sourceTex = tex;
     this.sourceKey = source;
+    this.sourceLinearKey = null;
+    this.sourceEncoding = 0;
+  }
+
+  private uploadLinearSource(hdr: LinearHdrBuffer): void {
+    const gl = this.gl;
+    if (!gl) return;
+    if (this.sourceLinearKey === hdr.data && this.sourceTex) return;
+
+    if (this.sourceTex) gl.deleteTexture(this.sourceTex);
+    const tex = gl.createTexture();
+    if (!tex) return;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 1);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, 0);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    if (this.hasFloatTex) {
+      const filter = this.hasFloatLinear ? gl.LINEAR : gl.NEAREST;
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+      const internalFmt = this.isWebGL2 ? (gl as WebGL2RenderingContext).RGBA32F : gl.RGBA;
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        internalFmt,
+        hdr.width,
+        hdr.height,
+        0,
+        gl.RGBA,
+        gl.FLOAT,
+        hdr.data,
+      );
+      this.sourceEncoding = 1;
+    } else {
+      // Fallback for rare GPUs without float textures: sqrt-HDR [0..4.0] in RGBA8
+      const px = hdr.width * hdr.height * 4;
+      const packed = new Uint8Array(px);
+      for (let i = 0; i < px; i += 4) {
+        const sr = Math.sqrt(Math.max(0, Math.min(4, hdr.data[i])) * 0.25);
+        const sg = Math.sqrt(Math.max(0, Math.min(4, hdr.data[i + 1])) * 0.25);
+        const sb = Math.sqrt(Math.max(0, Math.min(4, hdr.data[i + 2])) * 0.25);
+        packed[i] = Math.round(sr * 255);
+        packed[i + 1] = Math.round(sg * 255);
+        packed[i + 2] = Math.round(sb * 255);
+        packed[i + 3] = 255;
+      }
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texImage2D(
+        gl.TEXTURE_2D,
+        0,
+        gl.RGBA,
+        hdr.width,
+        hdr.height,
+        0,
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        packed,
+      );
+      this.sourceEncoding = 2;
+    }
+
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, 0);
+    this.sourceTex = tex;
+    this.sourceKey = null;
+    this.sourceLinearKey = hdr.data;
   }
 
   private uploadLut(lut: LutData | null): void {
@@ -1203,8 +1314,9 @@ export class FilmSimEngine {
       return false;
     }
 
-    const w = source.width;
-    const h = source.height;
+    const linSrc = params.linearSource;
+    const w = linSrc ? linSrc.width : source.width;
+    const h = linSrc ? linSrc.height : source.height;
     if (w === 0 || h === 0) return true;
 
     if (this.canvas.width !== w || this.canvas.height !== h) {
@@ -1212,7 +1324,11 @@ export class FilmSimEngine {
       this.canvas.height = h;
     }
 
-    this.uploadSource(source);
+    if (linSrc) {
+      this.uploadLinearSource(linSrc);
+    } else {
+      this.uploadSource(source);
+    }
     this.uploadLut(params.lut);
     if (!this.sourceTex) return false;
 
@@ -1248,6 +1364,7 @@ export class FilmSimEngine {
         gl.uniform1i(gl.getUniformLocation(this.progBright.prog, 'uImage'), 0);
         gl.uniform1f(gl.getUniformLocation(this.progBright.prog, 'uExposure'), adj.exposure);
         gl.uniform1f(gl.getUniformLocation(this.progBright.prog, 'uAutoEv'), autoOn ? params.autoBase.ev : 0);
+        gl.uniform1f(gl.getUniformLocation(this.progBright.prog, 'uSourceEncoding'), this.sourceEncoding);
         this.drawQuad(this.progBright);
 
         gl.useProgram(this.progBlur.prog);
@@ -1361,6 +1478,7 @@ export class FilmSimEngine {
     }
 
     gl.uniform1f(gl.getUniformLocation(p, 'uCompare'), params.compareOriginal ? 1 : 0);
+    gl.uniform1f(gl.getUniformLocation(p, 'uSourceEncoding'), this.sourceEncoding);
     gl.uniform1f(gl.getUniformLocation(p, 'uStrength'), adj.strength / 100);
     gl.uniform1f(gl.getUniformLocation(p, 'uExposure'), adj.exposure);
     gl.uniform1f(gl.getUniformLocation(p, 'uContrast'), adj.contrast / 50);
@@ -1460,6 +1578,8 @@ export class FilmSimEngine {
       gl.deleteTexture(this.sourceTex);
       this.sourceTex = null;
       this.sourceKey = null;
+      this.sourceLinearKey = null;
+      this.sourceEncoding = 0;
     }
     const freeFbo = (t: FboTarget | null) => {
       if (!t) return null;
@@ -1551,8 +1671,9 @@ export function renderFallback2D(
   source: HTMLCanvasElement,
   params: RenderParams,
 ): void {
-  const w = source.width;
-  const h = source.height;
+  const linSrc = params.linearSource;
+  const w = linSrc ? linSrc.width : source.width;
+  const h = linSrc ? linSrc.height : source.height;
   if (w === 0 || h === 0) return;
   if (target.width !== w || target.height !== h) {
     target.width = w;
@@ -1561,11 +1682,27 @@ export function renderFallback2D(
   const ctx = target.getContext('2d', { willReadFrequently: true });
   if (!ctx) return;
 
-  ctx.drawImage(source, 0, 0);
-  if (params.compareOriginal) return;
+  if (!linSrc) {
+    ctx.drawImage(source, 0, 0);
+    if (params.compareOriginal) return;
+  }
 
-  const imgData = ctx.getImageData(0, 0, w, h);
+  const imgData = linSrc ? ctx.createImageData(w, h) : ctx.getImageData(0, 0, w, h);
   const d = imgData.data;
+  const linBuf = linSrc ? linSrc.data : null;
+  if (linBuf && params.compareOriginal) {
+    for (let i = 0; i < w * h * 4; i += 4) {
+      const rl = linBuf[i] > 0.85 ? 0.85 + (0.15 * (linBuf[i] - 0.85)) / (0.15 + linBuf[i] - 0.85) : Math.max(0, linBuf[i]);
+      const gl2 = linBuf[i + 1] > 0.85 ? 0.85 + (0.15 * (linBuf[i + 1] - 0.85)) / (0.15 + linBuf[i + 1] - 0.85) : Math.max(0, linBuf[i + 1]);
+      const bl = linBuf[i + 2] > 0.85 ? 0.85 + (0.15 * (linBuf[i + 2] - 0.85)) / (0.15 + linBuf[i + 2] - 0.85) : Math.max(0, linBuf[i + 2]);
+      d[i] = linToSrgbByte(rl);
+      d[i + 1] = linToSrgbByte(gl2);
+      d[i + 2] = linToSrgbByte(bl);
+      d[i + 3] = 255;
+    }
+    ctx.putImageData(imgData, 0, 0);
+    return;
+  }
   const profile = PROFILE_MAP[params.profileId];
   const adj = params.adjustments;
   const autoOn = params.autoBaseEnabled;
@@ -1618,9 +1755,9 @@ export function renderFallback2D(
       for (let bx = 0; bx < bloomW; bx++) {
         const sx = Math.min(w - 1, Math.floor((bx / bloomW) * w));
         const si = (sy * w + sx) * 4;
-        const lr = SRGB_TO_LIN[d[si]] * expGainB;
-        const lg = SRGB_TO_LIN[d[si + 1]] * expGainB;
-        const lb = SRGB_TO_LIN[d[si + 2]] * expGainB;
+        const lr = (linBuf ? Math.max(0, linBuf[si]) : SRGB_TO_LIN[d[si]]) * expGainB;
+        const lg = (linBuf ? Math.max(0, linBuf[si + 1]) : SRGB_TO_LIN[d[si + 1]]) * expGainB;
+        const lb = (linBuf ? Math.max(0, linBuf[si + 2]) : SRGB_TO_LIN[d[si + 2]]) * expGainB;
         const lum = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
         const peak = Math.max(lum, lr, lg, lb);
         const t = Math.max(0, Math.min(1, (Math.max(lum, peak * 0.85) - 0.45) / (0.92 - 0.45)));
@@ -1771,11 +1908,11 @@ export function renderFallback2D(
     const ny = (y / Math.max(1, h - 1) - 0.5) * 2;
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * 4;
-      let baseR = SRGB_TO_LIN[d[i]];
-      let baseG = SRGB_TO_LIN[d[i + 1]];
-      let baseB = SRGB_TO_LIN[d[i + 2]];
+      let baseR = linBuf ? Math.max(0, linBuf[i]) : SRGB_TO_LIN[d[i]];
+      let baseG = linBuf ? Math.max(0, linBuf[i + 1]) : SRGB_TO_LIN[d[i + 1]];
+      let baseB = linBuf ? Math.max(0, linBuf[i + 2]) : SRGB_TO_LIN[d[i + 2]];
 
-      if (srcCopy) {
+      if (srcCopy && !linBuf) {
         const xm = x >= radStep ? x - radStep : 0;
         const xp = x + radStep < w ? x + radStep : w - 1;
         const ym = y >= radStep ? y - radStep : 0;
@@ -2037,6 +2174,7 @@ export function renderFallback2D(
       d[i] = Math.round(sr * 255);
       d[i + 1] = Math.round(sg * 255);
       d[i + 2] = Math.round(sb * 255);
+      d[i + 3] = 255;
     }
   }
 

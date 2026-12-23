@@ -12,14 +12,37 @@
  * - Luma-only noise-cored, halo-clamped unsharp sharpening (Sabre-inspired crispness)
  */
 
+const SRGB_TO_LIN = new Float32Array(256);
+const LIN_TO_SRGB_4096 = new Uint8Array(4096);
 const WELL_EXP_LUT = new Float32Array(256);
-const TONE_MAP_LUT = new Uint8ClampedArray(256);
 for (let i = 0; i < 256; i++) {
   const v = i / 255;
-  const dist = v - 0.48;
-  WELL_EXP_LUT[i] = Math.exp(-(dist * dist) / (2 * 0.21 * 0.21)) + 0.006;
-  const lifted = v / (v + (1 - v) * 0.88);
-  TONE_MAP_LUT[i] = Math.round((lifted * 0.5 + v * 0.5) * 255);
+  SRGB_TO_LIN[i] = v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+  const dist = v - 0.50;
+  WELL_EXP_LUT[i] = Math.exp(-(dist * dist) / (2 * 0.24 * 0.24)) + 0.008;
+}
+for (let i = 0; i < 4096; i++) {
+  const l = i / 4095;
+  const s = l <= 0.0031308 ? l * 12.92 : 1.055 * Math.pow(l, 1 / 2.4) - 0.055;
+  LIN_TO_SRGB_4096[i] = s <= 0 ? 0 : s >= 1 ? 255 : Math.round(s * 255);
+}
+
+/**
+ * Black-point-preserving C1-continuous HDR shoulder curve (zero haze, zero lifted blacks).
+ * Linear values 0..0.72 pass through untouched for deep blacks and crisp midtone contrast;
+ * recovered HDR highlights >0.72 compress smoothly toward 1.0 instead of clipping white.
+ */
+function hdrToneMapScalar(x: number): number {
+  if (x <= 0) return 0;
+  if (x <= 0.72) return x;
+  const excess = x - 0.72;
+  return 0.72 + (0.28 * excess) / (0.28 + excess);
+}
+
+function linToSrgbByteFast(l: number): number {
+  if (l <= 0) return 0;
+  if (l >= 1) return 255;
+  return LIN_TO_SRGB_4096[(l * 4095 + 0.5) | 0];
 }
 
 interface LumaProxy {
@@ -464,8 +487,11 @@ export function blendDenoiseFrames(frames: HTMLCanvasElement[]): HTMLCanvasEleme
  * GCam HDR+-style multi-frame exposure fusion (full native resolution):
  * - Picks the sharpest best-exposed frame as alignment anchor
  * - Aligns bracketed frames using gain-normalized luma pyramid
- * - Mertens weights: well-exposedness x local contrast x saturation
- * - Applies gentle highlight roll-off & shadow recovery curve
+ * - Merges in LINEAR LIGHT with per-frame exposure-ratio normalization so
+ *   midtones retain full natural contrast (zero grey haze or lifted blacks)
+ * - In clipped highlight regions, aggressively fades clipped anchor pixels and
+ *   pulls genuine unclipped radiance from darker bracketed frames
+ * - Applies luminance-preserving C1 highlight shoulder (0..0.72 untouched!)
  */
 export function blendHdrFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
   if (frames.length === 0) {
@@ -474,11 +500,11 @@ export function blendHdrFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
   if (frames.length === 1) return frames[0];
 
   const proxies = frames.map((f) => buildLumaProxy(f, 192));
-  // Anchor on the best-exposed + sharpest frame near midtone (128)
+  // Anchor on the best-exposed + sharpest frame near midtone (124)
   let refIdx = 0;
   let bestAnchor = -1;
   for (let i = 0; i < proxies.length; i++) {
-    const expScore = Math.exp(-Math.pow((proxies[i].mean - 122) / 68, 2));
+    const expScore = Math.exp(-Math.pow((proxies[i].mean - 124) / 64, 2));
     const score = proxies[i].sharpness * (0.35 + 0.65 * expScore);
     if (score > bestAnchor) {
       bestAnchor = score;
@@ -504,35 +530,95 @@ export function blendHdrFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
   const accB = new Float32Array(nPx);
   const accW = new Float32Array(nPx);
 
+  // Measure linear exposure gain per frame against anchor on clean midtone pixels
+  const frameDatas: Array<Uint8ClampedArray | null> = new Array(frames.length).fill(null);
+  const shifts: Array<{ dx: number; dy: number }> = new Array(frames.length);
+  const linGains = new Float32Array(frames.length);
+
   for (let f = 0; f < frames.length; f++) {
     const c = frames[f];
-    if (c.width !== w || c.height !== h) continue;
+    if (c.width !== w || c.height !== h) {
+      shifts[f] = { dx: 0, dy: 0 };
+      linGains[f] = 1;
+      continue;
+    }
     const ctx = c.getContext('2d', { willReadFrequently: true });
-    if (!ctx) continue;
+    if (!ctx) {
+      shifts[f] = { dx: 0, dy: 0 };
+      linGains[f] = 1;
+      continue;
+    }
     const d = f === refIdx ? refData : ctx.getImageData(0, 0, w, h).data;
-    let dx = 0;
-    let dy = 0;
-    if (f !== refIdx) {
-      const est = alignProxyShift(refProxy, proxies[f], w, h, true);
-      const refShift = refineShiftFullRes(
-        refData,
-        d,
-        w,
-        h,
-        est.dx,
-        est.dy,
-        true,
-        refProxy.mean,
-        proxies[f].mean,
-      );
-      dx = refShift.dx;
-      dy = refShift.dy;
+    frameDatas[f] = d;
+    if (f === refIdx) {
+      shifts[f] = { dx: 0, dy: 0 };
+      linGains[f] = 1;
+      continue;
     }
 
+    const est = alignProxyShift(refProxy, proxies[f], w, h, true);
+    const refShift = refineShiftFullRes(
+      refData,
+      d,
+      w,
+      h,
+      est.dx,
+      est.dy,
+      true,
+      refProxy.mean,
+      proxies[f].mean,
+    );
+    shifts[f] = refShift;
+
+    // Robust exposure ratio in linear light from overlapping unclipped midtones
+    const step = Math.max(4, Math.floor(Math.min(w, h) / 64));
+    let refSum = 0;
+    let curSum = 0;
+    let cnt = 0;
+    for (let y = step; y < h - step; y += step) {
+      const my = y + refShift.dy;
+      if (my < 0 || my >= h) continue;
+      for (let x = step; x < w - step; x += step) {
+        const mx = x + refShift.dx;
+        if (mx < 0 || mx >= w) continue;
+        const ro = (y * w + x) * 4;
+        const mo = (my * w + mx) * 4;
+        const rM = Math.max(refData[ro], refData[ro + 1], refData[ro + 2]);
+        const rm = Math.min(refData[ro], refData[ro + 1], refData[ro + 2]);
+        const cM = Math.max(d[mo], d[mo + 1], d[mo + 2]);
+        const cm = Math.min(d[mo], d[mo + 1], d[mo + 2]);
+        if (rM < 232 && rm > 14 && cM < 232 && cm > 14) {
+          const rl = 0.2126 * SRGB_TO_LIN[refData[ro]] + 0.7152 * SRGB_TO_LIN[refData[ro + 1]] + 0.0722 * SRGB_TO_LIN[refData[ro + 2]];
+          const cl = 0.2126 * SRGB_TO_LIN[d[mo]] + 0.7152 * SRGB_TO_LIN[d[mo + 1]] + 0.0722 * SRGB_TO_LIN[d[mo + 2]];
+          if (rl > 0.015 && cl > 0.015) {
+            refSum += rl;
+            curSum += cl;
+            cnt++;
+          }
+        }
+      }
+    }
+    if (cnt >= 16 && curSum > 1e-4) {
+      linGains[f] = Math.max(0.08, Math.min(12.0, refSum / curSum));
+    } else {
+      const rLin = Math.pow(Math.max(8, refProxy.mean) / 255, 2.2);
+      const fLin = Math.pow(Math.max(8, proxies[f].mean) / 255, 2.2);
+      linGains[f] = Math.max(0.08, Math.min(12.0, rLin / Math.max(1e-4, fLin)));
+    }
+  }
+
+  // Merge in linear radiance space
+  for (let f = 0; f < frames.length; f++) {
+    const d = frameDatas[f];
+    if (!d) continue;
     const isAnchor = f === refIdx;
-    const anchorBoost = isAnchor ? 2.15 : 1.0;
-    const gain = !isAnchor && proxies[f].mean > 8 ? refProxy.mean / proxies[f].mean : 1;
+    const dx = shifts[f].dx;
+    const dy = shifts[f].dy;
+    const linGain = linGains[f];
+    const isDarkerFrame = linGain > 1.25;
+    const isBrighterFrame = linGain < 0.80;
     const w8 = w * 8;
+
     for (let y = 0; y < h; y++) {
       const my = y + dy;
       if (my < 0 || my >= h) continue;
@@ -546,50 +632,94 @@ export function blendHdrFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
         const p = rRow + x;
         const ro = p * 4;
         const mo = (mRow + mx) * 4;
+
         const rv = d[mo];
         const gv = d[mo + 1];
         const bv = d[mo + 2];
+        const sMax = rv > gv ? (rv > bv ? rv : bv) : gv > bv ? gv : bv;
+        const sMin = rv < gv ? (rv < bv ? rv : bv) : gv < bv ? gv : bv;
 
-        const lum = 0.2126 * rv + 0.7152 * gv + 0.0722 * bv;
-        const lumIdx = lum | 0;
-        const wellExp = WELL_EXP_LUT[lumIdx > 255 ? 255 : lumIdx];
+        const rLin = SRGB_TO_LIN[rv];
+        const gLin = SRGB_TO_LIN[gv];
+        const bLin = SRGB_TO_LIN[bv];
+        const lumLin = 0.2126 * rLin + 0.7152 * gLin + 0.0722 * bLin;
 
-        // Ghost/misalignment rejection against anchor outside extreme highlight/shadow recovery zones
-        let ghostW = 1.0;
-        if (!isAnchor) {
-          const refLum = 0.2126 * refData[ro] + 0.7152 * refData[ro + 1] + 0.0722 * refData[ro + 2];
-          if (refLum > 55 && refLum < 210) {
-            const diff = Math.abs(lum * gain - refLum);
-            if (diff > 48) continue;
-            if (diff > 20) ghostW = Math.max(0.15, 1 - (diff - 20) / 32);
+        // Exposure-normalized linear radiance
+        const rNorm = rLin * linGain;
+        const gNorm = gLin * linGain;
+        const bNorm = bLin * linGain;
+
+        const refR = refData[ro];
+        const refG = refData[ro + 1];
+        const refB = refData[ro + 2];
+        const refMax = refR > refG ? (refR > refB ? refR : refB) : refG > refB ? refG : refB;
+        const refMin = refR < refG ? (refR < refB ? refR : refB) : refG < refB ? refG : refB;
+        const refLinLum =
+          0.2126 * SRGB_TO_LIN[refR] +
+          0.7152 * SRGB_TO_LIN[refG] +
+          0.0722 * SRGB_TO_LIN[refB];
+
+        let wt = 0;
+        if (isAnchor) {
+          // Strong contrast-preserving anchor in clean midtones,
+          // aggressively fades when clipped so darker brackets recover real highlight detail.
+          let clipFade = 1.0;
+          if (refMax >= 232) {
+            clipFade = Math.max(0.05, 1 - (refMax - 232) / 22);
           }
-          // Prefer bracketed frames specifically where the anchor is clipped or crushed
-          if (refLum >= 205 && lum < 235) ghostW *= 1.85;
-          else if (refLum <= 62 && lum > 22) ghostW *= 1.75;
-          else ghostW *= 0.6;
+          // Slightly soften noisy deep-shadow anchor weight so brighter frames clean shadow noise
+          let crushFade = 1.0;
+          if (refMin <= 10 && refLinLum < 0.008) {
+            crushFade = 0.45;
+          }
+          wt = 2.4 * clipFade * crushFade;
+        } else {
+          const normLum = lumLin * linGain;
+          // Ghost rejection on unclipped pixels
+          if (refMax < 238 && refMin > 12) {
+            const relDiff = Math.abs(normLum - refLinLum) / Math.max(0.04, refLinLum);
+            if (relDiff > 0.65) continue;
+            const ghostFade = relDiff > 0.25 ? Math.max(0.05, 1 - (relDiff - 0.25) / 0.40) : 1.0;
+            const mxL = mx > 1 ? mo - 8 : mo;
+            const mxR = mx < w - 2 ? mo + 8 : mo;
+            const myU = hasU ? mo - w8 : mo;
+            const myD = hasD ? mo + w8 : mo;
+            const lL = 0.299 * d[mxL] + 0.587 * d[mxL + 1] + 0.114 * d[mxL + 2];
+            const lR = 0.299 * d[mxR] + 0.587 * d[mxR + 1] + 0.114 * d[mxR + 2];
+            const lU = 0.299 * d[myU] + 0.587 * d[myU + 1] + 0.114 * d[myU + 2];
+            const lD = 0.299 * d[myD] + 0.587 * d[myD + 1] + 0.114 * d[myD + 2];
+            const grad = (Math.abs(lR - lL) + Math.abs(lD - lU)) * 0.0019607843;
+            const contrastW = 0.45 + grad * 1.6;
+            const lumSrgb = (0.2126 * rv + 0.7152 * gv + 0.0722 * bv) | 0;
+            const wellExp = WELL_EXP_LUT[lumSrgb > 255 ? 255 : lumSrgb];
+            wt = wellExp * contrastW * ghostFade * 0.95;
+          } else if (refMax >= 232) {
+            // Highlight recovery zone: strongly favor genuinely unclipped darker frames!
+            if (isDarkerFrame && sMax < 246) {
+              const headroom = Math.min(1, (250 - sMax) / 40);
+              const satBonus = 1 + ((sMax - sMin) / 255) * 0.75;
+              wt = 3.8 * headroom * satBonus;
+            } else if (sMax < 242) {
+              wt = 1.6;
+            } else {
+              wt = 0.05;
+            }
+          } else {
+            // Deep shadow zone: borrow clean exposure-normalized radiance from brighter frames
+            // (zero fake grey black-floor lift!)
+            if (isBrighterFrame && sMax < 238 && sMin > 2) {
+              const cleanFade = Math.min(1, sMax / 45);
+              wt = 1.85 * cleanFade;
+            } else {
+              wt = 0.45;
+            }
+          }
         }
 
-        // Local contrast weight via fast 2px luminance gradient
-        const mxL = mx > 1 ? mo - 8 : mo;
-        const mxR = mx < w - 2 ? mo + 8 : mo;
-        const myU = hasU ? mo - w8 : mo;
-        const myD = hasD ? mo + w8 : mo;
-        const lumL = 0.299 * d[mxL] + 0.587 * d[mxL + 1] + 0.114 * d[mxL + 2];
-        const lumR = 0.299 * d[mxR] + 0.587 * d[mxR + 1] + 0.114 * d[mxR + 2];
-        const lumU = 0.299 * d[myU] + 0.587 * d[myU + 1] + 0.114 * d[myU + 2];
-        const lumD = 0.299 * d[myD] + 0.587 * d[myD + 1] + 0.114 * d[myD + 2];
-        const grad = (Math.abs(lumR - lumL) + Math.abs(lumD - lumU)) * 0.0019607843;
-        const contrastW = 0.35 + grad * 1.8;
-
-        // Saturation weight (prefers rich color over clipped grey)
-        const mxC = rv > gv ? (rv > bv ? rv : bv) : gv > bv ? gv : bv;
-        const mnC = rv < gv ? (rv < bv ? rv : bv) : gv < bv ? gv : bv;
-        const satW = 0.55 + (mxC - mnC) * 0.0025490196;
-
-        const wt = wellExp * contrastW * satW * anchorBoost * ghostW;
-        accR[p] += rv * wt;
-        accG[p] += gv * wt;
-        accB[p] += bv * wt;
+        if (wt <= 0.001) continue;
+        accR[p] += rNorm * wt;
+        accG[p] += gNorm * wt;
+        accB[p] += bNorm * wt;
         accW[p] += wt;
       }
     }
@@ -598,18 +728,51 @@ export function blendHdrFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
   const outImg = outCtx.createImageData(w, h);
   const od = outImg.data;
   for (let p = 0, o = 0; p < nPx; p++, o += 4) {
-    const inv = accW[p] > 0 ? 1 / accW[p] : 1;
-    const ri = (accR[p] * inv + 0.5) | 0;
-    const gi = (accG[p] * inv + 0.5) | 0;
-    const bi = (accB[p] * inv + 0.5) | 0;
-    od[o] = TONE_MAP_LUT[ri < 0 ? 0 : ri > 255 ? 255 : ri];
-    od[o + 1] = TONE_MAP_LUT[gi < 0 ? 0 : gi > 255 ? 255 : gi];
-    od[o + 2] = TONE_MAP_LUT[bi < 0 ? 0 : bi > 255 ? 255 : bi];
+    const aw = accW[p];
+    let rL: number;
+    let gL: number;
+    let bL: number;
+    if (aw > 0.0001) {
+      const inv = 1 / aw;
+      rL = accR[p] * inv;
+      gL = accG[p] * inv;
+      bL = accB[p] * inv;
+    } else {
+      rL = SRGB_TO_LIN[refData[o]];
+      gL = SRGB_TO_LIN[refData[o + 1]];
+      bL = SRGB_TO_LIN[refData[o + 2]];
+    }
+
+    // Luminance-preserving highlight shoulder keeps saturated skies/sunsets/lights rich
+    // while black point stays anchored at exact 0 (zero haze).
+    const lHdr = 0.2126 * rL + 0.7152 * gL + 0.0722 * bL;
+    if (lHdr > 0.72) {
+      const lMapped = hdrToneMapScalar(lHdr);
+      const scale = lMapped / lHdr;
+      rL *= scale;
+      gL *= scale;
+      bL *= scale;
+      // Gently desaturate only extreme blown peaks (>1.6 linear) to avoid neon clipping
+      if (lHdr > 1.6) {
+        const desat = Math.min(0.42, (lHdr - 1.6) * 0.22);
+        rL = rL + (lMapped - rL) * desat;
+        gL = gL + (lMapped - gL) * desat;
+        bL = bL + (lMapped - bL) * desat;
+      }
+    }
+    // Per-channel soft ceiling protection for strong single-channel specular highlights
+    if (rL > 0.88) rL = hdrToneMapScalar(rL);
+    if (gL > 0.88) gL = hdrToneMapScalar(gL);
+    if (bL > 0.88) bL = hdrToneMapScalar(bL);
+
+    od[o] = linToSrgbByteFast(rL);
+    od[o + 1] = linToSrgbByteFast(gL);
+    od[o + 2] = linToSrgbByteFast(bL);
     od[o + 3] = 255;
   }
   outCtx.putImageData(outImg, 0, 0);
   // Crisp micro-detail + local clarity recovery
-  applyPreCaptureDetailStrength(out, 0.52);
+  applyPreCaptureDetailStrength(out, 0.44);
   return out;
 }
 
