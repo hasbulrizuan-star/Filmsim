@@ -211,6 +211,7 @@ export interface Adjustments {
   grain: number; // 0..100
   halation: number; // 0..100
   bloom: number; // 0..100
+  bokeh: number; // 0..100
   vignette: number; // 0..100
   vignetteMidpoint: number; // 0..100
   vignetteFeather: number; // 0..100
@@ -592,6 +593,7 @@ export function createDefaultAdjustments(): Adjustments {
     grain: 0,
     halation: 0,
     bloom: 0,
+    bokeh: 0,
     vignette: 0,
     vignetteMidpoint: 50,
     vignetteFeather: 65,

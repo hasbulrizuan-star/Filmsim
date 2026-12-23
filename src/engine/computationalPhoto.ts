@@ -689,3 +689,140 @@ export function applyPreCaptureDetail(canvas: HTMLCanvasElement, detail: boolean
   if (!detail) return;
   applyPreCaptureDetailStrength(canvas, 0.72);
 }
+
+/**
+ * Applies smooth Portrait Mode radial bokeh (downscaled multi-pass Gaussian blur +
+ * elliptical subject focus mask + gentle highlight bokeh pop) onto a captured canvas.
+ */
+export function applyPortraitBokeh(canvas: HTMLCanvasElement, strength = 0.88): void {
+  const w = canvas.width;
+  const h = canvas.height;
+  if (w < 32 || h < 32 || strength <= 0.01) return;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return;
+
+  const scale = Math.max(2, Math.min(8, Math.round(Math.max(w, h) / 420)));
+  const bw = Math.max(24, Math.floor(w / scale));
+  const bh = Math.max(24, Math.floor(h / scale));
+  const blurCanvas = document.createElement('canvas');
+  blurCanvas.width = bw;
+  blurCanvas.height = bh;
+  const bctx = blurCanvas.getContext('2d', { willReadFrequently: true });
+  if (!bctx) return;
+  bctx.drawImage(canvas, 0, 0, bw, bh);
+
+  const bImg = bctx.getImageData(0, 0, bw, bh);
+  const bd = bImg.data;
+  const bn = bw * bh;
+  const r0 = new Float32Array(bn);
+  const g0 = new Float32Array(bn);
+  const b0 = new Float32Array(bn);
+  for (let i = 0, o = 0; i < bn; i++, o += 4) {
+    r0[i] = bd[o];
+    g0[i] = bd[o + 1];
+    b0[i] = bd[o + 2];
+  }
+  const r1 = new Float32Array(bn);
+  const g1 = new Float32Array(bn);
+  const b1 = new Float32Array(bn);
+  const rad = Math.max(3, Math.min(10, Math.round(4 + 5 * strength)));
+  const inv = 1 / (2 * rad + 1);
+
+  for (let pass = 0; pass < 2; pass++) {
+    for (let y = 0; y < bh; y++) {
+      const row = y * bw;
+      let sr = 0;
+      let sg = 0;
+      let sb = 0;
+      for (let k = -rad; k <= rad; k++) {
+        const cx = k < 0 ? 0 : k >= bw ? bw - 1 : k;
+        sr += r0[row + cx];
+        sg += g0[row + cx];
+        sb += b0[row + cx];
+      }
+      for (let x = 0; x < bw; x++) {
+        r1[row + x] = sr * inv;
+        g1[row + x] = sg * inv;
+        b1[row + x] = sb * inv;
+        const xa = x + rad + 1 >= bw ? bw - 1 : x + rad + 1;
+        const xs = x - rad < 0 ? 0 : x - rad;
+        sr += r0[row + xa] - r0[row + xs];
+        sg += g0[row + xa] - g0[row + xs];
+        sb += b0[row + xa] - b0[row + xs];
+      }
+    }
+    for (let x = 0; x < bw; x++) {
+      let sr = 0;
+      let sg = 0;
+      let sb = 0;
+      for (let k = -rad; k <= rad; k++) {
+        const cy = k < 0 ? 0 : k >= bh ? bh - 1 : k;
+        const ci = cy * bw + x;
+        sr += r1[ci];
+        sg += g1[ci];
+        sb += b1[ci];
+      }
+      for (let y = 0; y < bh; y++) {
+        const idx = y * bw + x;
+        r0[idx] = sr * inv;
+        g0[idx] = sg * inv;
+        b0[idx] = sb * inv;
+        const ya = y + rad + 1 >= bh ? bh - 1 : y + rad + 1;
+        const ys = y - rad < 0 ? 0 : y - rad;
+        sr += r1[ya * bw + x] - r1[ys * bw + x];
+        sg += g1[ya * bw + x] - g1[ys * bw + x];
+        sb += b1[ya * bw + x] - b1[ys * bw + x];
+      }
+    }
+  }
+  blurCanvas.width = 0;
+  blurCanvas.height = 0;
+
+  const img = ctx.getImageData(0, 0, w, h);
+  const d = img.data;
+  const cxNorm = 0.5;
+  const cyNorm = h >= w ? 0.43 : 0.46;
+  const rxInv = 1 / 0.36;
+  const ryInv = 1 / 0.42;
+
+  for (let y = 0; y < h; y++) {
+    const ny = (y / Math.max(1, h - 1) - cyNorm) * ryInv;
+    const fy = (y * (bh - 1)) / Math.max(1, h - 1);
+    const y0 = fy | 0;
+    const y1 = y0 + 1 < bh ? y0 + 1 : bh - 1;
+    const ty = fy - y0;
+    const bRow0 = y0 * bw;
+    const bRow1 = y1 * bw;
+    for (let x = 0; x < w; x++) {
+      const nx = (x / Math.max(1, w - 1) - cxNorm) * rxInv;
+      const dist = Math.sqrt(nx * nx + ny * ny);
+      let t = (dist - 0.68) / 0.92;
+      if (t <= 0) continue;
+      if (t > 1) t = 1;
+      const mask = t * t * (3 - 2 * t) * strength;
+      const fx = (x * (bw - 1)) / Math.max(1, w - 1);
+      const x0 = fx | 0;
+      const x1 = x0 + 1 < bw ? x0 + 1 : bw - 1;
+      const tx = fx - x0;
+      const w00 = (1 - tx) * (1 - ty);
+      const w10 = tx * (1 - ty);
+      const w01 = (1 - tx) * ty;
+      const w11 = tx * ty;
+      let br = r0[bRow0 + x0] * w00 + r0[bRow0 + x1] * w10 + r0[bRow1 + x0] * w01 + r0[bRow1 + x1] * w11;
+      let bg = g0[bRow0 + x0] * w00 + g0[bRow0 + x1] * w10 + g0[bRow1 + x0] * w01 + g0[bRow1 + x1] * w11;
+      let bb = b0[bRow0 + x0] * w00 + b0[bRow0 + x1] * w10 + b0[bRow1 + x0] * w01 + b0[bRow1 + x1] * w11;
+      const lum = (0.2126 * br + 0.7152 * bg + 0.0722 * bb) / 255;
+      if (lum > 0.76) {
+        const boost = 1 + (lum - 0.76) * 0.45 * mask;
+        br = Math.min(255, br * boost);
+        bg = Math.min(255, bg * boost);
+        bb = Math.min(255, bb * boost);
+      }
+      const o = (y * w + x) * 4;
+      d[o] = Math.round(d[o] + (br - d[o]) * mask);
+      d[o + 1] = Math.round(d[o + 1] + (bg - d[o + 1]) * mask);
+      d[o + 2] = Math.round(d[o + 2] + (bb - d[o + 2]) * mask);
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}

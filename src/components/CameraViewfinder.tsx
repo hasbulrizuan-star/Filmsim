@@ -23,11 +23,13 @@ import {
   Timer,
   Unlock,
   Upload,
+  UserRound,
   X,
   Zap,
   ZapOff,
 } from 'lucide-react';
 import {
+  applyPortraitBokeh,
   applyPreCaptureDetail,
   blendDenoiseFrames,
   blendHdrFrames,
@@ -665,6 +667,11 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const [mirrorFrontCamera, setMirrorFrontCamera] = useState<boolean>(
     initialCamSettings.mirrorFrontCamera,
   );
+  const [portraitMode, setPortraitMode] = useState<boolean>(initialCamSettings.portraitMode);
+  const portraitModeRef = useRef<boolean>(initialCamSettings.portraitMode);
+  useEffect(() => {
+    portraitModeRef.current = portraitMode;
+  }, [portraitMode]);
   const [maxResMode, setMaxResMode] = useState<boolean>(initialCamSettings.maxResMode);
   const maxResModeRef = useRef<boolean>(initialCamSettings.maxResMode);
   useEffect(() => {
@@ -731,6 +738,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       manualSettings,
       compOptions,
       mirrorFrontCamera,
+      portraitMode,
       maxResMode,
       preferredGalleryPackage,
     });
@@ -746,6 +754,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     manualSettings,
     compOptions,
     mirrorFrontCamera,
+    portraitMode,
     maxResMode,
     preferredGalleryPackage,
   ]);
@@ -1266,11 +1275,28 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     };
   }, [active, clearNativeTimeout]);
 
-  // Push Manual / Comp / Selfie-Mirror / Aspect-Ratio / High-Res controls directly into live Camera2 session
+  // Push Manual / Comp / Selfie-Mirror / Aspect-Ratio / High-Res / Portrait controls directly into live Camera2 session
   useEffect(() => {
     if (!active || !ready || !useNativeLive) return;
-    applyNativeControls(manualSettings, compOptions, mirrorFrontCamera, aspectRatio, maxResMode);
-  }, [active, ready, useNativeLive, manualSettings, compOptions, mirrorFrontCamera, aspectRatio, maxResMode]);
+    applyNativeControls(
+      manualSettings,
+      compOptions,
+      mirrorFrontCamera,
+      aspectRatio,
+      maxResMode,
+      portraitMode,
+    );
+  }, [
+    active,
+    ready,
+    useNativeLive,
+    manualSettings,
+    compOptions,
+    mirrorFrontCamera,
+    aspectRatio,
+    maxResMode,
+    portraitMode,
+  ]);
 
   useEffect(() => {
     if (!active || !useNativeLive) return;
@@ -2187,6 +2213,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     const snapshotMirror = mirrorFrontCamera;
     const snapshotAspect = aspectRatio;
     const snapshotMaxRes = maxResModeRef.current;
+    const snapshotPortrait = portraitModeRef.current;
 
     // Case 0: Real native Camera2 live preview still capture (concurrent background queue)
     if (useNativeLive && hasNativeLivePreviewBridge()) {
@@ -2214,6 +2241,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
               snapshotMirror,
               snapshotAspect,
               snapshotMaxRes,
+              snapshotPortrait,
             );
             onCapture(file, snapshotProfileId);
           } catch {
@@ -2388,7 +2416,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 const needsMirror = facingMode === 'user' && snapshotMirror;
                 const needsCrop = snapshotAspect !== 'full';
                 const needsDetail = snapshotComp.detail;
-                if (needsMirror || needsCrop || needsDetail) {
+                const needsPortrait = snapshotPortrait;
+                if (needsMirror || needsCrop || needsDetail || needsPortrait) {
                   const bmp = await createImageBitmap(photoBlob);
                   const pc = computeAspectCrop(bmp.width, bmp.height, 1);
                   const outC = document.createElement('canvas');
@@ -2402,6 +2431,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                     }
                     octx.drawImage(bmp, pc.sx, pc.sy, pc.cw, pc.ch, 0, 0, pc.cw, pc.ch);
                     if (needsDetail) applyPreCaptureDetail(outC, true);
+                    if (needsPortrait) applyPortraitBokeh(outC, 0.88);
                     const processed = await new Promise<Blob | null>((res) =>
                       outC.toBlob(res, 'image/jpeg', 0.98),
                     );
@@ -2479,6 +2509,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           if (finalCanvas) {
             if (snapshotComp.detail) {
               applyPreCaptureDetail(finalCanvas, true);
+            }
+            if (snapshotPortrait) {
+              applyPortraitBokeh(finalCanvas, 0.88);
             }
             await new Promise<void>((resolve) => {
               finalCanvas!.toBlob(
@@ -2782,22 +2815,24 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           </span>
         </div>
 
-        {/* Right: Single contextual action (Edit when photos exist) */}
+        {/* Right: Clearly labeled Gallery shortcut (opens preferred Android Gallery app or picker) */}
         <div className="flex items-center justify-end">
-          {photos.length > 0 && (
-            <button
-              type="button"
-              onClick={() => {
-                setOptionsOpen(false);
-                onOpenEditor();
-              }}
-              aria-label={`Open editor (${photos.length} photos)`}
-              className="vf-press vf-chip-pop min-h-[40px] px-3.5 rounded-full bg-[#e85d2a] hover:bg-[#f06d3d] text-white text-xs font-medium flex items-center gap-1.5 whitespace-nowrap shrink-0"
-            >
-              <SlidersHorizontal className="w-3.5 h-3.5" />
-              <span>Edit</span>
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => {
+              setOptionsOpen(false);
+              if (hasNativeGalleryBridge()) {
+                const opened = openPreferredGallery(preferredGalleryPackage);
+                if (opened) return;
+              }
+              onOpenGallery();
+            }}
+            aria-label="Open gallery"
+            className="vf-press min-h-[40px] px-3 rounded-full bg-black/45 hover:bg-black/65 border border-white/15 text-[#f4f4f5] text-xs font-medium flex items-center gap-1.5 backdrop-blur-md whitespace-nowrap shrink-0"
+          >
+            <Images className="w-3.5 h-3.5 text-[#f6b73c]" />
+            <span>Gallery</span>
+          </button>
         </div>
       </header>
 
@@ -2913,8 +2948,41 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 </button>
               </div>
 
+              {/* Compact Major Settings Summary (visible only while Options sheet is open) */}
+              {optionsOpen && (
+                <div className="px-4 py-2 bg-white/[0.03] border-b border-white/[0.07] flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[10px] font-mono text-[#a1a1aa]">
+                  <span className="text-[#f4f4f5] font-semibold">
+                    {captureFormat === 'raw+jpg' ? 'RAW+JPG' : captureFormat.toUpperCase()}
+                  </span>
+                  <span aria-hidden="true" className="text-white/20">·</span>
+                  <span>{aspectRatio === 'full' ? 'Full' : aspectRatio}</span>
+                  <span aria-hidden="true" className="text-white/20">·</span>
+                  <span className={maxResMode && activeSupportsMaxRes ? 'text-[#f6b73c]' : ''}>
+                    {maxResMode && activeSupportsMaxRes
+                      ? `${activeMaxResMp > 0 ? `${activeMaxResMp}MP` : 'High-MP'}`
+                      : 'Std res'}
+                  </span>
+                  <span aria-hidden="true" className="text-white/20">·</span>
+                  <span className={portraitMode ? 'text-[#f6b73c]' : ''}>
+                    Portrait {portraitMode ? 'On' : 'Off'}
+                  </span>
+                  <span aria-hidden="true" className="text-white/20">·</span>
+                  <span>Mirror {mirrorFrontCamera ? 'On' : 'Off'}</span>
+                  <span aria-hidden="true" className="text-white/20">·</span>
+                  <span>
+                    {manualSettings.mode === 'manual'
+                      ? 'Manual'
+                      : manualSettings.evComp !== 0
+                        ? `EV ${manualSettings.evComp > 0 ? '+' : ''}${manualSettings.evComp.toFixed(1)}`
+                        : 'Auto'}
+                  </span>
+                  <span aria-hidden="true" className="text-white/20">·</span>
+                  <span>{activeFilmProfile?.name || 'Natural'}</span>
+                </div>
+              )}
+
               {/* Scrollable Sheet Body */}
-              <div className="max-h-[62dvh] overflow-y-auto px-4 py-4">
+              <div className="max-h-[60dvh] overflow-y-auto px-4 py-4">
                 <div key={optionsTab} className="vf-tab-panel space-y-4">
                 {/* TAB 1: GENERAL (Capture mode + Quick tiles + Preset when Final) */}
                 {optionsTab === 'quick' && (
@@ -3179,6 +3247,48 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                           <span
                             className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
                               mirrorFrontCamera ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </span>
+                      </button>
+
+                      {/* Portrait Mode Toggle (natural shallow depth-of-field bokeh on JPEG) */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPortraitMode((prev) => {
+                            const next = !prev;
+                            showHudPulse(next ? 'Portrait mode on' : 'Portrait mode off');
+                            return next;
+                          });
+                        }}
+                        aria-pressed={portraitMode}
+                        className={`vf-press w-full min-h-[50px] px-3 py-2 rounded-2xl flex items-center justify-between gap-3 border transition-colors ${
+                          portraitMode
+                            ? 'bg-[#e85d2a]/15 border-[#e85d2a]/40 text-[#f4f4f5]'
+                            : 'bg-white/[0.04] border-transparent text-[#a1a1aa] hover:bg-white/[0.08]'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0 text-left">
+                          <UserRound className={`w-4 h-4 shrink-0 ${portraitMode ? 'text-[#f6b73c]' : 'text-[#8a8a93]'}`} />
+                          <span className="min-w-0">
+                            <span className="block text-xs font-medium leading-tight">
+                              Portrait mode (JPEG)
+                            </span>
+                            <span className="block text-[10px] text-[#8a8a93] leading-snug truncate">
+                              Natural background bokeh blur on JPEG captures
+                            </span>
+                          </span>
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          className={`relative shrink-0 w-9 h-5 rounded-full transition-colors duration-200 ${
+                            portraitMode ? 'bg-[#e85d2a]' : 'bg-white/[0.16]'
+                          }`}
+                        >
+                          <span
+                            className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+                              portraitMode ? 'translate-x-4' : 'translate-x-0'
                             }`}
                           />
                         </span>
@@ -4350,50 +4460,43 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
 
       {/* Bottom Shutter Dock */}
       <footer className="relative z-30 shrink-0 h-28 pb-safe bg-[#09090b] border-t border-white/[0.08] px-7 flex items-center justify-between">
-        {/* Left: Last photo thumbnail — opens Preferred Gallery on Android APK, or Editor/Gallery on Web */}
+        {/* Left: Latest captured photo thumbnail — always clearly opens the Editor */}
         {latestPhoto ? (
           <button
             type="button"
-            onClick={() => {
-              if (hasNativeGalleryBridge()) {
-                const opened = openPreferredGallery(preferredGalleryPackage);
-                if (opened) return;
-              }
-              onOpenEditor();
-            }}
-            aria-label={
-              hasNativeGalleryBridge()
-                ? 'Open gallery app'
-                : `Open editor (${photos.length} photos)`
-            }
-            className="vf-press relative w-14 h-14 rounded-xl overflow-hidden border border-white/25 hover:border-[#e85d2a] shrink-0"
+            onClick={onOpenEditor}
+            aria-label={`Edit latest photo (${photos.length} in queue)`}
+            className="vf-press flex flex-col items-center gap-1 shrink-0"
           >
-            <img
-              src={latestPhoto.thumbUrl}
-              alt={latestPhoto.name}
-              className="w-full h-full object-cover"
-              draggable={false}
-            />
-            {photos.length > 1 && (
-              <span className="absolute bottom-0.5 right-0.5 bg-black/80 px-1 rounded text-[10px] font-mono text-white tabular-nums">
-                {photos.length}
+            <div className="relative w-14 h-14 rounded-xl overflow-hidden border border-white/25 hover:border-[#e85d2a]">
+              <img
+                src={latestPhoto.thumbUrl}
+                alt={latestPhoto.name}
+                className="w-full h-full object-cover"
+                draggable={false}
+              />
+              <span className="absolute top-1 left-1 w-4 h-4 rounded bg-black/75 flex items-center justify-center text-[#f6b73c]">
+                <SlidersHorizontal className="w-2.5 h-2.5" />
               </span>
-            )}
+              {photos.length > 1 && (
+                <span className="absolute bottom-0.5 right-0.5 bg-black/80 px-1 rounded text-[10px] font-mono text-white tabular-nums">
+                  {photos.length}
+                </span>
+              )}
+            </div>
+            <span className="text-[10px] font-medium text-[#d4d4d8] leading-none">Edit</span>
           </button>
         ) : (
           <button
             type="button"
-            onClick={() => {
-              if (hasNativeGalleryBridge()) {
-                const opened = openPreferredGallery(preferredGalleryPackage);
-                if (opened) return;
-              }
-              onOpenGallery();
-            }}
-            aria-label="Open gallery"
-            className="vf-press w-14 h-14 rounded-xl bg-[#18181b] hover:bg-[#242429] border border-white/15 flex items-center justify-center text-[#f4f4f5] shrink-0"
+            onClick={onOpenGallery}
+            aria-label="Import photo to edit"
+            className="vf-press flex flex-col items-center gap-1 shrink-0"
           >
-            <ImagePlus className="w-5 h-5" />
+            <div className="w-14 h-14 rounded-xl bg-[#18181b] hover:bg-[#242429] border border-white/15 flex items-center justify-center text-[#f4f4f5]">
+              <ImagePlus className="w-5 h-5" />
+            </div>
+            <span className="text-[10px] font-medium text-[#a1a1aa] leading-none">Import</span>
           </button>
         )}
 

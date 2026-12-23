@@ -350,12 +350,14 @@ export function applyNativeControls(
   mirrorFrontCamera?: boolean,
   aspectRatio?: string,
   maxResMode?: boolean,
+  portraitMode?: boolean,
 ): void {
   try {
     const payload: Record<string, unknown> = { settings, comp };
     if (typeof mirrorFrontCamera === 'boolean') payload.mirrorSelfie = mirrorFrontCamera;
     if (typeof aspectRatio === 'string' && aspectRatio) payload.aspectRatio = aspectRatio;
     if (typeof maxResMode === 'boolean') payload.maxRes = maxResMode;
+    if (typeof portraitMode === 'boolean') payload.portraitMode = portraitMode;
     window.AndroidFilmSim?.applyCameraControls?.(JSON.stringify(payload));
   } catch {
     // Ignore on older bridges / web browsers
@@ -593,6 +595,7 @@ export async function captureNativeLiveStill(
   mirrorFrontCamera?: boolean,
   aspectRatio?: string,
   maxResMode?: boolean,
+  portraitMode?: boolean,
 ): Promise<File> {
   const bridge = window.AndroidFilmSim;
   if (!bridge?.captureNativeStill && !bridge?.captureNativeStillPro) {
@@ -620,6 +623,7 @@ export async function captureNativeLiveStill(
         if (typeof mirrorFrontCamera === 'boolean') payload.mirrorSelfie = mirrorFrontCamera;
         if (typeof aspectRatio === 'string' && aspectRatio) payload.aspectRatio = aspectRatio;
         if (typeof maxResMode === 'boolean') payload.maxRes = maxResMode;
+        if (typeof portraitMode === 'boolean') payload.portraitMode = portraitMode;
         bridge.captureNativeStillPro(
           flashMode,
           format,

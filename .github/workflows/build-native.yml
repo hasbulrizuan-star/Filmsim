@@ -242,6 +242,7 @@ jobs:
                   private float curZoomRatio = 1.0f;
                   private String curFacing = "environment";
                   private volatile boolean mirrorFrontCamera = true;
+                  private volatile boolean portraitMode = false;
                   private volatile String curAspectRatio = "full";
                   private volatile float[] previewRectNorm = null; // [left, top, width, height] in 0..1 view coords
                   private volatile int lastAfState = CaptureResult.CONTROL_AF_STATE_INACTIVE;
@@ -352,6 +353,7 @@ jobs:
                       final String mode; // null | "hdr" | "denoise" | "antiblur" | "raw"
                       final int expectedFrames;
                       final boolean wantDetail;
+                      final boolean wantPortrait;
                       final boolean isSelfie;
                       final int equiv35mm;
                       final String rawFormat;
@@ -365,10 +367,17 @@ jobs:
                       CaptureJob(String requestId, String mode, int expectedFrames, boolean wantDetail,
                                  boolean isSelfie, int equiv35mm, String rawFormat, int rawOrientation,
                                  CameraCharacteristics rawCc) {
+                          this(requestId, mode, expectedFrames, wantDetail, false, isSelfie, equiv35mm, rawFormat, rawOrientation, rawCc);
+                      }
+
+                      CaptureJob(String requestId, String mode, int expectedFrames, boolean wantDetail,
+                                 boolean wantPortrait, boolean isSelfie, int equiv35mm, String rawFormat,
+                                 int rawOrientation, CameraCharacteristics rawCc) {
                           this.requestId = requestId;
                           this.mode = mode;
                           this.expectedFrames = expectedFrames;
                           this.wantDetail = wantDetail;
+                          this.wantPortrait = wantPortrait;
                           this.isSelfie = isSelfie;
                           this.equiv35mm = equiv35mm;
                           this.rawFormat = rawFormat;
@@ -427,7 +436,7 @@ jobs:
                                           height,
                                           curPreviewSize.getWidth(),
                                           curPreviewSize.getHeight(),
-                                          "user".equals(curFacing) && mirrorFrontCamera
+                                          "user".equals(curFacing) && !mirrorFrontCamera
                                       );
                                   }
 
@@ -625,7 +634,7 @@ jobs:
                                           nativePreviewView.getHeight(),
                                           curPreviewSize.getWidth(),
                                           curPreviewSize.getHeight(),
-                                          "user".equals(curFacing) && mirrorFrontCamera
+                                          "user".equals(curFacing) && !mirrorFrontCamera
                                       );
                                   }
                                   nativePreviewView.invalidate();
@@ -2278,10 +2287,159 @@ jobs:
                       }
                   }
 
-                  /** Fast OOM-safe single-pass full-resolution selfie mirror, aspect crop, and/or dual-radius crisp sharpening with EXIF preserved. */
+                  /** Creamy natural Portrait Mode radial bokeh (downscaled multi-pass Gaussian blur + elliptical subject mask). */
+                  private void applyPortraitBokehInPlace(int[] pixels, int w, int h, float strength) {
+                      if (pixels == null || w < 32 || h < 32 || strength <= 0.01f) return;
+                      int scale = Math.max(2, Math.min(8, Math.round(Math.max(w, h) / 420f)));
+                      int bw = Math.max(24, w / scale);
+                      int bh = Math.max(24, h / scale);
+                      int bn = bw * bh;
+                      float[] r0 = new float[bn];
+                      float[] g0 = new float[bn];
+                      float[] b0 = new float[bn];
+                      for (int y = 0; y < bh; y++) {
+                          int sy = Math.min(h - 1, (y * h) / bh);
+                          int sRow = sy * w;
+                          int dRow = y * bw;
+                          for (int x = 0; x < bw; x++) {
+                              int sx = Math.min(w - 1, (x * w) / bw);
+                              int px = pixels[sRow + sx];
+                              r0[dRow + x] = (px >> 16) & 255;
+                              g0[dRow + x] = (px >> 8) & 255;
+                              b0[dRow + x] = px & 255;
+                          }
+                      }
+                      float[] r1 = new float[bn];
+                      float[] g1 = new float[bn];
+                      float[] b1 = new float[bn];
+                      int rad = Math.max(3, Math.min(10, Math.round(4f + 5f * strength)));
+                      float inv = 1f / (2 * rad + 1);
+                      for (int pass = 0; pass < 2; pass++) {
+                          // Horizontal box blur
+                          for (int y = 0; y < bh; y++) {
+                              int row = y * bw;
+                              float sr = 0f, sg = 0f, sb = 0f;
+                              for (int k = -rad; k <= rad; k++) {
+                                  int cx = Math.max(0, Math.min(bw - 1, k));
+                                  sr += r0[row + cx]; sg += g0[row + cx]; sb += b0[row + cx];
+                              }
+                              for (int x = 0; x < bw; x++) {
+                                  r1[row + x] = sr * inv; g1[row + x] = sg * inv; b1[row + x] = sb * inv;
+                                  int xAdd = Math.min(bw - 1, x + rad + 1);
+                                  int xSub = Math.max(0, x - rad);
+                                  sr += r0[row + xAdd] - r0[row + xSub];
+                                  sg += g0[row + xAdd] - g0[row + xSub];
+                                  sb += b0[row + xAdd] - b0[row + xSub];
+                              }
+                          }
+                          // Vertical box blur
+                          for (int x = 0; x < bw; x++) {
+                              float sr = 0f, sg = 0f, sb = 0f;
+                              for (int k = -rad; k <= rad; k++) {
+                                  int cy = Math.max(0, Math.min(bh - 1, k));
+                                  sr += r1[cy * bw + x]; sg += g1[cy * bw + x]; sb += b1[cy * bw + x];
+                              }
+                              for (int y = 0; y < bh; y++) {
+                                  int idx = y * bw + x;
+                                  r0[idx] = sr * inv; g0[idx] = sg * inv; b0[idx] = sb * inv;
+                                  int yAdd = Math.min(bh - 1, y + rad + 1);
+                                  int ySub = Math.max(0, y - rad);
+                                  sr += r1[yAdd * bw + x] - r1[ySub * bw + x];
+                                  sg += g1[yAdd * bw + x] - g1[ySub * bw + x];
+                                  sb += b1[yAdd * bw + x] - b1[ySub * bw + x];
+                              }
+                          }
+                      }
+                      float cxNorm = 0.5f;
+                      float cyNorm = h >= w ? 0.43f : 0.46f;
+                      float rxInv = 1f / 0.36f;
+                      float ryInv = 1f / 0.42f;
+                      for (int y = 0; y < h; y++) {
+                          float ny = (y / (float) Math.max(1, h - 1) - cyNorm) * ryInv;
+                          float fy = (y * (bh - 1)) / (float) Math.max(1, h - 1);
+                          int y0 = (int) fy;
+                          int y1 = Math.min(bh - 1, y0 + 1);
+                          float ty = fy - y0;
+                          int row = y * w;
+                          int bRow0 = y0 * bw;
+                          int bRow1 = y1 * bw;
+                          for (int x = 0; x < w; x++) {
+                              float nx = (x / (float) Math.max(1, w - 1) - cxNorm) * rxInv;
+                              float dist = (float) Math.sqrt(nx * nx + ny * ny);
+                              float t = (dist - 0.68f) / 0.92f;
+                              if (t <= 0f) continue;
+                              if (t > 1f) t = 1f;
+                              float mask = t * t * (3f - 2f * t) * strength;
+                              float fx = (x * (bw - 1)) / (float) Math.max(1, w - 1);
+                              int x0 = (int) fx;
+                              int x1 = Math.min(bw - 1, x0 + 1);
+                              float tx = fx - x0;
+                              float w00 = (1f - tx) * (1f - ty), w10 = tx * (1f - ty);
+                              float w01 = (1f - tx) * ty, w11 = tx * ty;
+                              float br = r0[bRow0 + x0] * w00 + r0[bRow0 + x1] * w10 + r0[bRow1 + x0] * w01 + r0[bRow1 + x1] * w11;
+                              float bg = g0[bRow0 + x0] * w00 + g0[bRow0 + x1] * w10 + g0[bRow1 + x0] * w01 + g0[bRow1 + x1] * w11;
+                              float bb = b0[bRow0 + x0] * w00 + b0[bRow0 + x1] * w10 + b0[bRow1 + x0] * w01 + b0[bRow1 + x1] * w11;
+                              // Gentle specular bokeh pop in bright background highlights
+                              float lum = (0.2126f * br + 0.7152f * bg + 0.0722f * bb) / 255f;
+                              if (lum > 0.76f) {
+                                  float boost = 1f + (lum - 0.76f) * 0.45f * mask;
+                                  br = Math.min(255f, br * boost);
+                                  bg = Math.min(255f, bg * boost);
+                                  bb = Math.min(255f, bb * boost);
+                              }
+                              int px = pixels[row + x];
+                              float sr = (px >> 16) & 255;
+                              float sg = (px >> 8) & 255;
+                              float sb = px & 255;
+                              int or = Math.max(0, Math.min(255, Math.round(sr + (br - sr) * mask)));
+                              int og = Math.max(0, Math.min(255, Math.round(sg + (bg - sg) * mask)));
+                              int ob = Math.max(0, Math.min(255, Math.round(sb + (bb - sb) * mask)));
+                              pixels[row + x] = (px & 0xFF000000) | (or << 16) | (og << 8) | ob;
+                          }
+                      }
+                  }
+
+                  private byte[] applyPortraitBokehIfEnabled(byte[] bytes, boolean wantPortrait) {
+                      if (!wantPortrait || bytes == null || bytes.length == 0) return bytes;
+                      Bitmap src = null;
+                      try {
+                          BitmapFactory.Options bOpts = new BitmapFactory.Options();
+                          bOpts.inJustDecodeBounds = true;
+                          BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bOpts);
+                          long totalPx = (long) bOpts.outWidth * (long) bOpts.outHeight;
+                          long avail = Math.max(0L, Runtime.getRuntime().maxMemory() - (Runtime.getRuntime().totalMemory() - Runtime.getRuntime().freeMemory()));
+                          if (totalPx <= 0 || totalPx * 8L > (long) (avail * 0.65)) return bytes;
+                          int oriTag = readExifOrientation(bytes);
+                          BitmapFactory.Options opts = new BitmapFactory.Options();
+                          opts.inPreferredConfig = Bitmap.Config.ARGB_8888;
+                          src = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, opts);
+                          if (src == null) return bytes;
+                          int w = src.getWidth(), h = src.getHeight();
+                          int[] px = new int[w * h];
+                          src.getPixels(px, 0, w, 0, 0, w, h);
+                          src.recycle();
+                          src = null;
+                          applyPortraitBokehInPlace(px, w, h, 0.88f);
+                          Bitmap out = Bitmap.createBitmap(px, w, h, Bitmap.Config.ARGB_8888);
+                          ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                          out.compress(Bitmap.CompressFormat.JPEG, 99, baos);
+                          out.recycle();
+                          return copyExifTags(bytes, baos.toByteArray(), oriTag);
+                      } catch (Throwable ignored) {
+                          return bytes;
+                      } finally {
+                          if (src != null && !src.isRecycled()) src.recycle();
+                      }
+                  }
+
+                  /** Fast OOM-safe single-pass full-resolution selfie mirror, aspect crop, sharpening, and/or portrait bokeh with EXIF preserved. */
                   private byte[] processSingleJpegBytes(byte[] bytes, boolean applyDetail, boolean mirrorSelfie) {
+                      return processSingleJpegBytes(bytes, applyDetail, mirrorSelfie, false);
+                  }
+
+                  private byte[] processSingleJpegBytes(byte[] bytes, boolean applyDetail, boolean mirrorSelfie, boolean wantPortrait) {
                       boolean needsCrop = curAspectRatio != null && !"full".equals(curAspectRatio) && !curAspectRatio.isEmpty();
-                      if (!applyDetail && !mirrorSelfie && !needsCrop) return bytes;
+                      if (!applyDetail && !mirrorSelfie && !needsCrop && !wantPortrait) return bytes;
                       Bitmap src = null;
                       FullResStripWriter writer = null;
                       try {
@@ -2309,7 +2467,7 @@ jobs:
                               if (src == null) return bytes;
                               int w = src.getWidth();
                               int h = src.getHeight();
-                              if (!applyDetail && !needsCrop && mirrorSelfie) {
+                              if (!applyDetail && !needsCrop && !wantPortrait && mirrorSelfie) {
                                   Matrix m = new Matrix();
                                   if (rotDeg == 90 || rotDeg == 270) {
                                       m.postScale(1f, -1f, w * 0.5f, h * 0.5f);
@@ -2332,6 +2490,9 @@ jobs:
                               int[] cropped = cropPixelsToAspect(buf, w, h, curAspectRatio, outWH);
                               if (applyDetail) {
                                   sharpenStripLumaInPlace(cropped, outWH[0], outWH[1], 0.72f);
+                              }
+                              if (wantPortrait) {
+                                  applyPortraitBokehInPlace(cropped, outWH[0], outWH[1], 0.88f);
                               }
                               writer = new FullResStripWriter(outWH[0], outWH[1], mirrorSelfie, rotDeg);
                               writer.writeStrip(0, cropped, 0, outWH[1]);
@@ -2486,7 +2647,7 @@ jobs:
                                   saveCopyToDcim(dngBytes, dngName, "image/x-adobe-dng");
 
                                   if ("raw+jpg".equals(job.rawFormat) && jpgBytes != null) {
-                                      byte[] finalJpg = processSingleJpegBytes(jpgBytes, job.wantDetail, job.isSelfie);
+                                      byte[] finalJpg = processSingleJpegBytes(jpgBytes, job.wantDetail, job.isSelfie, job.wantPortrait);
                                       writeCaptureResult(job.requestId, finalJpg, jpgName, "image/jpeg");
                                   } else {
                                       writeCaptureResult(job.requestId, dngBytes, dngName, "image/x-adobe-dng");
@@ -2572,6 +2733,8 @@ jobs:
                                       matrix.postRotate(180, centerX, centerY);
                                   }
                               }
+                              // Camera2 front SurfaceTexture is mirrored by default on TextureView;
+                              // postScale(-1f, 1f) un-mirrors it when Mirror Front Camera is OFF.
                               if (isFront) {
                                   matrix.postScale(-1f, 1f, centerX, centerY);
                               }
@@ -3028,7 +3191,7 @@ jobs:
                                               @Override
                                               public void run() {
                                                   try {
-                                                      byte[] finalBytes = processSingleJpegBytes(bytes, job.wantDetail, job.isSelfie);
+                                                      byte[] finalBytes = processSingleJpegBytes(bytes, job.wantDetail, job.isSelfie, job.wantPortrait);
                                                       String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
                                                       String name = "IMG_" + stamp + "_" + job.equiv35mm + "mm.jpg";
                                                       writeCaptureResult(job.requestId, finalBytes, name, "image/jpeg");
@@ -3046,9 +3209,9 @@ jobs:
                                                   try {
                                                       byte[] outBytes;
                                                       if ("hdr".equals(procMode)) {
-                                                          outBytes = mergeHdrFrames(readyFrames, job.wantDetail, job.isSelfie);
+                                                          outBytes = applyPortraitBokehIfEnabled(mergeHdrFrames(readyFrames, job.wantDetail, job.isSelfie), job.wantPortrait);
                                                       } else if ("denoise".equals(procMode)) {
-                                                          outBytes = mergeDenoiseFrames(readyFrames, job.wantDetail, job.isSelfie);
+                                                          outBytes = applyPortraitBokehIfEnabled(mergeDenoiseFrames(readyFrames, job.wantDetail, job.isSelfie), job.wantPortrait);
                                                       } else {
                                                           byte[] best = readyFrames.get(0);
                                                           double bestScore = -1.0;
@@ -3059,7 +3222,7 @@ jobs:
                                                                   best = frame;
                                                               }
                                                           }
-                                                          outBytes = processSingleJpegBytes(best, job.wantDetail, job.isSelfie);
+                                                          outBytes = processSingleJpegBytes(best, job.wantDetail, job.isSelfie, job.wantPortrait);
                                                       }
                                                       String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
                                                       String name = "IMG_" + stamp + "_" + job.equiv35mm + "mm.jpg";
@@ -3168,7 +3331,7 @@ jobs:
                                           nativePreviewView.getHeight(),
                                           previewSize.getWidth(),
                                           previewSize.getHeight(),
-                                          "user".equals(facing) && mirrorFrontCamera
+                                          "user".equals(facing) && !mirrorFrontCamera
                                       );
                                       final Surface previewSurface = new Surface(st);
                                       final Surface captureSurface = reader.getSurface();
@@ -3847,7 +4010,7 @@ jobs:
                                           tv.getHeight(),
                                           curPreviewSize.getWidth(),
                                           curPreviewSize.getHeight(),
-                                          "user".equals(curFacing) && mirrorFrontCamera
+                                          "user".equals(curFacing) && !mirrorFrontCamera
                                       );
                                       tv.invalidate();
                                   }
@@ -3870,7 +4033,7 @@ jobs:
                                           tv.getHeight(),
                                           curPreviewSize.getWidth(),
                                           curPreviewSize.getHeight(),
-                                          "user".equals(curFacing) && mirrorFrontCamera
+                                          "user".equals(curFacing) && !mirrorFrontCamera
                                       );
                                       tv.invalidate();
                                   }
@@ -3896,7 +4059,7 @@ jobs:
                                           tv.getHeight(),
                                           curPreviewSize.getWidth(),
                                           curPreviewSize.getHeight(),
-                                          "user".equals(curFacing) && mirrorFrontCamera
+                                          "user".equals(curFacing) && !mirrorFrontCamera
                                       );
                                   }
                               }
@@ -3934,6 +4097,9 @@ jobs:
                                       mirrorFrontCamera = m;
                                       setNativeMirrorFront(m);
                                   }
+                              }
+                              if (parsed.has("portraitMode")) {
+                                  portraitMode = parsed.optBoolean("portraitMode", portraitMode);
                               }
                               if (parsed.has("aspectRatio")) {
                                   String ar = parsed.optString("aspectRatio", curAspectRatio);
@@ -4270,8 +4436,12 @@ jobs:
                                   if (root.has("maxRes")) {
                                       curWantMaxRes = root.optBoolean("maxRes", curWantMaxRes);
                                   }
+                                  if (root.has("portraitMode")) {
+                                      portraitMode = root.optBoolean("portraitMode", portraitMode);
+                                  }
                               } catch (Exception ignored) {}
                           }
+                          final boolean wantPortraitNow = portraitMode;
                           final JSONObject sJson = parsedSettings != null ? parsedSettings : new JSONObject();
                           final JSONObject cJson = parsedComp != null ? parsedComp : new JSONObject();
                           final String reqFormat = (format == null || format.isEmpty()) ? "jpg" : format;
@@ -4319,7 +4489,7 @@ jobs:
                                                       final CameraCharacteristics rawCcNow = curTargetChars != null ? curTargetChars : curOpenChars;
                                                       final int rawOriNow = computeJpegOrientation(curTargetChars);
                                                       final CaptureJob rawJob = new CaptureJob(
-                                                          requestId, "raw", 1, wantDetail, isSelfieNow, mmNow, reqFormat, rawOriNow, rawCcNow
+                                                          requestId, "raw", 1, wantDetail, wantPortraitNow, isSelfieNow, mmNow, reqFormat, rawOriNow, rawCcNow
                                                       );
                                                       pendingJobs.addLast(rawJob);
                                                       enqueuedJob = rawJob;
@@ -4376,7 +4546,7 @@ jobs:
                                                   final boolean useMaxResStill = Build.VERSION.SDK_INT >= 31 && curWantMaxRes && curSessionMaxRes;
                                                   if (useMaxResStill) {
                                                       CaptureJob hiJob = new CaptureJob(
-                                                          requestId, null, 1, wantDetail, isSelfieNow, mmNow, "jpg", 0, null
+                                                          requestId, null, 1, wantDetail, wantPortraitNow, isSelfieNow, mmNow, "jpg", 0, null
                                                       );
                                                       pendingJobs.addLast(hiJob);
                                                       enqueuedJob = hiJob;
@@ -4403,7 +4573,7 @@ jobs:
 
                                                   if (wantHdr) {
                                                       CaptureJob hdrJob = new CaptureJob(
-                                                          requestId, "hdr", burstCount, wantDetail, isSelfieNow, mmNow, "jpg", 0, null
+                                                          requestId, "hdr", burstCount, wantDetail, wantPortraitNow, isSelfieNow, mmNow, "jpg", 0, null
                                                       );
                                                       pendingJobs.addLast(hdrJob);
                                                       enqueuedJob = hdrJob;
@@ -4441,7 +4611,7 @@ jobs:
                                                   if (wantDenoise || wantAntiBlur) {
                                                       String bMode = wantDenoise ? "denoise" : "antiblur";
                                                       CaptureJob bJob = new CaptureJob(
-                                                          requestId, bMode, burstCount, wantDetail, isSelfieNow, mmNow, "jpg", 0, null
+                                                          requestId, bMode, burstCount, wantDetail, wantPortraitNow, isSelfieNow, mmNow, "jpg", 0, null
                                                       );
                                                       pendingJobs.addLast(bJob);
                                                       enqueuedJob = bJob;
@@ -4474,7 +4644,7 @@ jobs:
 
                                                   // Fast non-blocking single-shot path using full vendor HIGH_QUALITY ISP pipeline
                                                   CaptureJob singleJob = new CaptureJob(
-                                                      requestId, null, 1, wantDetail, isSelfieNow, mmNow, "jpg", 0, null
+                                                      requestId, null, 1, wantDetail, wantPortraitNow, isSelfieNow, mmNow, "jpg", 0, null
                                                   );
                                                   pendingJobs.addLast(singleJob);
                                                   enqueuedJob = singleJob;

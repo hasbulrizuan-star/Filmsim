@@ -1182,6 +1182,17 @@ export const EffectsPanel: React.FC<EffectsPanelProps> = ({
       onChange={(v) => onChange('bloom', v)}
       onCommit={onCommit}
     />
+    <DarkroomSlider
+      id={`${prefix}-bokeh`}
+      label="Bokeh"
+      value={adjustments.bokeh ?? 0}
+      min={0}
+      max={100}
+      defaultValue={0}
+      formatValue={(v) => `${Math.round(v)}%`}
+      onChange={(v) => onChange('bokeh', v)}
+      onCommit={onCommit}
+    />
   </div>
 );
 

@@ -47,6 +47,7 @@ export interface PersistedCameraSettings {
   manualSettings: ManualCameraSettings;
   compOptions: CompPhotoOptions;
   mirrorFrontCamera: boolean;
+  portraitMode: boolean;
   maxResMode: boolean;
   preferredGalleryPackage: string | null;
 }
@@ -70,6 +71,7 @@ export const DEFAULT_CAMERA_SETTINGS: PersistedCameraSettings = {
   manualSettings: { ...DEFAULT_MANUAL_SETTINGS },
   compOptions: { ...DEFAULT_COMP_OPTIONS },
   mirrorFrontCamera: true,
+  portraitMode: false,
   maxResMode: false,
   preferredGalleryPackage: null,
 };
@@ -169,6 +171,7 @@ export function loadCameraSettings(): PersistedCameraSettings {
       },
       mirrorFrontCamera:
         typeof p.mirrorFrontCamera === 'boolean' ? p.mirrorFrontCamera : true,
+      portraitMode: Boolean(p.portraitMode),
       maxResMode: Boolean(p.maxResMode),
       preferredGalleryPackage:
         typeof p.preferredGalleryPackage === 'string' && p.preferredGalleryPackage.trim()

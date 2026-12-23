@@ -339,6 +339,7 @@ uniform float uLutStrength;
 
 uniform float uHalation;
 uniform float uBloom;
+uniform float uBokeh;
 uniform float uGrain;
 uniform float uGrainScale;
 uniform float uVignette;
@@ -472,6 +473,35 @@ void main() {
 
   vec3 lin = srgbToLinear(src);
   vec2 texel = 1.0 / max(uResolution, vec2(1.0));
+
+  // 1. Optional Golden-Angle Disc Bokeh (smooth portrait depth-of-field blur)
+  if (uBokeh > 0.001) {
+    vec2 focusCenter = vec2(0.5, uResolution.y >= uResolution.x ? 0.43 : 0.46);
+    vec2 rel = (vUv - focusCenter) / vec2(0.36, 0.42);
+    float focusMask = smoothstep(0.68, 1.55, length(rel));
+    float coc = focusMask * uBokeh;
+    if (coc > 0.008) {
+      float aspect = uResolution.y / max(uResolution.x, 1.0);
+      float maxRad = clamp(max(uResolution.x, uResolution.y) * 0.012, 4.0, 26.0) * coc;
+      vec2 radUv = vec2(maxRad / max(uResolution.x, 1.0), (maxRad * aspect) / max(uResolution.y, 1.0));
+      vec3 acc = lin;
+      float wSum = 1.0;
+      const float GOLDEN = 2.39996323;
+      for (int k = 1; k <= 16; k++) {
+        float fk = float(k);
+        float r = sqrt(fk / 16.0);
+        float a = fk * GOLDEN;
+        vec2 off = vec2(cos(a), sin(a)) * r * radUv;
+        vec3 s = srgbToLinear(sampleLensRgb(clamp(vUv + off, 0.0, 1.0)));
+        // Weight bright specular highlights higher for creamy optical bokeh circles
+        float l = luma709(s);
+        float w = 1.0 + smoothstep(0.55, 1.2, l) * 2.2 * coc;
+        acc += s * w;
+        wSum += w;
+      }
+      lin = mix(lin, acc / max(wSum, 0.001), clamp(focusMask * (0.25 + 0.75 * uBokeh), 0.0, 1.0));
+    }
+  }
 
   // 1a. Detail: Noise Reduction (luminance & chroma) + Optical Sharpen + Texture
   bool needFine = (uSharpen > 0.001) || (uNoiseRed > 0.001) || (uColorNoiseRed > 0.001) || (abs(uTexture) > 0.001);
@@ -1396,6 +1426,7 @@ export class FilmSimEngine {
 
     gl.uniform1f(gl.getUniformLocation(p, 'uHalation'), halationAmt);
     gl.uniform1f(gl.getUniformLocation(p, 'uBloom'), bloomAmt);
+    gl.uniform1f(gl.getUniformLocation(p, 'uBokeh'), params.compareOriginal ? 0 : (adj.bokeh ?? 0) / 100);
     gl.uniform1f(gl.getUniformLocation(p, 'uGrain'), adj.grain / 100);
     gl.uniform1f(gl.getUniformLocation(p, 'uGrainScale'), profile.grainScale);
     gl.uniform1f(gl.getUniformLocation(p, 'uVignette'), adj.vignette / 100);
@@ -1630,6 +1661,98 @@ export function renderFallback2D(
   const vigAmt = adj.vignette / 100;
   const vigInner = 0.18 + ((adj.vignetteMidpoint ?? 50) / 100) * 0.6;
   const vigFeather = Math.max(0.08, 0.08 + ((adj.vignetteFeather ?? 65) / 100) * 0.7);
+
+  // CPU fallback portrait Bokeh pass (matches GPU shader radial focus falloff)
+  const bokehAmt = (adj.bokeh ?? 0) / 100;
+  if (bokehAmt > 0.005 && w >= 32 && h >= 32) {
+    const scale = Math.max(2, Math.min(8, Math.round(Math.max(w, h) / 420)));
+    const bw = Math.max(24, Math.floor(w / scale));
+    const bh = Math.max(24, Math.floor(h / scale));
+    const bn = bw * bh;
+    const br0 = new Float32Array(bn);
+    const bg0 = new Float32Array(bn);
+    const bb0 = new Float32Array(bn);
+    for (let by = 0; by < bh; by++) {
+      const sy = Math.min(h - 1, Math.floor((by * h) / bh));
+      for (let bx = 0; bx < bw; bx++) {
+        const sx = Math.min(w - 1, Math.floor((bx * w) / bw));
+        const si = (sy * w + sx) * 4;
+        const bi = by * bw + bx;
+        br0[bi] = d[si]; bg0[bi] = d[si + 1]; bb0[bi] = d[si + 2];
+      }
+    }
+    const br1 = new Float32Array(bn);
+    const bg1 = new Float32Array(bn);
+    const bb1 = new Float32Array(bn);
+    const bRad = Math.max(2, Math.min(10, Math.round(3 + 6 * bokehAmt)));
+    const bInv = 1 / (2 * bRad + 1);
+    for (let pass = 0; pass < 2; pass++) {
+      for (let by = 0; by < bh; by++) {
+        const row = by * bw;
+        let sr = 0; let sg = 0; let sb = 0;
+        for (let k = -bRad; k <= bRad; k++) {
+          const cx = Math.max(0, Math.min(bw - 1, k));
+          sr += br0[row + cx]; sg += bg0[row + cx]; sb += bb0[row + cx];
+        }
+        for (let bx = 0; bx < bw; bx++) {
+          br1[row + bx] = sr * bInv; bg1[row + bx] = sg * bInv; bb1[row + bx] = sb * bInv;
+          const xa = Math.min(bw - 1, bx + bRad + 1);
+          const xs = Math.max(0, bx - bRad);
+          sr += br0[row + xa] - br0[row + xs];
+          sg += bg0[row + xa] - bg0[row + xs];
+          sb += bb0[row + xa] - bb0[row + xs];
+        }
+      }
+      for (let bx = 0; bx < bw; bx++) {
+        let sr = 0; let sg = 0; let sb = 0;
+        for (let k = -bRad; k <= bRad; k++) {
+          const cy = Math.max(0, Math.min(bh - 1, k));
+          const ci = cy * bw + bx;
+          sr += br1[ci]; sg += bg1[ci]; sb += bb1[ci];
+        }
+        for (let by = 0; by < bh; by++) {
+          const ci = by * bw + bx;
+          br0[ci] = sr * bInv; bg0[ci] = sg * bInv; bb0[ci] = sb * bInv;
+          const ya = Math.min(bh - 1, by + bRad + 1);
+          const ys = Math.max(0, by - bRad);
+          sr += br1[ya * bw + bx] - br1[ys * bw + bx];
+          sg += bg1[ya * bw + bx] - bg1[ys * bw + bx];
+          sb += bb1[ya * bw + bx] - bb1[ys * bw + bx];
+        }
+      }
+    }
+    const fCy = h >= w ? 0.43 : 0.46;
+    for (let py = 0; py < h; py++) {
+      const ry = (py / Math.max(1, h - 1) - fCy) / 0.42;
+      const fy = (py * (bh - 1)) / Math.max(1, h - 1);
+      const y0 = fy | 0;
+      const y1 = Math.min(bh - 1, y0 + 1);
+      const ty = fy - y0;
+      for (let px = 0; px < w; px++) {
+        const rx = (px / Math.max(1, w - 1) - 0.5) / 0.36;
+        const dist = Math.sqrt(rx * rx + ry * ry);
+        let t = (dist - 0.68) / 0.87;
+        if (t <= 0) continue;
+        if (t > 1) t = 1;
+        const mask = t * t * (3 - 2 * t) * Math.min(1, 0.25 + 0.75 * bokehAmt);
+        const fx = (px * (bw - 1)) / Math.max(1, w - 1);
+        const x0 = fx | 0;
+        const x1 = Math.min(bw - 1, x0 + 1);
+        const tx = fx - x0;
+        const w00 = (1 - tx) * (1 - ty);
+        const w10 = tx * (1 - ty);
+        const w01 = (1 - tx) * ty;
+        const w11 = tx * ty;
+        const r = br0[y0 * bw + x0] * w00 + br0[y0 * bw + x1] * w10 + br0[y1 * bw + x0] * w01 + br0[y1 * bw + x1] * w11;
+        const g = bg0[y0 * bw + x0] * w00 + bg0[y0 * bw + x1] * w10 + bg0[y1 * bw + x0] * w01 + bg0[y1 * bw + x1] * w11;
+        const b = bb0[y0 * bw + x0] * w00 + bb0[y0 * bw + x1] * w10 + bb0[y1 * bw + x0] * w01 + bb0[y1 * bw + x1] * w11;
+        const di = (py * w + px) * 4;
+        d[di] = Math.round(d[di] + (r - d[di]) * mask);
+        d[di + 1] = Math.round(d[di + 1] + (g - d[di + 1]) * mask);
+        d[di + 2] = Math.round(d[di + 2] + (b - d[di + 2]) * mask);
+      }
+    }
+  }
 
   const fineBoost = ((adj.sharpen ?? 0) / 100) * 2.4 + ((adj.texture ?? 0) / 100) * 1.4;
   const nrAmt = (adj.noiseReduction ?? 0) / 100;
