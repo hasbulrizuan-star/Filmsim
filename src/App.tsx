@@ -353,6 +353,9 @@ export function App() {
   const [finalPresetId, setFinalPresetId] = useState<string | null>(
     initialCamModeSettings.finalPresetId,
   );
+  const [finalAutoEdit, setFinalAutoEdit] = useState<boolean>(
+    initialCamModeSettings.finalAutoEdit,
+  );
   const [finalOutputDir, setFinalOutputDir] = useState<string | null>(
     initialCamModeSettings.finalOutputDir,
   );
@@ -366,6 +369,8 @@ export function App() {
       file: File;
       profileId: FilmProfileId;
       preset: UserPreset | null;
+      applyAutoEdit: boolean;
+      llmSettings: LlmSettings;
       outputDir: string | null;
       exportOpts: ExportOptions;
     }>
@@ -376,6 +381,7 @@ export function App() {
     (patch: {
       captureMode?: CameraCaptureMode;
       finalPresetId?: string | null;
+      finalAutoEdit?: boolean;
       finalOutputDir?: string | null;
     }) => {
       const latest = loadCameraSettings();
@@ -383,6 +389,7 @@ export function App() {
         ...latest,
         ...(patch.captureMode !== undefined ? { captureMode: patch.captureMode } : {}),
         ...(patch.finalPresetId !== undefined ? { finalPresetId: patch.finalPresetId } : {}),
+        ...(patch.finalAutoEdit !== undefined ? { finalAutoEdit: patch.finalAutoEdit } : {}),
         ...(patch.finalOutputDir !== undefined ? { finalOutputDir: patch.finalOutputDir } : {}),
       });
     },
@@ -401,6 +408,14 @@ export function App() {
     (id: string | null) => {
       setFinalPresetId(id);
       persistCameraModePatch({ finalPresetId: id });
+    },
+    [persistCameraModePatch],
+  );
+
+  const handleChangeFinalAutoEdit = useCallback(
+    (enabled: boolean) => {
+      setFinalAutoEdit(enabled);
+      persistCameraModePatch({ finalAutoEdit: enabled });
     },
     [persistCameraModePatch],
   );
@@ -1082,11 +1097,59 @@ export function App() {
           } else {
             fullCanvas = await loadFullResolutionCanvas(job.file, effectiveBlob);
           }
-          const profileId = job.preset?.recipe.profileId ?? job.profileId;
+          let profileId = job.preset?.recipe.profileId ?? job.profileId;
           const profile = PROFILE_MAP[profileId];
-          const adjustments = job.preset
+          let adjustments = job.preset
             ? { ...createDefaultAdjustments(), ...job.preset.recipe.adjustments }
             : createDefaultRecipe(profileId, profile.defaultGrain, profile.defaultHalation).adjustments;
+
+          if (job.applyAutoEdit) {
+            let autoPatch: Partial<Adjustments> | null = null;
+            let autoProfileId: FilmProfileId | undefined;
+            const activeLlm = job.llmSettings;
+            if (activeLlm.enabled && activeLlm.autoEditEnabled) {
+              try {
+                const res = await runLlmAutoEdit(
+                  previewCanvas,
+                  autoBase,
+                  autoBaseEnabled,
+                  decoded.sceneAnalysis,
+                  activeLlm,
+                );
+                autoPatch = res.patch;
+                autoProfileId = res.profileId;
+              } catch {
+                autoPatch = computeAutoEdit(
+                  previewCanvas,
+                  autoBase,
+                  autoBaseEnabled,
+                  decoded.sceneAnalysis,
+                ).patch;
+              }
+            } else {
+              autoPatch = computeAutoEdit(
+                previewCanvas,
+                autoBase,
+                autoBaseEnabled,
+                decoded.sceneAnalysis,
+              ).patch;
+            }
+            if (autoPatch) {
+              adjustments = { ...adjustments, ...autoPatch };
+            }
+            if (
+              autoProfileId &&
+              !job.preset &&
+              !PROFILE_MAP[profileId].isMono &&
+              PROFILE_MAP[autoProfileId]
+            ) {
+              profileId = autoProfileId;
+            }
+            if (PROFILE_MAP[profileId].isMono) {
+              adjustments.saturation = Math.min(adjustments.saturation, 0);
+            }
+          }
+
           const lut = job.preset?.recipe.lutId
             ? luts.find((l) => l.id === job.preset!.recipe.lutId) ?? null
             : null;
@@ -1218,6 +1281,8 @@ export function App() {
           file,
           profileId,
           preset: chosenPreset,
+          applyAutoEdit: finalAutoEdit,
+          llmSettings,
           outputDir: finalOutputDir,
           exportOpts: exportOptions,
         });
@@ -1234,6 +1299,8 @@ export function App() {
     [
       cameraCaptureMode,
       finalPresetId,
+      finalAutoEdit,
+      llmSettings,
       userPresets,
       finalOutputDir,
       exportOptions,
@@ -3029,6 +3096,8 @@ export function App() {
           userPresets={userPresets}
           finalPresetId={finalPresetId}
           onChangeFinalPreset={handleChangeFinalPreset}
+          finalAutoEdit={finalAutoEdit}
+          onChangeFinalAutoEdit={handleChangeFinalAutoEdit}
           finalOutputDir={finalOutputDir}
           onPickFinalOutputDir={handlePickFinalOutputDir}
           onImportPresetFile={() => presetInputRef.current?.click()}
@@ -3051,9 +3120,9 @@ export function App() {
       {appMode === 'edit' && activePhoto && (
         <div className="h-full w-full flex flex-col lg:grid lg:grid-cols-[1fr_364px] xl:grid-cols-[1fr_392px] overflow-hidden">
           <div className="flex-1 min-h-0 min-w-0 flex flex-col h-full">
-            {/* Clean 3-Zone Editor Header — no duplicate actions */}
-            <header className="h-13 pt-safe px-2.5 sm:px-4 border-b border-white/[0.08] bg-[#0b0b0c] grid grid-cols-[1fr_auto_1fr] items-center gap-2 shrink-0">
-              <div className="flex items-center gap-1 justify-start shrink-0">
+            {/* Clean Responsive Editor Header — uncrowded on phones, balanced 3-zone grid on tablet/desktop */}
+            <header className="h-13 pt-safe px-2 sm:px-4 border-b border-white/[0.08] bg-[#0b0b0c] flex items-center justify-between gap-1 sm:grid sm:grid-cols-[1fr_auto_1fr] sm:gap-2 shrink-0 overflow-hidden">
+              <div className="flex items-center gap-0.5 sm:gap-1 justify-start shrink-0">
                 <button
                   type="button"
                   onClick={() => {
@@ -3062,17 +3131,17 @@ export function App() {
                     setAppMode('camera');
                   }}
                   aria-label="Back to camera"
-                  className="min-h-[40px] px-2.5 rounded-xl text-[#f4f4f5] hover:bg-white/[0.08] flex items-center gap-1.5 text-xs font-medium whitespace-nowrap transition-colors"
+                  className="min-w-[36px] min-h-[36px] sm:min-h-[40px] px-1.5 sm:px-2.5 rounded-xl text-[#f4f4f5] hover:bg-white/[0.08] flex items-center justify-center gap-1.5 text-xs font-medium whitespace-nowrap transition-colors"
                 >
-                  <Camera className="w-4 h-4 text-[#e85d2a]" />
-                  <span>Camera</span>
+                  <Camera className="w-4 h-4 text-[#e85d2a] shrink-0" />
+                  <span className="hidden sm:inline">Camera</span>
                 </button>
                 <button
                   type="button"
                   onClick={handleOpenPhotos}
                   aria-label="Add photos"
                   title="Import photos or RAW"
-                  className="min-w-[40px] min-h-[40px] rounded-xl text-[#a1a1aa] hover:text-white hover:bg-white/[0.08] flex items-center justify-center transition-colors"
+                  className="hidden sm:flex min-w-[40px] min-h-[40px] rounded-xl text-[#a1a1aa] hover:text-white hover:bg-white/[0.08] items-center justify-center transition-colors"
                 >
                   <ImagePlus className="w-4 h-4" />
                 </button>
@@ -3085,7 +3154,7 @@ export function App() {
                   disabled={!canUndo}
                   aria-label="Undo"
                   title="Undo (Ctrl+Z)"
-                  className="min-w-[38px] min-h-[38px] rounded-xl text-[#d4d4d8] hover:text-white hover:bg-white/[0.08] flex items-center justify-center disabled:opacity-30 transition-colors"
+                  className="min-w-[34px] min-h-[36px] sm:min-w-[38px] sm:min-h-[38px] rounded-xl text-[#d4d4d8] hover:text-white hover:bg-white/[0.08] flex items-center justify-center disabled:opacity-30 transition-colors"
                 >
                   <Undo2 className="w-4 h-4" />
                 </button>
@@ -3095,13 +3164,13 @@ export function App() {
                   disabled={!canRedo}
                   aria-label="Redo"
                   title="Redo (Ctrl+Shift+Z)"
-                  className="min-w-[38px] min-h-[38px] rounded-xl text-[#d4d4d8] hover:text-white hover:bg-white/[0.08] flex items-center justify-center disabled:opacity-30 transition-colors"
+                  className="min-w-[34px] min-h-[36px] sm:min-w-[38px] sm:min-h-[38px] rounded-xl text-[#d4d4d8] hover:text-white hover:bg-white/[0.08] flex items-center justify-center disabled:opacity-30 transition-colors"
                 >
                   <Redo2 className="w-4 h-4" />
                 </button>
               </div>
 
-              <div className="flex items-center gap-1.5 justify-end shrink-0">
+              <div className="flex items-center gap-1 sm:gap-1.5 justify-end shrink-0">
                 {/* Always-reachable Clipping Warning Toggle */}
                 <button
                   type="button"
@@ -3109,7 +3178,7 @@ export function App() {
                   aria-label="Toggle clipping warning"
                   aria-pressed={showClipping}
                   title="Highlight/shadow clipping warning (red = blown highlights, blue = crushed shadows)"
-                  className={`min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center border transition-colors ${
+                  className={`min-w-[34px] min-h-[36px] sm:min-w-[36px] rounded-xl flex items-center justify-center border transition-colors ${
                     showClipping
                       ? 'bg-red-500/20 border-red-400/50 text-red-300'
                       : 'bg-white/[0.04] border-white/[0.08] text-[#a1a1aa] hover:text-white hover:bg-white/[0.1]'
@@ -3127,7 +3196,7 @@ export function App() {
                   }}
                   aria-label="Assistant and LLM models"
                   title={llmSettings.enabled ? 'Open AI Assistant' : 'LLM Models (off by default)'}
-                  className={`min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center border transition-colors ${
+                  className={`min-w-[34px] min-h-[36px] sm:min-w-[36px] rounded-xl flex items-center justify-center border transition-colors ${
                     llmSettings.enabled
                       ? 'bg-[#f6b73c]/15 border-[#f6b73c]/40 text-[#f6b73c]'
                       : 'bg-white/[0.04] border-white/[0.08] text-[#a1a1aa] hover:text-white hover:bg-white/[0.1]'
@@ -3141,19 +3210,20 @@ export function App() {
                   type="button"
                   onClick={handleOneClickAutoEdit}
                   disabled={llmAutoBusy}
+                  aria-label="Auto balance"
                   title={
                     llmSettings.enabled && llmSettings.autoEditEnabled
                       ? '1-click LLM auto balance exposure, tone, and color'
                       : '1-click auto balance exposure and color'
                   }
-                  className="min-h-[36px] px-3 rounded-xl bg-white/[0.09] hover:bg-white/[0.15] lg:bg-[#e85d2a] lg:hover:bg-[#f06d3d] active:scale-[0.97] text-white text-xs font-medium flex items-center gap-1.5 transition-all whitespace-nowrap disabled:opacity-60"
+                  className="min-w-[34px] min-h-[36px] px-2 sm:px-3 rounded-xl bg-white/[0.09] hover:bg-white/[0.15] lg:bg-[#e85d2a] lg:hover:bg-[#f06d3d] active:scale-[0.97] text-white text-xs font-medium flex items-center justify-center gap-1.5 transition-all whitespace-nowrap disabled:opacity-60"
                 >
                   {llmAutoBusy ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                   ) : (
-                    <Sparkles className="w-3.5 h-3.5" />
+                    <Sparkles className="w-3.5 h-3.5 shrink-0" />
                   )}
-                  <span>Auto</span>
+                  <span className="hidden min-[360px]:inline">Auto</span>
                 </button>
 
                 {/* Mobile-only primary Save (desktop already has Save pinned in inspector footer) */}
@@ -3163,9 +3233,9 @@ export function App() {
                   disabled={isSavingSingle || exportProgress.active}
                   aria-label="Save photo"
                   title={hasAndroidNativeSave() ? 'Save to DCIM/FilmSim' : 'Save photo'}
-                  className="lg:hidden min-h-[36px] px-3 rounded-xl bg-[#e85d2a] hover:bg-[#f06d3d] text-white text-xs font-medium flex items-center gap-1.5 disabled:opacity-40 whitespace-nowrap transition-colors"
+                  className="lg:hidden min-w-[34px] min-h-[36px] px-2 sm:px-3 rounded-xl bg-[#e85d2a] hover:bg-[#f06d3d] text-white text-xs font-medium flex items-center justify-center gap-1.5 disabled:opacity-40 whitespace-nowrap transition-colors"
                 >
-                  <Download className="w-3.5 h-3.5" />
+                  <Download className="w-3.5 h-3.5 shrink-0" />
                   <span className="hidden sm:inline">Save</span>
                 </button>
               </div>
@@ -3473,16 +3543,31 @@ export function App() {
 
               {/* Clean Viewport Info & Utility Bar */}
               <div
-                className={`shrink-0 px-3 sm:px-4 h-10 flex items-center justify-between gap-2 bg-[#09090b] border-t border-white/[0.06] ${
+                className={`shrink-0 px-2.5 sm:px-4 h-10 flex items-center justify-between gap-2 bg-[#09090b] border-t border-white/[0.06] overflow-hidden ${
                   isFullscreen ? 'pb-safe' : ''
                 }`}
               >
-                <div className="flex items-center gap-2 min-w-0 overflow-hidden font-mono text-[11px] text-[#8a8a93] tabular-nums">
-                  <span className="truncate text-[#d4d4d8] max-w-[120px] sm:max-w-[220px]">
+                <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 overflow-hidden font-mono text-[11px] text-[#8a8a93] tabular-nums">
+                  <span className="truncate text-[#d4d4d8] max-w-[105px] sm:max-w-[220px]">
                     {activePhoto.name}
                   </span>
-                  <span aria-hidden="true" className="text-white/20">·</span>
-                  <span className="whitespace-nowrap">
+                  <span
+                    aria-hidden="true"
+                    className={`text-white/20 ${
+                      activePhoto.isRaw && activePhoto.rawSource === 'embedded' && !isFullscreen
+                        ? 'hidden min-[420px]:inline'
+                        : 'hidden min-[360px]:inline'
+                    }`}
+                  >
+                    ·
+                  </span>
+                  <span
+                    className={`whitespace-nowrap ${
+                      activePhoto.isRaw && activePhoto.rawSource === 'embedded' && !isFullscreen
+                        ? 'hidden min-[420px]:inline'
+                        : 'hidden min-[360px]:inline'
+                    }`}
+                  >
                     {activePhoto.width}×{activePhoto.height}
                   </span>
                   {activePhoto.isRaw && activePhoto.rawSource === 'embedded' && !isFullscreen && (
@@ -3499,6 +3584,17 @@ export function App() {
                 </div>
 
                 <div className="flex items-center gap-0.5 shrink-0">
+                  {!isFullscreen && (
+                    <button
+                      type="button"
+                      onClick={handleOpenPhotos}
+                      aria-label="Add photos"
+                      title="Import photos or RAW"
+                      className="sm:hidden min-h-[32px] min-w-[32px] rounded-lg text-[#a1a1aa] hover:text-white hover:bg-white/[0.08] flex items-center justify-center transition-colors"
+                    >
+                      <ImagePlus className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   {!isEditingCrop && (
                     <div
                       className={`${

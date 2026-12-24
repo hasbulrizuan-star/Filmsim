@@ -43,6 +43,7 @@ export interface PersistedCameraSettings {
   aspectRatio: CameraAspectRatio;
   captureMode: CameraCaptureMode;
   finalPresetId: string | null;
+  finalAutoEdit: boolean;
   finalOutputDir: string | null;
   manualSettings: ManualCameraSettings;
   compOptions: CompPhotoOptions;
@@ -67,6 +68,7 @@ export const DEFAULT_CAMERA_SETTINGS: PersistedCameraSettings = {
   aspectRatio: 'full',
   captureMode: 'queue',
   finalPresetId: null,
+  finalAutoEdit: false,
   finalOutputDir: null,
   manualSettings: { ...DEFAULT_MANUAL_SETTINGS },
   compOptions: { ...DEFAULT_COMP_OPTIONS },
@@ -152,6 +154,7 @@ export function loadCameraSettings(): PersistedCameraSettings {
       aspectRatio,
       captureMode,
       finalPresetId,
+      finalAutoEdit: Boolean(p.finalAutoEdit),
       finalOutputDir,
       manualSettings: {
         mode,

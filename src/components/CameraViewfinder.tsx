@@ -103,6 +103,8 @@ interface CameraViewfinderProps {
   userPresets: UserPreset[];
   finalPresetId: string | null;
   onChangeFinalPreset: (id: string | null) => void;
+  finalAutoEdit: boolean;
+  onChangeFinalAutoEdit: (enabled: boolean) => void;
   finalOutputDir: string | null;
   onPickFinalOutputDir: () => void;
   onImportPresetFile: () => void;
@@ -587,6 +589,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   userPresets,
   finalPresetId,
   onChangeFinalPreset,
+  finalAutoEdit,
+  onChangeFinalAutoEdit,
   finalOutputDir,
   onPickFinalOutputDir,
   onImportPresetFile,
@@ -754,6 +758,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       aspectRatio,
       captureMode,
       finalPresetId,
+      finalAutoEdit,
       finalOutputDir,
       manualSettings,
       compOptions,
@@ -770,6 +775,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     aspectRatio,
     captureMode,
     finalPresetId,
+    finalAutoEdit,
     finalOutputDir,
     manualSettings,
     compOptions,
@@ -2836,7 +2842,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     }
     if (captureFormat === 'raw+jpg') items.push({ label: 'RAW+JPG' });
     else if (captureFormat === 'raw') items.push({ label: 'RAW' });
-    if (captureMode === 'final') items.push({ label: 'Final', accent: true });
+    if (captureMode === 'final') {
+      items.push({ label: finalAutoEdit ? 'Final · Auto' : 'Final', accent: true });
+    }
     if (manualSettings.mode === 'manual') items.push({ label: 'Manual', accent: true });
     if (countCompEnabled(compOptions) > 0) items.push({ label: 'HDR' });
     if (flashMode === 'on') items.push({ label: 'Flash' });
@@ -2849,6 +2857,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     activeNativeInfo,
     captureFormat,
     captureMode,
+    finalAutoEdit,
     manualSettings.mode,
     compOptions,
     flashMode,
@@ -3187,9 +3196,11 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                     <div className="space-y-2">
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-medium text-[#e4e4e7]">Capture mode</span>
-                        <span className="text-[11px] text-[#8a8a93]">
+                        <span className="text-[11px] text-[#8a8a93] truncate">
                           {captureMode === 'final'
-                            ? 'Auto-saves with preset'
+                            ? finalAutoEdit
+                              ? 'Auto-adjusts & saves'
+                              : 'Auto-saves with preset'
                             : 'Loads shots into editor'}
                         </span>
                       </div>
@@ -3247,9 +3258,54 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                       </div>
                     </div>
 
-                    {/* Auto-Apply Preset selector (only shown when Final mode is active) */}
+                    {/* Auto-Apply Preset & Auto Balance (only shown when Final mode is active) */}
                     {captureMode === 'final' && (
-                      <div className="space-y-2 pt-3 border-t border-white/[0.08]">
+                      <div className="space-y-3 pt-3 border-t border-white/[0.08]">
+                        {/* Toggle for 1-click Auto settings in Final auto-save mode */}
+                        <div className="flex items-center justify-between gap-3 rounded-2xl bg-white/[0.05] px-3 py-2.5 border border-white/[0.08]">
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span
+                              className={`w-8 h-8 rounded-xl flex items-center justify-center shrink-0 ${
+                                finalAutoEdit
+                                  ? 'bg-[#e85d2a]/20 text-[#e85d2a]'
+                                  : 'bg-white/[0.07] text-[#a1a1aa]'
+                              }`}
+                            >
+                              <Sparkles className="w-4 h-4" />
+                            </span>
+                            <div className="min-w-0">
+                              <p className="text-xs font-medium text-[#f4f4f5] leading-tight">
+                                Auto balance
+                                {llmSettings.enabled && llmSettings.autoEditEnabled ? ' · LLM' : ''}
+                              </p>
+                              <p className="text-[10px] text-[#8a8a93] leading-snug truncate">
+                                Clean bright skin &amp; strong highlight recovery
+                              </p>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={finalAutoEdit}
+                            aria-label="Enable Auto balance in Final auto-save mode"
+                            onClick={() => {
+                              const next = !finalAutoEdit;
+                              onChangeFinalAutoEdit(next);
+                              showHudPulse(next ? 'Final Auto on' : 'Final Auto off');
+                            }}
+                            className={`relative shrink-0 w-11 h-6 rounded-full transition-colors ${
+                              finalAutoEdit ? 'bg-[#e85d2a]' : 'bg-white/20'
+                            }`}
+                          >
+                            <span
+                              className={`block w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                                finalAutoEdit ? 'translate-x-[22px]' : 'translate-x-[2px]'
+                              }`}
+                            />
+                          </button>
+                        </div>
+
+                        <div className="space-y-2">
                         <div className="flex items-center justify-between gap-2">
                           <span className="text-xs font-medium text-[#e4e4e7]">
                             Auto-apply preset
@@ -3338,6 +3394,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                             Load file
                           </button>
                         </HorizontalScroller>
+                        </div>
                       </div>
                     )}
 
@@ -4736,7 +4793,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             countdown !== null
               ? 'Cancel timer'
               : captureMode === 'final'
-                ? 'Take photo (auto-saves with preset)'
+                ? finalAutoEdit
+                  ? 'Take photo (auto-balances and saves)'
+                  : 'Take photo (auto-saves with preset)'
                 : 'Take photo (adds to editor queue)'
           }
           className={`w-[76px] h-[76px] rounded-full border-[3.5px] p-1 flex items-center justify-center active:scale-[0.91] transition-[transform,border-color,opacity] duration-150 ease-[cubic-bezier(0.16,1,0.3,1)] disabled:opacity-35 shrink-0 ${
