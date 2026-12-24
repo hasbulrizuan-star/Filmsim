@@ -88,7 +88,7 @@ import {
   loadCameraSettings,
   saveCameraSettings,
 } from '../engine/settings';
-import { LlmAppAction } from '../engine/llmEngine';
+import { LlmAppAction, recommendCameraExposureWithLlm } from '../engine/llmEngine';
 import { FilmProfileId, PhotoItem, UserPreset } from '../engine/types';
 import { HorizontalScroller } from './HorizontalScroller';
 import { LlmAssistantDrawer, LlmModelsSettingsBody } from './LlmAssistantPanel';
@@ -676,6 +676,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   } | null>(null);
   const focusDismissTimerRef = useRef<number | null>(null);
   const [activeDeviceId, setActiveDeviceId] = useState<string>('');
+
+  const [llmEvBusy, setLlmEvBusy] = useState(false);
 
   // Manual controls, Computational Photo (ALL OFF by default), RAW format, High-MP unbinned, Gallery
   const [manualSettings, setManualSettings] = useState<ManualCameraSettings>(
@@ -2022,6 +2024,80 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     return sum / n < 0.34;
   };
 
+  const grabPreviewCanvasForMeter = useCallback((): HTMLCanvasElement | null => {
+    const video = videoRef.current;
+    if (!video || video.videoWidth === 0 || video.videoHeight === 0) return null;
+    const maxEdge = 320;
+    const scale = Math.min(1, maxEdge / Math.max(video.videoWidth, video.videoHeight));
+    const w = Math.max(24, Math.round(video.videoWidth * scale));
+    const h = Math.max(24, Math.round(video.videoHeight * scale));
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      c.width = 0;
+      c.height = 0;
+      return null;
+    }
+    ctx.drawImage(video, 0, 0, w, h);
+    return c;
+  }, []);
+
+  const measureExposureWithLlm = useCallback(
+    async (opts?: { silent?: boolean }): Promise<number | null> => {
+      if (isManualAe) return null;
+      if (useNativeLive) {
+        if (!opts?.silent) {
+          onToast(
+            'Live LLM auto-exposure runs on web/desktop streams. Native Camera2 frame metering needs an APK update.',
+            'info',
+          );
+        }
+        return null;
+      }
+      const frame = grabPreviewCanvasForMeter();
+      if (!frame) return null;
+      const evMin = capabilities?.evMin ?? -2;
+      const evMax = capabilities?.evMax ?? 2;
+      const evStep = capabilities?.evStep && capabilities.evStep > 0 ? capabilities.evStep : 0.25;
+      setLlmEvBusy(true);
+      try {
+        const result = await Promise.race([
+          recommendCameraExposureWithLlm(frame, llmSettings, evMin, evMax),
+          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1800)),
+        ]);
+        if (!result) return null;
+        const snapped = Math.round(result.evComp / evStep) * evStep;
+        const nextEv = Math.max(evMin, Math.min(evMax, Number(snapped.toFixed(2))));
+        setManualSettings((prev) =>
+          prev.mode === 'manual' && (prev.iso !== null || prev.exposureTimeNs !== null)
+            ? prev
+            : { ...prev, mode: 'auto', evComp: nextEv },
+        );
+        const label = `EV ${nextEv > 0 ? '+' : ''}${nextEv.toFixed(1)}`;
+        showHudPulse(`${label} · AI`);
+        if (!opts?.silent) {
+          onToast(`${result.providerLabel}: ${label} (${result.reason})`, 'success');
+        }
+        return nextEv;
+      } finally {
+        frame.width = 0;
+        frame.height = 0;
+        setLlmEvBusy(false);
+      }
+    },
+    [
+      isManualAe,
+      useNativeLive,
+      grabPreviewCanvasForMeter,
+      capabilities,
+      llmSettings,
+      onToast,
+      showHudPulse,
+    ],
+  );
+
   const flushPendingZoom = useCallback(() => {
     vfZoomRafRef.current = null;
     const requested = vfPendingZoomRef.current;
@@ -2553,6 +2629,16 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
 
       void (async () => {
         try {
+          let effectiveEv = snapshotManual.evComp;
+          let aiAdjustedEv = false;
+          if (llmSettings.enabled && llmSettings.cameraAutoExposure && !isManualAe) {
+            const metered = await measureExposureWithLlm({ silent: true });
+            if (metered !== null) {
+              effectiveEv = metered;
+              aiAdjustedEv = true;
+            }
+          }
+
           if (canTryImageCapture && track) {
             try {
               const IC = (
@@ -2570,7 +2656,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 const needsCrop = snapshotAspect !== 'full';
                 const needsDetail = snapshotComp.detail;
                 const needsPortrait = snapshotPortrait;
-                if (needsMirror || needsCrop || needsDetail || needsPortrait) {
+                const needsEvShift = aiAdjustedEv && Math.abs(effectiveEv) >= 0.05;
+                if (needsMirror || needsCrop || needsDetail || needsPortrait || needsEvShift) {
                   const bmp = await createImageBitmap(photoBlob);
                   const pc = computeAspectCrop(bmp.width, bmp.height, 1);
                   const outC = document.createElement('canvas');
@@ -2578,11 +2665,16 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                   outC.height = pc.ch;
                   const octx = outC.getContext('2d');
                   if (octx) {
+                    if (needsEvShift) {
+                      const factor = Math.pow(2, effectiveEv * 0.6);
+                      octx.filter = `brightness(${factor.toFixed(3)})`;
+                    }
                     if (needsMirror) {
                       octx.translate(pc.cw, 0);
                       octx.scale(-1, 1);
                     }
                     octx.drawImage(bmp, pc.sx, pc.sy, pc.cw, pc.ch, 0, 0, pc.cw, pc.ch);
+                    octx.filter = 'none';
                     if (needsDetail) applyPreCaptureDetail(outC, true);
                     if (needsPortrait) applyPortraitBokeh(outC, 0.88);
                     const processed = await new Promise<Blob | null>((res) =>
@@ -2649,7 +2741,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             }
             finalCanvas = bestCanvas;
           } else {
-            finalCanvas = grabFrame(snapshotManual.evComp * 0.6);
+            finalCanvas = grabFrame(effectiveEv * 0.6);
           }
 
           for (const tc of tempCanvases) {
@@ -2730,6 +2822,10 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     startCamera,
     onCapture,
     triggerShutterFeedback,
+    llmSettings.enabled,
+    llmSettings.cameraAutoExposure,
+    isManualAe,
+    measureExposureWithLlm,
   ]);
 
   const handleShutterPress = useCallback(() => {
@@ -2846,6 +2942,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       items.push({ label: finalAutoEdit ? 'Final · Auto' : 'Final', accent: true });
     }
     if (manualSettings.mode === 'manual') items.push({ label: 'Manual', accent: true });
+    else if (llmSettings.enabled && llmSettings.cameraAutoExposure) {
+      items.push({ label: 'AI EV', accent: true });
+    }
     if (countCompEnabled(compOptions) > 0) items.push({ label: 'HDR' });
     if (flashMode === 'on') items.push({ label: 'Flash' });
     else if (flashMode === 'auto') items.push({ label: 'Flash A' });
@@ -2859,6 +2958,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     captureMode,
     finalAutoEdit,
     manualSettings.mode,
+    llmSettings.enabled,
+    llmSettings.cameraAutoExposure,
     compOptions,
     flashMode,
   ]);
@@ -3921,6 +4022,68 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                           <p className="text-[11px] text-[#f6b73c]/90">
                             Manual ISO or shutter turns off EV compensation and rear strobe flash.
                           </p>
+                        )}
+                      </div>
+
+                      {/* LLM Camera Auto-Exposure */}
+                      <div className="rounded-2xl bg-white/[0.04] border border-white/[0.08] p-3 space-y-2">
+                        <div className="flex items-center justify-between gap-2.5">
+                          <div className="min-w-0">
+                            <p className="text-xs font-medium text-[#f4f4f5] leading-tight">
+                              LLM auto-exposure
+                            </p>
+                            <p className="text-[10px] text-[#8a8a93] leading-snug mt-0.5">
+                              {!llmSettings.enabled
+                                ? 'Enable AI first in the AI tab.'
+                                : useNativeLive
+                                  ? 'Runs on web/desktop live stream (Camera2 metering needs APK update).'
+                                  : 'Measures preview and sets EV before shutter.'}
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={llmSettings.enabled && llmSettings.cameraAutoExposure}
+                            aria-label="Toggle LLM camera auto-exposure"
+                            onClick={() => {
+                              if (!llmSettings.enabled) {
+                                setOptionsTab('ai');
+                                return;
+                              }
+                              const next = !llmSettings.cameraAutoExposure;
+                              onChangeLlmSettings({ ...llmSettings, cameraAutoExposure: next });
+                              showHudPulse(next ? 'AI EV on' : 'AI EV off');
+                            }}
+                            className={`relative shrink-0 w-10 h-6 rounded-full transition-colors ${
+                              llmSettings.enabled && llmSettings.cameraAutoExposure
+                                ? 'bg-[#e85d2a]'
+                                : 'bg-white/20'
+                            }`}
+                          >
+                            <span
+                              className={`block w-4.5 h-4.5 rounded-full bg-white shadow transition-transform ${
+                                llmSettings.enabled && llmSettings.cameraAutoExposure
+                                  ? 'translate-x-[19px]'
+                                  : 'translate-x-[3px]'
+                              }`}
+                            />
+                          </button>
+                        </div>
+
+                        {llmSettings.enabled && !isManualAe && (
+                          <button
+                            type="button"
+                            onClick={() => void measureExposureWithLlm()}
+                            disabled={llmEvBusy || !ready}
+                            className="w-full min-h-[34px] px-3 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-xs font-medium text-[#f4f4f5] flex items-center justify-center gap-1.5 disabled:opacity-45 transition-colors"
+                          >
+                            {llmEvBusy ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#f6b73c]" />
+                            ) : (
+                              <Sparkles className="w-3.5 h-3.5 text-[#f6b73c]" />
+                            )}
+                            <span>{llmEvBusy ? 'Measuring exposure…' : 'Set EV with LLM now'}</span>
+                          </button>
                         )}
                       </div>
 

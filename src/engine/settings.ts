@@ -258,6 +258,8 @@ export interface LlmSettings {
   voiceEnabled: boolean;
   /** When LLM is enabled, let it power the 1-click Auto Balance button. */
   autoEditEnabled: boolean;
+  /** When LLM is enabled, measure scene and set camera EV compensation before taking photos. */
+  cameraAutoExposure: boolean;
 }
 
 export const DEFAULT_LLM_SETTINGS: LlmSettings = {
@@ -270,6 +272,7 @@ export const DEFAULT_LLM_SETTINGS: LlmSettings = {
   autoApplyActions: true,
   voiceEnabled: true,
   autoEditEnabled: true,
+  cameraAutoExposure: false,
 };
 
 const VALID_LLM_SOURCES: LlmSourceKind[] = ['builtin', 'local-file', 'downloaded', 'endpoint'];
@@ -306,6 +309,7 @@ export function loadLlmSettings(): LlmSettings {
         typeof p.voiceEnabled === 'boolean' ? p.voiceEnabled : true,
       autoEditEnabled:
         typeof p.autoEditEnabled === 'boolean' ? p.autoEditEnabled : true,
+      cameraAutoExposure: Boolean(p.cameraAutoExposure),
     };
   } catch {
     return DEFAULT_LLM_SETTINGS;

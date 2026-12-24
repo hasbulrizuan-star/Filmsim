@@ -8,6 +8,13 @@ import {
 import { CameraAspectRatio, CameraCaptureMode, LlmSettings, SavedGridMode, SavedTimerMode } from './settings';
 import { LlmSubjectDetection } from './sceneMeter';
 import {
+  getLocalRuntimeState,
+  isLocalRuntimeReady,
+  runLocalLlmChat,
+  startLocalLlmRuntime,
+  stopLocalLlmRuntime,
+} from './localLlmRuntime';
+import {
   Adjustments,
   AutoBase,
   DetectedSubject,
@@ -293,7 +300,48 @@ async function putStoredModel(model: StoredLlmModel): Promise<void> {
   });
 }
 
+const localBlobMap = new Map<string, Blob>();
+
+export async function getStoredModelBlob(model: StoredLlmModel): Promise<Blob | null> {
+  const mem = localBlobMap.get(model.id);
+  if (mem) return mem;
+  if (model.cacheKey && typeof window !== 'undefined' && 'caches' in window) {
+    try {
+      const cache = await window.caches.open(CACHE_NAME);
+      const res = await cache.match(model.cacheKey);
+      if (res) {
+        const blob = await res.blob();
+        if (blob.size > 0) return blob;
+      }
+    } catch {
+      // Ignore cache read errors
+    }
+  }
+  return null;
+}
+
+export async function startEmbeddedLlm(model: StoredLlmModel): Promise<void> {
+  if (model.format !== 'GGUF' && !model.filename.toLowerCase().endsWith('.gguf')) {
+    throw new Error('Only GGUF models can run directly on the built-in WASM engine.');
+  }
+  const blob = await getStoredModelBlob(model);
+  if (!blob) {
+    throw new Error(
+      'Model file bytes are no longer in memory/cache. Re-pick the .gguf file or re-download it.',
+    );
+  }
+  await startLocalLlmRuntime(model.id, model.name, blob);
+}
+
+export async function stopEmbeddedLlm(): Promise<void> {
+  await stopLocalLlmRuntime();
+}
+
 export async function deleteStoredModel(model: StoredLlmModel): Promise<void> {
+  localBlobMap.delete(model.id);
+  if (getLocalRuntimeState().modelId === model.id) {
+    await stopLocalLlmRuntime();
+  }
   try {
     if (model.cacheKey && typeof window !== 'undefined' && 'caches' in window) {
       const cache = await window.caches.open(CACHE_NAME);
@@ -334,6 +382,33 @@ function detectFormatFromName(filename: string): string {
 export async function importLocalModelFile(file: File): Promise<StoredLlmModel> {
   const format = detectFormatFromName(file.name);
   const id = `local-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  localBlobMap.set(id, file);
+
+  // Best-effort offline cache so the on-device engine can reload the GGUF after restart
+  let cacheKey: string | undefined;
+  if (
+    format === 'GGUF' &&
+    file.size <= 1200 * 1024 * 1024 &&
+    typeof window !== 'undefined' &&
+    'caches' in window
+  ) {
+    try {
+      cacheKey = `https://filmsim.local/local/${encodeURIComponent(file.name)}-${Date.now()}`;
+      const cache = await window.caches.open(CACHE_NAME);
+      await cache.put(
+        cacheKey,
+        new Response(file, {
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(file.size),
+          },
+        }),
+      );
+    } catch {
+      cacheKey = undefined;
+    }
+  }
+
   const model: StoredLlmModel = {
     id,
     name: file.name.replace(/\.[^.]+$/, ''),
@@ -342,6 +417,7 @@ export async function importLocalModelFile(file: File): Promise<StoredLlmModel> 
     filename: file.name,
     sizeBytes: file.size,
     addedAt: Date.now(),
+    cacheKey,
   };
   await putStoredModel(model);
   return model;
@@ -1301,10 +1377,57 @@ export async function runLlmCommand(
     }
   }
 
-  const built = parseBuiltinCommand(prompt, context);
   const usingStoredFile =
     (settings.activeSource === 'local-file' || settings.activeSource === 'downloaded') &&
     Boolean(selectedStoredModel);
+
+  // Run directly on the embedded in-app llama.cpp WebAssembly runtime when started
+  if (usingStoredFile && selectedStoredModel && isLocalRuntimeReady(selectedStoredModel.id)) {
+    try {
+      const system = buildSystemPrompt(context);
+      const raw = await runLocalLlmChat(
+        [
+          { role: 'system', content: system },
+          { role: 'user', content: prompt },
+        ],
+        { temperature: 0.2, maxTokens: 256 },
+      );
+      const parsed = tryExtractJson(raw);
+      const rtState = getLocalRuntimeState();
+      const backendTag = rtState.backend === 'webgpu' ? 'WebGPU' : 'WASM';
+      if (parsed) {
+        return {
+          reply: parsed.reply || raw || 'Done.',
+          actions: parsed.actions || [],
+          actionLabels: (parsed.actions || []).map(describeAction),
+          providerLabel: `${selectedStoredModel.name} · On-device ${backendTag}`,
+          latencyMs: Math.round(performance.now() - t0),
+        };
+      }
+      // Small local models occasionally reply in plain text; still surface reply + safe action parsing
+      const safeFallback = parseBuiltinCommand(prompt, context);
+      return {
+        reply: raw || safeFallback.reply,
+        actions: safeFallback.actions,
+        actionLabels: safeFallback.actions.map(describeAction),
+        providerLabel: `${selectedStoredModel.name} · On-device ${backendTag}`,
+        latencyMs: Math.round(performance.now() - t0),
+      };
+    } catch (err) {
+      const fallback = parseBuiltinCommand(prompt, context);
+      return {
+        reply: fallback.reply,
+        actions: fallback.actions,
+        actionLabels: fallback.actions.map(describeAction),
+        providerLabel: 'Built-in fallback',
+        latencyMs: Math.round(performance.now() - t0),
+        note: err instanceof Error ? err.message : 'On-device LLM failed — fell back to Built-in engine.',
+      };
+    }
+  }
+
+  const built = parseBuiltinCommand(prompt, context);
+  const canStartLocal = usingStoredFile && selectedStoredModel?.format === 'GGUF';
 
   return {
     reply: built.reply,
@@ -1314,9 +1437,11 @@ export async function runLlmCommand(
       ? `${selectedStoredModel!.name} (via Built-in)`
       : 'Built-in Engine',
     latencyMs: Math.round(performance.now() - t0),
-    note: usingStoredFile
-      ? 'Raw GGUF/ONNX weights stored offline; connect a local runtime (Ollama / llama.cpp) for full generative replies.'
-      : undefined,
+    note: canStartLocal
+      ? 'Tap "Start" in AI → Models to run this GGUF model directly on-device inside the app.'
+      : usingStoredFile
+        ? 'Only GGUF models run on the built-in engine. Connect an external runtime for ONNX/LiteRT.'
+        : undefined,
   };
 }
 
@@ -1786,6 +1911,63 @@ export async function runLlmAutoEdit(
     }
   }
 
+  // Embedded on-device GGUF runtime (telemetry-guided when no external vision server is set)
+  if (
+    (settings.activeSource === 'local-file' || settings.activeSource === 'downloaded') &&
+    isLocalRuntimeReady(settings.activeModelId)
+  ) {
+    try {
+      const raw = await runLocalLlmChat(
+        [
+          {
+            role: 'system',
+            content:
+              'You are a portrait colorist. Given image telemetry and baseline adjustments, return ONLY valid JSON with refined values prioritizing clean bright skin, minimal contrast (-4..8), soft blacks (-10..6), strong highlight recovery (-55..10), and open shadows.',
+          },
+          {
+            role: 'user',
+            content: `Baseline: ${JSON.stringify(smartPatch)}\nTelemetry: ${JSON.stringify({ ...digest, hasBlownBeyondSaving })}`,
+          },
+        ],
+        { temperature: 0.1, maxTokens: 200 },
+      );
+      const match = raw.match(/\{[\s\S]*\}/);
+      if (match) {
+        const parsed = JSON.parse(match[0]) as Record<string, unknown>;
+        const nextPatch: Partial<Adjustments> = { ...smartPatch };
+        const applyLocal = (key: keyof Adjustments, min: number, max: number, isFloat = false) => {
+          const val = parsed[key];
+          if (typeof val === 'number' && Number.isFinite(val)) {
+            (nextPatch as Record<string, number>)[key] = isFloat
+              ? Number(clampNum(val, min, max).toFixed(2))
+              : Math.round(clampNum(val, min, max));
+          }
+        };
+        applyLocal('exposure', -1.0, 1.7, true);
+        applyLocal('contrast', -6, 12);
+        applyLocal('highlights', hasBlownBeyondSaving ? -54 : -68, 24);
+        applyLocal('shadows', -10, 42);
+        applyLocal('whites', hasBlownBeyondSaving ? 2 : 0, 30);
+        applyLocal('blacks', -14, 12);
+        applyLocal('warmth', -30, 30);
+        applyLocal('tint', -28, 28);
+        applyLocal('vibrance', 0, 20);
+        applyLocal('saturation', -10, 8);
+        const rtState = getLocalRuntimeState();
+        return {
+          patch: nextPatch,
+          summary:
+            typeof parsed.summary === 'string' && parsed.summary.trim()
+              ? parsed.summary.trim()
+              : builtinSummary,
+          providerLabel: `${rtState.modelName || 'On-device LLM'} (${rtState.backend === 'webgpu' ? 'WebGPU' : 'WASM'})`,
+        };
+      }
+    } catch {
+      // Fall through to smart offline baseline
+    }
+  }
+
   return {
     patch: smartPatch,
     summary: builtinSummary,
@@ -2024,5 +2206,180 @@ export async function detectSubjectsWithLlm(
     providerLabel: settings.activeSource === 'builtin' ? 'Built-in LLM' : 'Offline LLM',
   };
 }
+
+export interface LlmCameraExposureResult {
+  evComp: number;
+  reason: string;
+  providerLabel: string;
+  usedVision: boolean;
+}
+
+const CAMERA_SCENE_HINT: SceneAnalysis = {
+  scene: 'balanced',
+  sceneLabel: 'Live preview',
+  explanation: '',
+  subjectBox: null,
+  lightSources: [],
+  subjectLuma: 0.45,
+  targetLuma: 0.48,
+  ignoredLightPercent: 0,
+  subjectType: 'scenery',
+  skinTone: null,
+};
+
+/**
+ * Recommends live camera EV compensation before pressing the shutter.
+ * Prioritizes clean bright skin/subject exposure while ignoring dead-white blown sun/windows
+ * and protecting salvageable bright highlights from overexposing.
+ */
+export async function recommendCameraExposureWithLlm(
+  canvas: HTMLCanvasElement,
+  settings: LlmSettings,
+  evMin: number,
+  evMax: number,
+): Promise<LlmCameraExposureResult> {
+  const safeMin = Number.isFinite(evMin) ? evMin : -2;
+  const safeMax = Number.isFinite(evMax) ? evMax : 2;
+  const digest = analyzeImageDigest(canvas, CAMERA_SCENE_HINT);
+
+  // Fast, skin-safe, highlight-aware baseline EV from live preview digest
+  const hasBlownBeyondSaving = digest.clippedHighlightsPct >= 1.5;
+  let baselineEv = 0;
+  let baselineReason = 'Balanced exposure';
+
+  if (digest.isNightScene) {
+    baselineEv = digest.centerLuma < 0.16 ? 0.35 : digest.p99 > 0.92 ? -0.25 : 0.1;
+    baselineReason = 'Clean night exposure';
+  } else if (hasBlownBeyondSaving && digest.centerLuma < 0.38) {
+    // Backlit / bright window / sun behind subject: lift slightly for subject instead of crushing dark
+    baselineEv = clampNum((0.46 - digest.centerLuma) * 2.2, 0.25, 1.0);
+    baselineReason = 'Exposed for subject over blown background';
+  } else if (digest.isBacklit) {
+    baselineEv = clampNum((0.48 - digest.centerLuma) * 2.0, 0.2, 0.9);
+    baselineReason = 'Lifted for backlit subject';
+  } else if (digest.centerLuma > 0.62 || digest.p50 > 0.62) {
+    // Bright / overexposed scene: pull down to protect bright skin & sky highlights
+    baselineEv = -clampNum((Math.max(digest.centerLuma, digest.p50) - 0.52) * 2.6, 0.2, 1.3);
+    baselineReason = 'Protected bright highlights';
+  } else if (digest.clippedHighlightsPct >= 0.4 && digest.centerLuma > 0.44) {
+    baselineEv = -clampNum(0.2 + digest.clippedHighlightsPct * 0.08, 0.2, 0.8);
+    baselineReason = 'Pulled back bright highlights';
+  } else if (digest.centerLuma < 0.38) {
+    baselineEv = clampNum((0.47 - digest.centerLuma) * 2.1, 0.15, 0.9);
+    baselineReason = 'Brightened dark subject';
+  }
+
+  const roundedBase = Number(clampNum(baselineEv, safeMin, safeMax).toFixed(1));
+
+  if (settings.activeSource === 'endpoint' && settings.endpointUrl.trim()) {
+    const systemPrompt = [
+      'You are a real-time camera auto-exposure meter inside FilmSim Pocket.',
+      'Inspect the live camera preview and return ONLY the ideal EV compensation (evComp) in stops before taking the photo.',
+      'RULES:',
+      '- Expose cleanly for human skin tones and main subjects (bright, clean, natural).',
+      '- If there is an overblown sun disk, window, or dead-white background, do NOT drag the whole photo dark to save dead white.',
+      '- If salvageable bright skin/sky highlights are close to clipping, pull EV slightly negative (-0.2..-1.0).',
+      '- Keep night shots clean without blowing lamps/signs.',
+      `Return ONLY valid JSON: {"evComp":(${safeMin}..${safeMax}),"reason":"3-7 word explanation"}`,
+    ].join('\n');
+    const userPrompt = `Baseline EV: ${roundedBase}. Live telemetry: ${JSON.stringify({
+      centerLuma: digest.centerLuma,
+      topLuma: digest.topLuma,
+      p50: digest.p50,
+      p95: digest.p95,
+      clippedHighlightsPct: digest.clippedHighlightsPct,
+      crushedShadowsPct: digest.crushedShadowsPct,
+      isBacklit: digest.isBacklit,
+      isNightScene: digest.isNightScene,
+    })}`;
+    try {
+      const b64 = encodeCompactJpegBase64(canvas, 384);
+      const { parsed, usedVision } = await callEndpointVisionJson(
+        systemPrompt,
+        userPrompt,
+        settings,
+        b64,
+      );
+      const rawEv = typeof parsed.evComp === 'number' && Number.isFinite(parsed.evComp)
+        ? parsed.evComp
+        : roundedBase;
+      const evComp = Number(clampNum(rawEv, safeMin, safeMax).toFixed(1));
+      const reason =
+        typeof parsed.reason === 'string' && parsed.reason.trim()
+          ? parsed.reason.trim().slice(0, 60)
+          : baselineReason;
+      return {
+        evComp,
+        reason,
+        providerLabel: settings.endpointModel || 'Local Runtime',
+        usedVision,
+      };
+    } catch {
+      return {
+        evComp: roundedBase,
+        reason: baselineReason,
+        providerLabel: 'Built-in fallback',
+        usedVision: false,
+      };
+    }
+  }
+
+  // Embedded on-device GGUF runtime (telemetry-guided when running inside the app)
+  if (
+    (settings.activeSource === 'local-file' || settings.activeSource === 'downloaded') &&
+    isLocalRuntimeReady(settings.activeModelId)
+  ) {
+    try {
+      const raw = await runLocalLlmChat(
+        [
+          {
+            role: 'system',
+            content: `Return ONLY valid JSON: {"evComp":(${safeMin}..${safeMax}),"reason":"short 3-6 words"}. Prioritize clean bright skin/subject, ignore dead-white blown sun/windows, pull slightly negative if salvageable highlights clip.`,
+          },
+          {
+            role: 'user',
+            content: `Baseline EV: ${roundedBase}. Telemetry: ${JSON.stringify({
+              centerLuma: digest.centerLuma,
+              topLuma: digest.topLuma,
+              p50: digest.p50,
+              clippedHighlightsPct: digest.clippedHighlightsPct,
+              isBacklit: digest.isBacklit,
+              isNightScene: digest.isNightScene,
+            })}`,
+          },
+        ],
+        { temperature: 0.1, maxTokens: 64 },
+      );
+      const match = raw.match(/\{[\s\S]*\}/);
+      if (match) {
+        const parsed = JSON.parse(match[0]) as Record<string, unknown>;
+        if (typeof parsed.evComp === 'number' && Number.isFinite(parsed.evComp)) {
+          const evComp = Number(clampNum(parsed.evComp, safeMin, safeMax).toFixed(1));
+          const reason =
+            typeof parsed.reason === 'string' && parsed.reason.trim()
+              ? parsed.reason.trim().slice(0, 60)
+              : baselineReason;
+          const rtState = getLocalRuntimeState();
+          return {
+            evComp,
+            reason,
+            providerLabel: `${rtState.modelName || 'On-device LLM'} (${rtState.backend === 'webgpu' ? 'WebGPU' : 'WASM'})`,
+            usedVision: false,
+          };
+        }
+      }
+    } catch {
+      // Fall through to baseline
+    }
+  }
+
+  return {
+    evComp: roundedBase,
+    reason: baselineReason,
+    providerLabel: settings.activeSource === 'builtin' ? 'Built-in Scene AI' : 'Offline Scene AI',
+    usedVision: false,
+  };
+}
+
 
 

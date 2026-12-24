@@ -31,9 +31,16 @@ import {
   PUBLIC_LLM_CATALOG,
   PublicLlmCatalogItem,
   runLlmCommand,
+  startEmbeddedLlm,
+  stopEmbeddedLlm,
   StoredLlmModel,
   testLlmEndpoint,
 } from '../engine/llmEngine';
+import {
+  getLocalRuntimeState,
+  LocalRuntimeState,
+  subscribeLocalRuntime,
+} from '../engine/localLlmRuntime';
 import { isAndroidBrowser } from '../engine/rawAndExif';
 import { LlmSettings } from '../engine/settings';
 
@@ -115,6 +122,7 @@ export const LlmModelsSettingsBody: React.FC<LlmModelsBodyProps> = ({
   const [endpointChecking, setEndpointChecking] = useState(false);
   const [endpointModels, setEndpointModels] = useState<string[]>([]);
   const [endpointStatus, setEndpointStatus] = useState<string | null>(null);
+  const [runtimeState, setRuntimeState] = useState<LocalRuntimeState>(() => getLocalRuntimeState());
 
   const refreshModels = useCallback(async () => {
     const items = await listStoredModels();
@@ -126,10 +134,37 @@ export const LlmModelsSettingsBody: React.FC<LlmModelsBodyProps> = ({
   }, [refreshModels]);
 
   useEffect(() => {
+    return subscribeLocalRuntime(setRuntimeState);
+  }, []);
+
+  useEffect(() => {
     return () => {
       abortRef.current?.abort();
     };
   }, []);
+
+  const handleStartLocalEngine = async (model: StoredLlmModel) => {
+    onChangeSettings({
+      ...settings,
+      enabled: true,
+      activeSource: model.source,
+      activeModelId: model.id,
+    });
+    try {
+      await startEmbeddedLlm(model);
+      onToast?.(`${model.name} is running on-device — no PC or cloud needed.`, 'success');
+    } catch (err) {
+      onToast?.(
+        err instanceof Error ? err.message : 'Could not start on-device LLM engine.',
+        'error',
+      );
+    }
+  };
+
+  const handleStopLocalEngine = async () => {
+    await stopEmbeddedLlm();
+    onToast?.('On-device LLM stopped and RAM freed.', 'info');
+  };
 
   const downloadedBytesTotal = storedModels
     .filter((m) => m.source === 'downloaded')
@@ -390,20 +425,69 @@ export const LlmModelsSettingsBody: React.FC<LlmModelsBodyProps> = ({
           </button>
         </div>
         <p className="text-[10px] text-[#8a8a93] leading-snug">
-          Supports `.gguf`, `.onnx`, `.task`, `.litertlm`, `.bin`. Stored metadata only — no giant RAM spike on pick.
+          Load a `.gguf` model and tap <span className="text-[#f4f4f5] font-medium">Start</span> to run it right inside the app — no PC, cloud, or Ollama needed.
         </p>
+
+        {/* Embedded In-App Engine Status */}
+        <div className="rounded-xl bg-[#16161a] border border-white/[0.08] px-3 py-2 flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#f4f4f5]">
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${
+                  runtimeState.status === 'ready'
+                    ? 'bg-emerald-400'
+                    : runtimeState.status === 'loading'
+                      ? 'bg-[#f6b73c] animate-pulse'
+                      : runtimeState.status === 'error'
+                        ? 'bg-red-400'
+                        : 'bg-white/25'
+                }`}
+              />
+              <span className="truncate">
+                {runtimeState.status === 'ready'
+                  ? `Running: ${runtimeState.modelName}`
+                  : runtimeState.status === 'loading'
+                    ? `Starting ${runtimeState.modelName}…`
+                    : runtimeState.status === 'error'
+                      ? 'Engine failed to start'
+                      : 'In-app engine stopped'}
+              </span>
+            </div>
+            <p className="text-[10px] text-[#8a8a93] mt-0.5 truncate">
+              {runtimeState.status === 'ready'
+                ? `Embedded llama.cpp (${runtimeState.backend === 'webgpu' ? 'WebGPU' : 'WASM'}) · 100% offline`
+                : runtimeState.status === 'error' && runtimeState.error
+                  ? runtimeState.error
+                  : 'Runs GGUF models directly inside this device'}
+            </p>
+          </div>
+          {(runtimeState.status === 'ready' || runtimeState.status === 'loading') && (
+            <button
+              type="button"
+              onClick={() => void handleStopLocalEngine()}
+              className="shrink-0 min-h-[28px] px-2.5 rounded-lg bg-white/10 hover:bg-red-500/20 text-[10px] font-medium text-[#f4f4f5] hover:text-red-200 transition-colors"
+            >
+              Stop
+            </button>
+          )}
+        </div>
 
         {storedModels.length > 0 && (
           <div className="space-y-1.5">
             {storedModels.map((m) => {
               const active = settings.activeModelId === m.id && settings.activeSource === m.source;
+              const isRunning = runtimeState.status === 'ready' && runtimeState.modelId === m.id;
+              const isStarting = runtimeState.status === 'loading' && runtimeState.modelId === m.id;
+              const canRunOnDevice = m.format === 'GGUF';
               return (
                 <div
                   key={m.id}
                   className={`rounded-xl p-2 border flex items-center justify-between gap-2 ${
-                    active
-                      ? 'bg-[#e85d2a]/12 border-[#e85d2a]/60'
-                      : 'bg-white/[0.03] border-white/10'
+                    isRunning
+                      ? 'bg-emerald-500/10 border-emerald-400/50'
+                      : active
+                        ? 'bg-[#e85d2a]/12 border-[#e85d2a]/60'
+                        : 'bg-white/[0.03] border-white/10'
                   }`}
                 >
                   <button
@@ -424,11 +508,36 @@ export const LlmModelsSettingsBody: React.FC<LlmModelsBodyProps> = ({
                     </div>
                     <div className="font-mono text-[10px] text-[#8a8a93] mt-0.5">
                       {m.format} · {formatBytes(m.sizeBytes)} ·{' '}
-                      {m.source === 'downloaded' ? 'Cached offline' : 'Local file'}
+                      {isRunning
+                        ? 'On-device'
+                        : m.source === 'downloaded'
+                          ? 'Cached offline'
+                          : 'Local file'}
                     </div>
                   </button>
                   <div className="flex items-center gap-1 shrink-0">
-                    {active && <Check className="w-3.5 h-3.5 text-[#e85d2a]" />}
+                    {canRunOnDevice && (
+                      isRunning ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleStopLocalEngine()}
+                          className="min-h-[28px] px-2 rounded-lg bg-emerald-500/20 text-emerald-200 border border-emerald-400/40 text-[10px] font-medium"
+                        >
+                          Running
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={isStarting}
+                          onClick={() => void handleStartLocalEngine(m)}
+                          className="min-h-[28px] px-2 rounded-lg bg-[#e85d2a] hover:bg-[#f06d3d] text-white text-[10px] font-medium flex items-center gap-1 disabled:opacity-60"
+                        >
+                          {isStarting && <Loader2 className="w-3 h-3 animate-spin" />}
+                          <span>{isStarting ? 'Loading' : 'Start'}</span>
+                        </button>
+                      )
+                    )}
+                    {!canRunOnDevice && active && <Check className="w-3.5 h-3.5 text-[#e85d2a]" />}
                     <button
                       type="button"
                       onClick={() => handleDeleteModel(m)}
@@ -642,6 +751,11 @@ export const LlmModelsSettingsBody: React.FC<LlmModelsBodyProps> = ({
             key: 'autoEditEnabled' as const,
             title: 'LLM 1-click Auto button',
             desc: 'Ignores blown-out sun/windows/sky, exposes subjects bright & crisp.',
+          },
+          {
+            key: 'cameraAutoExposure' as const,
+            title: 'LLM camera auto-exposure',
+            desc: 'Measures preview and sets EV before shutter on live web/desktop stream.',
           },
           {
             key: 'pauseDuringCapture' as const,
