@@ -54,7 +54,6 @@ import {
   detectSubjectsWithLlm,
   LlmAppAction,
   runLlmAutoEdit,
-  runLlmRawAutoDevelop,
 } from './engine/llmEngine';
 import { computeAutoEdit } from './engine/autoEdit';
 import {
@@ -441,7 +440,6 @@ export function App() {
   const [editorLlmTab, setEditorLlmTab] = useState<'chat' | 'models'>('chat');
   const [llmAutoBusy, setLlmAutoBusy] = useState(false);
   const [llmDetectBusy, setLlmDetectBusy] = useState(false);
-  const llmDevelopedIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     saveLlmSettings(llmSettings);
@@ -635,62 +633,7 @@ export function App() {
     showMeteringOverlay,
   ]);
 
-  // Refine RAW autoBase with the chosen LLM when LLM & auto-develop are enabled
-  useEffect(() => {
-    if (appMode !== 'edit' || !activePhoto) return;
-    if (!activePhoto.isRaw || !activePhoto.autoBaseEnabled) return;
-    if (!llmSettings.enabled || !llmSettings.autoDevelopEnabled) return;
 
-    const photoId = activePhoto.id;
-    const source = activePhoto.previewCanvas;
-    if (!source || source.width < 16 || source.height < 16) return;
-
-    const devKey = `${photoId}|${llmSettings.activeSource}|${llmSettings.activeModelId || ''}|${llmSettings.endpointModel || ''}`;
-    if (llmDevelopedIdsRef.current.has(devKey)) return;
-
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      llmDevelopedIdsRef.current.add(devKey);
-      void runLlmRawAutoDevelop(
-        source,
-        activePhoto.autoBase,
-        activePhoto.sceneAnalysis,
-        llmSettings,
-      )
-        .then((res) => {
-          if (cancelled) return;
-          setPhotos((prev) =>
-            prev.map((p) =>
-              p.id === photoId
-                ? {
-                    ...p,
-                    autoBase: res.autoBase,
-                  }
-                : p,
-            ),
-          );
-          pushToast(`${res.providerLabel}: ${res.summary}`, 'info', 2600);
-        })
-        .catch(() => {
-          // Keep baseline RAW autoBase silently if LLM auto-develop fails
-        });
-    }, 240);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [
-    appMode,
-    activePhoto?.id,
-    activePhoto?.isRaw,
-    activePhoto?.autoBaseEnabled,
-    activePhoto?.previewCanvas,
-    activePhoto?.autoBase,
-    activePhoto?.sceneAnalysis,
-    llmSettings,
-    pushToast,
-  ]);
 
   // Build effective preview source (uncropped when actively adjusting crop frame; cropped otherwise)
   const getPreviewSource = useCallback(
@@ -997,7 +940,7 @@ export function App() {
             previewCanvas: decoded.previewCanvas,
             linearPreview: decoded.linearPreview,
             autoBase: decoded.autoBase,
-            autoBaseEnabled: decoded.isRaw,
+            autoBaseEnabled: false,
             autoEdited: false,
             sceneAnalysis: decoded.sceneAnalysis,
             recipe: initialRecipe,
@@ -1117,7 +1060,7 @@ export function App() {
           previewCanvas = decoded.previewCanvas;
           let effectiveBlob = decoded.exportBlob;
           let autoBase = decoded.autoBase;
-          const autoBaseEnabled = job.preset?.autoBaseEnabled ?? false;
+          const autoBaseEnabled = false;
 
           if (decoded.isRaw && decoded.rawSource === 'embedded') {
             try {
@@ -2175,28 +2118,7 @@ export function App() {
     pushToast('Pasted edits.', 'success', 1600);
   }, [activePhoto, copiedRecipe, updateActiveRecipe, pushToast]);
 
-  const handleToggleAutoBase = useCallback(() => {
-    if (!activePhoto) return;
-    const targetId = activePhoto.id;
-    const turningOn = !activePhoto.autoBaseEnabled;
-    if (turningOn && llmSettings.enabled && llmSettings.autoDevelopEnabled) {
-      const prefix = `${targetId}|`;
-      for (const k of Array.from(llmDevelopedIdsRef.current)) {
-        if (k.startsWith(prefix)) llmDevelopedIdsRef.current.delete(k);
-      }
-    }
-    setPhotos((prev) =>
-      prev.map((item) =>
-        item.id === targetId
-          ? {
-              ...item,
-              autoBaseEnabled: !item.autoBaseEnabled,
-              status: !item.autoBaseEnabled ? 'auto-adjusted' : 'queued',
-            }
-          : item,
-      ),
-    );
-  }, [activePhoto, llmSettings.enabled, llmSettings.autoDevelopEnabled]);
+
 
   const handleSelectLut = useCallback(
     (lutId: string | null) => {
@@ -2907,7 +2829,6 @@ export function App() {
             onChangeLutStrength={(v) =>
               updateActiveRecipe((prev) => ({ ...prev, lutStrength: v }), false)
             }
-            onToggleAutoBase={handleToggleAutoBase}
             showMeteringOverlay={showMeteringOverlay}
             onToggleMeteringOverlay={() => setShowMeteringOverlay((v) => !v)}
             onCommit={commitHistorySnapshot}
@@ -3181,6 +3102,22 @@ export function App() {
               </div>
 
               <div className="flex items-center gap-1.5 justify-end shrink-0">
+                {/* Always-reachable Clipping Warning Toggle */}
+                <button
+                  type="button"
+                  onClick={() => setShowClipping((v) => !v)}
+                  aria-label="Toggle clipping warning"
+                  aria-pressed={showClipping}
+                  title="Highlight/shadow clipping warning (red = blown highlights, blue = crushed shadows)"
+                  className={`min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center border transition-colors ${
+                    showClipping
+                      ? 'bg-red-500/20 border-red-400/50 text-red-300'
+                      : 'bg-white/[0.04] border-white/[0.08] text-[#a1a1aa] hover:text-white hover:bg-white/[0.1]'
+                  }`}
+                >
+                  <Triangle className="w-3.5 h-3.5" />
+                </button>
+
                 {/* Assistant / Local LLM Models trigger */}
                 <button
                   type="button"
@@ -3267,6 +3204,20 @@ export function App() {
                     {activePhoto.name} · {activeProfile.name}
                   </span>
                   <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setShowClipping((v) => !v)}
+                      aria-label="Toggle clipping warning"
+                      aria-pressed={showClipping}
+                      title="Highlight/shadow clipping warning"
+                      className={`min-h-[32px] min-w-[32px] rounded-lg border flex items-center justify-center transition-colors ${
+                        showClipping
+                          ? 'bg-red-500/20 border-red-400/50 text-red-300'
+                          : 'border-white/10 bg-[#141416] text-[#d4d4d8] hover:text-white'
+                      }`}
+                    >
+                      <Triangle className="w-3.5 h-3.5" />
+                    </button>
                     <button
                       type="button"
                       onClick={handleOneClickAutoEdit}

@@ -639,14 +639,9 @@ export const LlmModelsSettingsBody: React.FC<LlmModelsBodyProps> = ({
         </h3>
         {[
           {
-            key: 'autoDevelopEnabled' as const,
-            title: 'LLM RAW auto-develop',
-            desc: 'Lets the chosen LLM understand RAW lighting & refine base development.',
-          },
-          {
             key: 'autoEditEnabled' as const,
             title: 'LLM 1-click Auto button',
-            desc: 'Uses the chosen LLM to refine exposure, tone, color, and mood.',
+            desc: 'Ignores blown-out sun/windows/sky, exposes subjects bright & crisp.',
           },
           {
             key: 'pauseDuringCapture' as const,

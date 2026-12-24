@@ -69,7 +69,6 @@ interface PresetsPanelProps {
   onRemoveLut: (id: string) => void;
   onChangeStrength: (v: number) => void;
   onChangeLutStrength: (v: number) => void;
-  onToggleAutoBase: () => void;
   showMeteringOverlay: boolean;
   onToggleMeteringOverlay: () => void;
   onCommit: () => void;
@@ -91,7 +90,6 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
   onRemoveLut,
   onChangeStrength,
   onChangeLutStrength,
-  onToggleAutoBase,
   showMeteringOverlay,
   onToggleMeteringOverlay,
   onCommit,
@@ -390,12 +388,12 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
         onCommit={onCommit}
       />
 
-      {/* Smart Subject & Skin-Tone Exposure */}
-      <div className="pt-2 border-t border-white/[0.06] space-y-1.5">
+      {/* Subject Detection Overlay */}
+      <div className="pt-2 border-t border-white/[0.06] space-y-1">
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0 flex items-center gap-2 text-xs">
             <span className="font-medium text-[#f4f4f5] whitespace-nowrap">
-              {photo.isRaw ? 'RAW auto-develop' : 'Smart exposure'}
+              Subject detection
             </span>
             <span aria-hidden="true" className="text-white/25">·</span>
             <span className="font-mono text-[11px] text-[#a1a1aa] truncate">
@@ -403,42 +401,22 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
               {photo.sceneAnalysis.meterEngine === 'llm' ? ' · LLM' : ''}
             </span>
           </div>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={onToggleMeteringOverlay}
-              aria-pressed={showMeteringOverlay}
-              title="Show LLM subject detection overlay"
-              className={`min-w-[32px] min-h-[32px] rounded-lg border flex items-center justify-center transition-colors ${
-                showMeteringOverlay
-                  ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300'
-                  : 'bg-[#1c1c1f] border-white/10 text-[#a1a1aa] hover:text-white'
-              }`}
-            >
-              <Crosshair className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={photo.autoBaseEnabled}
-              aria-label="Toggle smart exposure base"
-              onClick={onToggleAutoBase}
-              className={`relative w-11 h-6 rounded-full transition-colors shrink-0 ${
-                photo.autoBaseEnabled ? 'bg-[#e85d2a]' : 'bg-white/15'
-              }`}
-            >
-              <span
-                className={`block w-4 h-4 rounded-full bg-white transition-transform duration-150 ${
-                  photo.autoBaseEnabled ? 'translate-x-6' : 'translate-x-1'
-                }`}
-              />
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={onToggleMeteringOverlay}
+            aria-pressed={showMeteringOverlay}
+            title="Show LLM subject detection overlay"
+            className={`min-w-[32px] min-h-[32px] rounded-lg border flex items-center justify-center transition-colors shrink-0 ${
+              showMeteringOverlay
+                ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300'
+                : 'bg-[#1c1c1f] border-white/10 text-[#a1a1aa] hover:text-white'
+            }`}
+          >
+            <Crosshair className="w-3.5 h-3.5" />
+          </button>
         </div>
-        <p className="font-mono text-[11px] text-[#8a8a93] leading-snug tabular-nums">
-          {photo.autoBaseEnabled
-            ? `${photo.autoBase.ev >= 0 ? '+' : ''}${photo.autoBase.ev.toFixed(2)} EV · ${photo.sceneAnalysis.explanation}`
-            : photo.sceneAnalysis.explanation}
+        <p className="font-mono text-[11px] text-[#8a8a93] leading-snug">
+          {photo.sceneAnalysis.explanation}
         </p>
       </div>
     </div>

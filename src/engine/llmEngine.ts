@@ -681,15 +681,15 @@ const BUILTIN_RECIPES: BuiltinRecipe[] = [
   {
     match: /\b(pop|ready to post|social media|instagram|ig ready|clean bright|bright pop|editorial|magazine|vibrant clean|crisp pop)\b/i,
     label: 'Bright Pop',
-    reply: 'Gave it a clean, bright, ready-to-share pop with crisp contrast and lively colors.',
+    reply: 'Gave it a clean, bright, high-detail look with gentle contrast and flattering skin tones.',
     actions: [
       { kind: 'adjust', key: 'exposure', value: 0.25, relative: true },
-      { kind: 'adjust', key: 'contrast', value: 16, relative: true },
-      { kind: 'adjust', key: 'whites', value: 18, relative: true },
-      { kind: 'adjust', key: 'blacks', value: -14, relative: true },
-      { kind: 'adjust', key: 'vibrance', value: 18, relative: true },
-      { kind: 'adjust', key: 'clarity', value: 10, relative: true },
-      { kind: 'adjust', key: 'sharpen', value: 16, relative: true },
+      { kind: 'adjust', key: 'contrast', value: 5, relative: true },
+      { kind: 'adjust', key: 'whites', value: 14, relative: true },
+      { kind: 'adjust', key: 'blacks', value: -5, relative: true },
+      { kind: 'adjust', key: 'vibrance', value: 10, relative: true },
+      { kind: 'adjust', key: 'clarity', value: 4, relative: true },
+      { kind: 'adjust', key: 'sharpen', value: 12, relative: true },
     ],
   },
   {
@@ -1621,149 +1621,6 @@ function extractAnyJsonObject(text: string): Record<string, unknown> | null {
   return null;
 }
 
-export interface LlmRawAutoDevelopResult {
-  autoBase: AutoBase;
-  summary: string;
-  providerLabel: string;
-}
-
-function builtinDevelopFromDigest(base: AutoBase, d: ImageDigest): { autoBase: AutoBase; summary: string } {
-  let ev = base.ev;
-  let warmth = base.warmth;
-  let shadowLift = base.shadowLift;
-  let highlightRecovery = base.highlightRecovery;
-  const reasons: string[] = [];
-
-  if (d.isBacklit) {
-    // Keep shadowLift & highlightRecovery restrained so the RAW doesn't go flat or muddy gray!
-    shadowLift = clampNum(Math.max(shadowLift, 0.2), 0.1, 0.26);
-    highlightRecovery = clampNum(Math.max(highlightRecovery, 0.22), 0.1, 0.3);
-    ev = clampNum(ev + 0.24, -1.0, 1.85);
-    reasons.push('backlit lifted cleanly');
-  } else if (d.isNightScene) {
-    shadowLift = clampNum(Math.min(shadowLift, 0.14), 0.02, 0.18);
-    highlightRecovery = clampNum(Math.max(highlightRecovery, 0.2), 0.08, 0.28);
-    ev = clampNum(Math.min(ev + 0.12, 0.95), -0.35, 1.0);
-    reasons.push('night contrast preserved');
-  } else if (d.isGoldenWarm) {
-    warmth = clampNum(warmth + 6, -24, 24);
-    highlightRecovery = clampNum(Math.min(highlightRecovery, 0.22), 0.06, 0.26);
-    ev = clampNum(ev + 0.1, -1.0, 1.6);
-    reasons.push('golden pop preserved');
-  } else if (d.isHazy) {
-    shadowLift = Math.max(0.0, shadowLift * 0.35);
-    highlightRecovery = Math.max(0.04, highlightRecovery * 0.5);
-    ev = clampNum(ev + 0.05, -1.0, 1.6);
-    reasons.push('haze depth restored');
-  } else {
-    // Gentle bright development with natural dynamic contrast (avoid dull HDR compression)
-    shadowLift = clampNum(Math.min(shadowLift, 0.14), 0, 0.18);
-    highlightRecovery = clampNum(Math.min(highlightRecovery, 0.2), 0, 0.24);
-    ev = clampNum(ev + 0.14, -1.0, 1.7);
-    reasons.push('bright punchy base');
-  }
-
-  if (d.clippedHighlightsPct > 3.5) {
-    highlightRecovery = clampNum(Math.max(highlightRecovery, 0.28), 0.12, 0.34);
-    ev = Math.min(ev, 1.0);
-    reasons.push('clipped highlights saved');
-  }
-  if (d.crushedShadowsPct > 16 && !d.isNightScene) {
-    shadowLift = clampNum(Math.max(shadowLift, 0.2), 0.1, 0.26);
-    reasons.push('deep shadows opened');
-  }
-
-  const label = reasons.length > 0 ? reasons.slice(0, 2).join(', ') : d.sceneLabel.toLowerCase();
-  return {
-    autoBase: {
-      ev: Number(clampNum(ev, -1.2, 1.9).toFixed(2)),
-      wbGain: base.wbGain,
-      warmth: Number(clampNum(warmth, -30, 30).toFixed(1)),
-      shadowLift: Number(clampNum(shadowLift, 0, 0.32).toFixed(2)),
-      highlightRecovery: Number(clampNum(highlightRecovery, 0, 0.36).toFixed(2)),
-    },
-    summary: `RAW auto-developed (${label})`,
-  };
-}
-
-/**
- * Powers RAW auto-develop (`autoBase`) with the chosen LLM.
- * - Local runtime endpoint: sends a compact 384px JPEG + photometric/spatial digest (retries text-only if non-vision).
- * - Built-in / stored raw files: runs the enhanced scene-aware photometric reasoner instantly offline.
- */
-export async function runLlmRawAutoDevelop(
-  canvas: HTMLCanvasElement,
-  base: AutoBase,
-  scene: SceneAnalysis,
-  settings: LlmSettings,
-): Promise<LlmRawAutoDevelopResult> {
-  const digest = analyzeImageDigest(canvas, scene);
-  const builtin = builtinDevelopFromDigest(base, digest);
-
-  if (settings.activeSource === 'endpoint' && settings.endpointUrl.trim()) {
-    const systemPrompt = [
-      'You are an expert RAW photo developer inside FilmSim Pocket.',
-      'Understand the scene, lighting direction, subject, and mood, then output a BRIGHT, CLEAN, PUNCHY RAW base development ready for immediate use.',
-      'CRITICAL: Do NOT over-lift shadowLift or over-crush highlightRecovery — heavy HDR compression makes the photo dull, gray, and low-contrast! Keep shadowLift modest (0.0..0.24) and highlightRecovery gentle (0.0..0.30) unless truly blown out.',
-      'Return ONLY valid JSON:',
-      '{"ev":number(-1.2..1.9),"warmth":number(-30..30),"shadowLift":number(0..0.32),"highlightRecovery":number(0..0.36),"summary":"short plain sentence explaining what you see and did"}',
-    ].join('\n');
-    const userPrompt = `Baseline autoBase: ${JSON.stringify(builtin.autoBase)}\nImage telemetry: ${JSON.stringify(digest)}`;
-    try {
-      const b64 = encodeCompactJpegBase64(canvas, 384);
-      const { parsed, usedVision } = await callEndpointVisionJson(
-        systemPrompt,
-        userPrompt,
-        settings,
-        b64,
-      );
-      const nextBase: AutoBase = {
-        ev:
-          typeof parsed.ev === 'number' && Number.isFinite(parsed.ev)
-            ? Number(clampNum(parsed.ev, -1.4, 1.9).toFixed(2))
-            : builtin.autoBase.ev,
-        wbGain: base.wbGain,
-        warmth:
-          typeof parsed.warmth === 'number' && Number.isFinite(parsed.warmth)
-            ? Number(clampNum(parsed.warmth, -30, 30).toFixed(1))
-            : builtin.autoBase.warmth,
-        shadowLift:
-          typeof parsed.shadowLift === 'number' && Number.isFinite(parsed.shadowLift)
-            ? Number(clampNum(parsed.shadowLift, 0, 0.32).toFixed(2))
-            : builtin.autoBase.shadowLift,
-        highlightRecovery:
-          typeof parsed.highlightRecovery === 'number' && Number.isFinite(parsed.highlightRecovery)
-            ? Number(clampNum(parsed.highlightRecovery, 0, 0.36).toFixed(2))
-            : builtin.autoBase.highlightRecovery,
-      };
-      const sum =
-        typeof parsed.summary === 'string' && parsed.summary.trim()
-          ? parsed.summary.trim()
-          : builtin.summary;
-      return {
-        autoBase: nextBase,
-        summary: sum,
-        providerLabel: `${settings.endpointModel || 'Local Runtime'}${usedVision ? ' (vision)' : ''}`,
-      };
-    } catch {
-      return {
-        autoBase: builtin.autoBase,
-        summary: builtin.summary,
-        providerLabel: 'Built-in fallback',
-      };
-    }
-  }
-
-  return {
-    autoBase: builtin.autoBase,
-    summary: builtin.summary,
-    providerLabel:
-      settings.activeSource === 'builtin'
-        ? 'Built-in Scene AI'
-        : 'Built-in Scene AI (offline)',
-  };
-}
-
 export interface LlmAutoEditResult {
   patch: Partial<Adjustments>;
   profileId?: FilmProfileId;
@@ -1785,8 +1642,9 @@ const VALID_PROFILE_IDS = new Set<FilmProfileId>([
 
 /**
  * Powers the 1-Click Auto button with the chosen LLM.
- * Starts from skin-safe photometric `computeAutoEdit` baseline and refines every slider
- * using image understanding (vision on capable local endpoints, spatial/scene digest otherwise).
+ * Explicitly identifies overblown, beyond-saving areas (blown sun, overblown windows,
+ * dead-white background/sky) and IGNORES them rather than crushing highlights into muddy gray,
+ * exposing strictly for skins/subjects so the final photo looks bright, crisp, and punchy.
  */
 export async function runLlmAutoEdit(
   canvas: HTMLCanvasElement,
@@ -1797,70 +1655,77 @@ export async function runLlmAutoEdit(
 ): Promise<LlmAutoEditResult> {
   const baseEdit = computeAutoEdit(canvas, autoBase, autoBaseEnabled, scene);
   const digest = analyzeImageDigest(canvas, scene);
+  const hasBlownBeyondSaving =
+    digest.clippedHighlightsPct >= 1.5 || (scene.lightSources?.length ?? 0) > 0;
 
-  // Enhanced Built-in bright-pop refinement over baseline computeAutoEdit (rich contrast, never dull!)
+  // Smart offline baseline over computeAutoEdit: ignore lost highlights, minimal contrast,
+  // high shadow/midtone detail, clean bright flattering skin tones!
   const smartPatch: Partial<Adjustments> = { ...baseEdit.patch };
   const notes: string[] = [];
 
-  if (digest.isBacklit) {
-    smartPatch.shadows = clampNum(Math.max(smartPatch.shadows ?? 0, 24), 10, 38);
-    smartPatch.highlights = clampNum(Math.min(smartPatch.highlights ?? 0, -24), -36, -12);
-    smartPatch.exposure = Number(clampNum((smartPatch.exposure ?? 0) + 0.16, -1.0, 1.5).toFixed(2));
-    smartPatch.contrast = Math.max(smartPatch.contrast ?? 0, 16);
-    smartPatch.blacks = Math.min(smartPatch.blacks ?? 0, -14);
-    notes.push('backlit bright pop');
+  if (hasBlownBeyondSaving) {
+    smartPatch.highlights = Math.max(smartPatch.highlights ?? -32, -46);
+    smartPatch.whites = Math.max(smartPatch.whites ?? 4, 4);
+    smartPatch.shadows = clampNum(Math.max(smartPatch.shadows ?? 0, 20), 10, 34);
+    smartPatch.contrast = clampNum(smartPatch.contrast ?? 2, 0, 6);
+    smartPatch.blacks = clampNum(smartPatch.blacks ?? -4, -8, 0);
+    notes.push('strong highlight recovery');
+  } else if (digest.isBacklit) {
+    smartPatch.shadows = clampNum(Math.max(smartPatch.shadows ?? 0, 24), 10, 36);
+    smartPatch.highlights = Math.max(smartPatch.highlights ?? -40, -56);
+    smartPatch.exposure = Number(clampNum((smartPatch.exposure ?? 0) + 0.16, -0.9, 1.6).toFixed(2));
+    smartPatch.contrast = clampNum(smartPatch.contrast ?? 2, 0, 6);
+    smartPatch.blacks = clampNum(smartPatch.blacks ?? -4, -8, 0);
+    notes.push('clean bright backlit skin');
   } else if (digest.isGoldenWarm) {
-    smartPatch.warmth = clampNum((smartPatch.warmth ?? 0) + 8, -45, 45);
-    smartPatch.highlights = Math.max(smartPatch.highlights ?? 0, -20);
-    smartPatch.contrast = Math.max(smartPatch.contrast ?? 0, 14);
-    smartPatch.vibrance = Math.max(smartPatch.vibrance ?? 0, 18);
-    notes.push('golden pop');
+    smartPatch.warmth = clampNum((smartPatch.warmth ?? 0) + 4, -28, 28);
+    smartPatch.contrast = clampNum(smartPatch.contrast ?? 2, 0, 6);
+    smartPatch.vibrance = clampNum(smartPatch.vibrance ?? 8, 4, 14);
+    notes.push('warm clean glow');
   } else if (digest.isHazy) {
-    smartPatch.dehaze = Math.max(smartPatch.dehaze ?? 0, 20);
-    smartPatch.contrast = Math.max(smartPatch.contrast ?? 0, 18);
-    smartPatch.blacks = Math.min(smartPatch.blacks ?? 0, -18);
-    smartPatch.vibrance = Math.max(smartPatch.vibrance ?? 0, 18);
-    notes.push('haze cleared & punchy');
+    smartPatch.dehaze = clampNum(Math.max(smartPatch.dehaze ?? 0, 10), 4, 16);
+    smartPatch.contrast = clampNum(smartPatch.contrast ?? 6, 4, 10);
+    smartPatch.blacks = clampNum(smartPatch.blacks ?? -6, -10, -2);
+    smartPatch.vibrance = clampNum(smartPatch.vibrance ?? 10, 6, 16);
+    notes.push('haze cleared gently');
   } else if (digest.isNightScene) {
-    smartPatch.highlights = Math.max(smartPatch.highlights ?? 0, -24);
-    smartPatch.contrast = Math.max(smartPatch.contrast ?? 0, 12);
-    smartPatch.blacks = Math.min(smartPatch.blacks ?? 0, -10);
+    smartPatch.highlights = Math.max(smartPatch.highlights ?? -34, -50);
+    smartPatch.contrast = clampNum(smartPatch.contrast ?? 4, 0, 8);
+    smartPatch.blacks = clampNum(smartPatch.blacks ?? -4, -8, 0);
     smartPatch.noiseReduction = Math.max(smartPatch.noiseReduction ?? 0, 18);
-    notes.push('crisp night contrast');
+    notes.push('clean night detail');
   } else {
-    smartPatch.contrast = Math.max(smartPatch.contrast ?? 0, 14);
-    smartPatch.whites = Math.max(smartPatch.whites ?? 0, 14);
-    smartPatch.blacks = Math.min(smartPatch.blacks ?? 0, -12);
-    smartPatch.vibrance = Math.max(smartPatch.vibrance ?? 0, 16);
-    smartPatch.clarity = Math.max(smartPatch.clarity ?? 0, 10);
-    notes.push('bright & crisp contrast');
-  }
-
-  if (digest.clippedHighlightsPct > 3.5) {
-    smartPatch.highlights = Math.min(smartPatch.highlights ?? 0, -32);
-    smartPatch.whites = Math.min(smartPatch.whites ?? 0, -6);
-    notes.push('highlights controlled');
+    smartPatch.contrast = clampNum(smartPatch.contrast ?? 3, 0, 6);
+    smartPatch.whites = clampNum(Math.max(smartPatch.whites ?? 8, 8), 4, 20);
+    smartPatch.blacks = clampNum(smartPatch.blacks ?? -4, -8, 0);
+    smartPatch.vibrance = clampNum(smartPatch.vibrance ?? 8, 4, 14);
+    smartPatch.clarity = clampNum(smartPatch.clarity ?? 2, 0, 6);
+    notes.push('high detail & clean bright skin');
   }
 
   const builtinSummary =
     notes.length > 0
-      ? `Bright Pop Auto: ${notes.slice(0, 3).join(', ')}`
+      ? `Auto: ${notes.slice(0, 3).join(', ')}`
       : baseEdit.summary;
 
   if (settings.activeSource === 'endpoint' && settings.endpointUrl.trim()) {
     const systemPrompt = [
-      'You are an expert colorist inside FilmSim Pocket performing 1-click Auto Balance.',
-      'GOAL: Make the photo look BRIGHT, CRISP, LIVELY, AND READY TO SHARE with strong natural contrast and color pop.',
-      'CRITICAL ANTI-DULL RULES:',
-      '- NEVER flatten the photo by crushing highlights to -60 and lifting shadows to +60 together!',
-      '- Keep contrast positive (+10..+24), anchor blacks slightly negative (-8..-24), brighten whites cleanly (+8..+28 unless heavily clipped), and add lively vibrance (+12..+26) and mild clarity (+6..+18).',
-      '- Use only gentle highlight recovery (-10..-36) and balanced shadow lift (+8..+36) so the photo keeps punch and depth.',
+      'You are an expert portrait & colorist assistant inside FilmSim Pocket performing 1-click Auto Edit.',
+      'GOAL: Clean, bright, flattering skin tones with HIGH DETAIL and MINIMAL contrast.',
+      'STEP 1 — Inspect the image:',
+      '- Identify main subject(s) and human skin tones.',
+      '- Identify OVERBLOWN / BEYOND-SAVING areas (blown sun, bright windows, clipped white sky/background).',
+      'STEP 2 — Skin-first, low-contrast, high-detail balance:',
+      '- Apply strong highlight recovery (-28..-55) to pull back bright sky, window-edge, and skin highlight detail cleanly, while avoiding extreme -85/-100 muddy flattening on dead-white sun cores!',
+      '- Use MINIMAL contrast (-4..+8) — aggressive contrast makes skin look harsh, patchy, and orange/red!',
+      '- Keep blacks soft (-10..+6) and clarity gentle (0..+6) to retain full hair/shadow/fabric detail and smooth natural skin.',
+      '- Mind skin color carefully: keep warmth/tint neutral-to-clean (avoid sickly green, magenta, or heavy orange cast), keep vibrance modest (+4..+14), and saturation near 0 (-6..+4) so skin looks clean, bright, and true-to-life.',
       'Return ONLY valid JSON with any subset of:',
-      '{"exposure":(-1.5..1.8),"contrast":(0..35),"highlights":(-45..40),"shadows":(-25..50),"whites":(-15..45),"blacks":(-40..10),"warmth":(-45..45),"tint":(-40..40),"vibrance":(-10..42),"saturation":(-15..22),"clarity":(0..32),"dehaze":(0..35),"sharpen":(8..40),"noiseReduction":(0..45),"profileId":"natural"|"classic-chrome"|"velvia-50"|"portra-400"|"gold-200"|"cinestill-800t"|"acros-100"|"trix-400"|"nostalgic-neg"(optional),"summary":"short plain sentence describing what you saw and adjusted"}',
+      '{"exposure":(-1.0..1.7),"contrast":(-6..12),"highlights":(-68..24),"shadows":(-10..42),"whites":(0..30),"blacks":(-14..12),"warmth":(-30..30),"tint":(-28..28),"vibrance":(0..20),"saturation":(-10..8),"clarity":(-4..12),"dehaze":(0..18),"sharpen":(6..24),"noiseReduction":(0..40),"blownElements":["sun"|"window"|"background"|"sky"](optional),"profileId":"natural"|"classic-chrome"|"velvia-50"|"portra-400"|"gold-200"|"cinestill-800t"|"acros-100"|"trix-400"|"nostalgic-neg"(optional),"summary":"short plain sentence explaining what you exposed for"}',
     ].join('\n');
-    const userPrompt = `Baseline adjustments: ${JSON.stringify(smartPatch)}\nImage telemetry: ${JSON.stringify(digest)}`;
+    const userPrompt = `Baseline gentle skin-safe adjustments: ${JSON.stringify(smartPatch)}\nDetected scene subjects: ${JSON.stringify(scene.subjects?.map((s) => s.label) ?? [])}\nImage telemetry: ${JSON.stringify({ ...digest, hasBlownBeyondSaving })}`;
     try {
-      const b64 = encodeCompactJpegBase64(canvas, 384);
+      const b64 = encodeCompactJpegBase64(canvas, 512);
       const { parsed, usedVision } = await callEndpointVisionJson(
         systemPrompt,
         userPrompt,
@@ -1881,20 +1746,20 @@ export async function runLlmAutoEdit(
             : Math.round(clampNum(val, min, max));
         }
       };
-      applyNum('exposure', -1.5, 1.8, true);
-      applyNum('contrast', 0, 35);
-      applyNum('highlights', -45, 40);
-      applyNum('shadows', -25, 50);
-      applyNum('whites', -15, 45);
-      applyNum('blacks', -40, 10);
-      applyNum('warmth', -45, 45);
-      applyNum('tint', -40, 40);
-      applyNum('vibrance', -10, 42);
-      applyNum('saturation', -15, 22);
-      applyNum('clarity', 0, 32);
-      applyNum('dehaze', 0, 35);
-      applyNum('sharpen', 8, 40);
-      applyNum('noiseReduction', 0, 45);
+      applyNum('exposure', -1.0, 1.7, true);
+      applyNum('contrast', -6, 12);
+      applyNum('highlights', hasBlownBeyondSaving ? -54 : -68, 24);
+      applyNum('shadows', -10, 42);
+      applyNum('whites', hasBlownBeyondSaving ? 2 : 0, 30);
+      applyNum('blacks', -14, 12);
+      applyNum('warmth', -30, 30);
+      applyNum('tint', -28, 28);
+      applyNum('vibrance', 0, 20);
+      applyNum('saturation', -10, 8);
+      applyNum('clarity', -4, 12);
+      applyNum('dehaze', 0, 18);
+      applyNum('sharpen', 6, 24);
+      applyNum('noiseReduction', 0, 40);
 
       const maybeProfile =
         typeof parsed.profileId === 'string' && VALID_PROFILE_IDS.has(parsed.profileId as FilmProfileId)
