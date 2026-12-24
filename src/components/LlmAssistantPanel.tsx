@@ -455,7 +455,7 @@ export const LlmModelsSettingsBody: React.FC<LlmModelsBodyProps> = ({
             </div>
             <p className="text-[10px] text-[#8a8a93] mt-0.5 truncate">
               {runtimeState.status === 'ready'
-                ? `Embedded llama.cpp (${runtimeState.backend === 'webgpu' ? 'WebGPU' : 'WASM'}) · 100% offline`
+                ? `Embedded llama.cpp (${runtimeState.backend === 'webgpu' ? 'WebGPU' : 'CPU WASM'}) · 100% offline`
                 : runtimeState.status === 'error' && runtimeState.error
                   ? runtimeState.error
                   : 'Runs GGUF models directly inside this device'}
@@ -1074,13 +1074,13 @@ export const LlmAssistantDrawer: React.FC<LlmAssistantDrawerProps> = ({
                   className={`flex flex-col ${m.role === 'user' ? 'items-end' : 'items-start'}`}
                 >
                   <div
-                    className={`max-w-[88%] rounded-2xl px-3 py-2 text-xs leading-relaxed ${
+                    className={`max-w-[88%] min-w-0 overflow-hidden rounded-2xl px-3 py-2 text-xs leading-relaxed ${
                       m.role === 'user'
                         ? 'bg-[#e85d2a] text-white'
                         : 'bg-white/[0.06] border border-white/[0.08] text-[#e4e4e7]'
                     }`}
                   >
-                    <p>{m.text}</p>
+                    <p className="whitespace-pre-wrap break-words [overflow-wrap:anywhere]">{m.text}</p>
                     {m.actionLabels && m.actionLabels.length > 0 && (
                       <div className="flex flex-wrap gap-1 mt-1.5">
                         {m.actionLabels.map((lbl, i) => (
@@ -1094,7 +1094,7 @@ export const LlmAssistantDrawer: React.FC<LlmAssistantDrawerProps> = ({
                       </div>
                     )}
                     {m.note && (
-                      <p className="text-[10px] text-amber-200/85 mt-1 leading-snug">{m.note}</p>
+                      <p className="text-[10px] text-amber-200/85 mt-1 leading-snug break-words [overflow-wrap:anywhere]">{m.note}</p>
                     )}
                     {m.role === 'assistant' && m.providerLabel && (
                       <div className="font-mono text-[9px] text-[#8a8a93] mt-1">

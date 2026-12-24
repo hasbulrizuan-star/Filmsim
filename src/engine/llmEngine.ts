@@ -480,6 +480,11 @@ export async function downloadPublicModel(
   }
 
   const blob = new Blob(chunks, { type: 'application/octet-stream' });
+  if (contentLength > 0 && blob.size < contentLength) {
+    throw new Error(
+      `Incomplete download (${formatBytes(blob.size)} of ${formatBytes(contentLength)}). Please try again.`,
+    );
+  }
   const cacheKey = `https://filmsim.local/models/${encodeURIComponent(item.filename)}-${Date.now()}`;
   const cache = await window.caches.open(CACHE_NAME);
   await cache.put(
@@ -1235,6 +1240,35 @@ function buildSystemPrompt(context: LlmContextSnapshot): string {
   ].join('\n');
 }
 
+function buildCompactSystemPrompt(context: LlmContextSnapshot): string {
+  return [
+    'You control FilmSim Pocket camera & photo editor.',
+    'Reply ONLY with JSON: {"reply":"short reply","actions":[...]}',
+    'Actions: {"kind":"set_ev","value":-2..2,"relative":bool}, {"kind":"set_aspect","value":"full"|"4:3"|"3:2"|"16:9"|"1:1"}, {"kind":"set_format","value":"jpg"|"raw"|"raw+jpg"}, {"kind":"set_profile","value":"natural"|"classic-chrome"|"velvia-50"|"portra-400"|"gold-200"|"cinestill-800t"|"acros-100"|"trix-400"|"nostalgic-neg"}, {"kind":"adjust","key":"exposure"|"contrast"|"highlights"|"shadows"|"whites"|"blacks"|"warmth"|"tint"|"vibrance"|"saturation"|"clarity"|"dehaze"|"grain"|"bokeh"|"sharpen"|"noiseReduction","value":number,"relative":bool}, {"kind":"auto_balance"}, {"kind":"reset_edits"}.',
+    `Screen: ${context.mode}, profile: ${context.profileId}, ev: ${context.evComp ?? 0}.`,
+  ].join('\n');
+}
+
+function isCorruptedModelOutput(text: string): boolean {
+  if (!text) return false;
+  if (text.includes('\uFFFD')) return true;
+  // Detect binary/control garbage excluding normal whitespace
+  let ctrlCount = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 32 && c !== 9 && c !== 10 && c !== 13) ctrlCount++;
+  }
+  if (ctrlCount > 0) return true;
+  // Detect long mashed non-space token soup (ignore URLs)
+  const tokens = text.split(/\s+/);
+  for (const tok of tokens) {
+    if (tok.startsWith('http://') || tok.startsWith('https://')) continue;
+    const cleaned = tok.replace(/["'.,;:!?()[\]{}<>]/g, '');
+    if (cleaned.length >= 38) return true;
+  }
+  return false;
+}
+
 function tryExtractJson(text: string): { reply?: string; actions?: LlmAppAction[] } | null {
   const trimmed = text.trim();
   const candidates = [trimmed];
@@ -1384,24 +1418,40 @@ export async function runLlmCommand(
   // Run directly on the embedded in-app llama.cpp WebAssembly runtime when started
   if (usingStoredFile && selectedStoredModel && isLocalRuntimeReady(selectedStoredModel.id)) {
     try {
-      const system = buildSystemPrompt(context);
+      const isTinyModel =
+        /135m|smollm2-135|tiny/i.test(`${selectedStoredModel.id} ${selectedStoredModel.name}`);
+      const system = isTinyModel
+        ? buildCompactSystemPrompt(context)
+        : buildSystemPrompt(context);
       const raw = await runLocalLlmChat(
         [
           { role: 'system', content: system },
           { role: 'user', content: prompt },
         ],
-        { temperature: 0.2, maxTokens: 256 },
+        { temperature: 0.2, maxTokens: isTinyModel ? 160 : 256 },
       );
       const parsed = tryExtractJson(raw);
       const rtState = getLocalRuntimeState();
-      const backendTag = rtState.backend === 'webgpu' ? 'WebGPU' : 'WASM';
-      if (parsed) {
+      const backendTag = rtState.backend === 'webgpu' ? 'WebGPU' : 'CPU WASM';
+      if (parsed && !isCorruptedModelOutput(parsed.reply || '')) {
         return {
-          reply: parsed.reply || raw || 'Done.',
+          reply: parsed.reply || 'Done.',
           actions: parsed.actions || [],
           actionLabels: (parsed.actions || []).map(describeAction),
           providerLabel: `${selectedStoredModel.name} · On-device ${backendTag}`,
           latencyMs: Math.round(performance.now() - t0),
+        };
+      }
+      // Guard against garbled tokens from buggy WebGPU drivers or corrupted model files
+      if (isCorruptedModelOutput(raw)) {
+        const safeFallback = parseBuiltinCommand(prompt, context);
+        return {
+          reply: safeFallback.reply,
+          actions: safeFallback.actions,
+          actionLabels: safeFallback.actions.map(describeAction),
+          providerLabel: 'Built-in fallback',
+          latencyMs: Math.round(performance.now() - t0),
+          note: 'On-device model produced unreadable output — handled safely by Built-in engine. Try restarting in CPU mode or using Qwen2.5 0.5B Instruct.',
         };
       }
       // Small local models occasionally reply in plain text; still surface reply + safe action parsing

@@ -113,6 +113,10 @@ export async function startLocalLlmRuntime(
     typeof SharedArrayBuffer !== 'undefined';
   const hasWebGpu = typeof navigator !== 'undefined' && 'gpu' in navigator;
 
+  // Android WebView WebGPU compute shaders frequently corrupt quantized logits silently
+  // (producing random token soup / U+FFFD replacement characters). Default mobile to CPU WASM.
+  const tryWebGpu = !isMobile && hasWebGpu;
+
   const threads = canMultiThread
     ? Math.min(4, Math.max(1, (navigator.hardwareConcurrency || 4) - 1))
     : 1;
@@ -127,15 +131,17 @@ export async function startLocalLlmRuntime(
     let instance: Wllama | null = null;
     let activeBackend: 'webgpu' | 'wasm' = 'wasm';
 
-    // Try WebGPU offload first when supported; fall back cleanly to CPU WASM if unavailable
-    if (hasWebGpu) {
+    // Try WebGPU offload on desktop only; keep mobile on reliable CPU WASM
+    if (tryWebGpu) {
       try {
         instance = createInstance();
         await instance.loadModel([blob], {
-          n_ctx: isMobile ? 1024 : 2048,
-          n_batch: isMobile ? 128 : 256,
+          n_ctx: 2048,
+          n_batch: 256,
           n_threads: threads,
           n_gpu_layers: 99,
+          token_embd_on_gpu: false,
+          flash_attn: false,
         });
         activeBackend = 'webgpu';
       } catch {
@@ -160,6 +166,7 @@ export async function startLocalLlmRuntime(
         n_batch: isMobile ? 128 : 256,
         n_threads: threads,
         n_gpu_layers: 0,
+        flash_attn: false,
       });
       activeBackend = 'wasm';
     }
@@ -205,6 +212,10 @@ export async function runLocalLlmChat(
   const resp = await wllamaInstance.createChatCompletion({
     messages,
     temperature: options?.temperature ?? 0.2,
+    top_k: 40,
+    top_p: 0.9,
+    penalty_repeat: 1.1,
+    penalty_last_n: 64,
     max_tokens: options?.maxTokens ?? 256,
     abortSignal: options?.signal,
   });
