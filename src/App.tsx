@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   Aperture,
   Camera,
+  Cpu,
   Crop as CropIcon,
   Download,
   Droplets,
@@ -45,8 +46,10 @@ import {
 } from './components/LightroomPanels';
 import { MaskingPanel } from './components/MaskingPanel';
 import { BrushToolSettings, MaskOverlay } from './components/MaskOverlay';
+import { LlmAssistantDrawer } from './components/LlmAssistantPanel';
 import { MeteringOverlay } from './components/MeteringOverlay';
 import { ToastStack } from './components/ToastStack';
+import { LlmAppAction } from './engine/llmEngine';
 import { computeAutoEdit } from './engine/autoEdit';
 import {
   buildCroppedCanvas,
@@ -95,10 +98,13 @@ import { PROFILE_MAP } from './engine/profiles';
 import { analyzeSceneWithAi } from './engine/sceneMeter';
 import {
   CameraCaptureMode,
+  LlmSettings,
   loadAppSettings,
   loadCameraSettings,
+  loadLlmSettings,
   saveAppSettings,
   saveCameraSettings,
+  saveLlmSettings,
 } from './engine/settings';
 import {
   ACCEPTED_FILE_TYPES,
@@ -424,6 +430,13 @@ export function App() {
   const [showMeteringOverlay, setShowMeteringOverlay] = useState(false);
   const [showHistogram, setShowHistogram] = useState(initialAppSettings.showHistogram);
   const [showClipping, setShowClipping] = useState(initialAppSettings.showClipping);
+  const [llmSettings, setLlmSettings] = useState<LlmSettings>(() => loadLlmSettings());
+  const [editorLlmOpen, setEditorLlmOpen] = useState(false);
+  const [editorLlmTab, setEditorLlmTab] = useState<'chat' | 'models'>('chat');
+
+  useEffect(() => {
+    saveLlmSettings(llmSettings);
+  }, [llmSettings]);
 
   useEffect(() => {
     saveAppSettings({
@@ -2118,6 +2131,70 @@ export function App() {
     pushToast('Reset all edits.', 'info', 1600);
   }, [updateActiveRecipe, pushToast]);
 
+  const handleEditorLlmActions = useCallback(
+    (actions: LlmAppAction[]) => {
+      if (!activePhoto || actions.length === 0) return;
+      let shouldAutoBalance = false;
+      let shouldReset = false;
+      let shouldOpenCamera = false;
+      const clampVal = (key: string, v: number): number => {
+        if (key === 'exposure') return Math.max(-4, Math.min(4, Number(v.toFixed(2))));
+        if (key === 'contrast') return Math.max(-50, Math.min(50, Math.round(v)));
+        if (
+          key === 'strength' ||
+          key === 'grain' ||
+          key === 'halation' ||
+          key === 'bloom' ||
+          key === 'bokeh' ||
+          key === 'vignette' ||
+          key === 'sharpen' ||
+          key === 'noiseReduction' ||
+          key === 'colorNoiseReduction'
+        ) {
+          return Math.max(0, Math.min(100, Math.round(v)));
+        }
+        return Math.max(-100, Math.min(100, Math.round(v)));
+      };
+
+      const hasRecipeChanges = actions.some(
+        (a) => a.kind === 'set_profile' || a.kind === 'adjust' || a.kind === 'set_bw',
+      );
+      if (hasRecipeChanges) {
+        updateActiveRecipe((prev) => {
+          let nextProfile = prev.profileId;
+          const nextAdj = { ...prev.adjustments };
+          for (const a of actions) {
+            if (a.kind === 'set_profile') {
+              nextProfile = a.value;
+              const prof = PROFILE_MAP[a.value];
+              if (prof) nextAdj.isBlackAndWhite = prof.isMono;
+            } else if (a.kind === 'set_bw') {
+              nextAdj.isBlackAndWhite = a.value;
+            } else if (a.kind === 'adjust') {
+              const cur = nextAdj[a.key] as number;
+              const target = a.relative ? cur + a.value : a.value;
+              nextAdj[a.key] = clampVal(a.key, target);
+            }
+          }
+          return { ...prev, profileId: nextProfile, adjustments: nextAdj };
+        }, true);
+      }
+
+      for (const a of actions) {
+        if (a.kind === 'auto_balance') shouldAutoBalance = true;
+        else if (a.kind === 'reset_edits') shouldReset = true;
+        else if (a.kind === 'open_camera') shouldOpenCamera = true;
+      }
+      if (shouldAutoBalance) handleOneClickAutoEdit();
+      if (shouldReset) handleReset();
+      if (shouldOpenCamera) {
+        setEditorLlmOpen(false);
+        setAppMode('camera');
+      }
+    },
+    [activePhoto, updateActiveRecipe, handleOneClickAutoEdit, handleReset],
+  );
+
   const handleApplyToAll = useCallback(() => {
     if (!activePhoto || photos.length <= 1) return;
     const sourceRecipe = cloneRecipe(activePhoto.recipe);
@@ -2917,6 +2994,8 @@ export function App() {
             if (photos.length > 0) setAppMode('edit');
           }}
           onLoadSamples={handleLoadSamples}
+          llmSettings={llmSettings}
+          onChangeLlmSettings={setLlmSettings}
           onToast={pushToast}
         />
       )}
@@ -2978,6 +3057,24 @@ export function App() {
               </div>
 
               <div className="flex items-center gap-1.5 justify-end shrink-0">
+                {/* Assistant / Local LLM Models trigger */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditorLlmTab(llmSettings.enabled ? 'chat' : 'models');
+                    setEditorLlmOpen(true);
+                  }}
+                  aria-label="Assistant and LLM models"
+                  title={llmSettings.enabled ? 'Open AI Assistant' : 'LLM Models (off by default)'}
+                  className={`min-w-[36px] min-h-[36px] rounded-xl flex items-center justify-center border transition-colors ${
+                    llmSettings.enabled
+                      ? 'bg-[#f6b73c]/15 border-[#f6b73c]/40 text-[#f6b73c]'
+                      : 'bg-white/[0.04] border-white/[0.08] text-[#a1a1aa] hover:text-white hover:bg-white/[0.1]'
+                  }`}
+                >
+                  <Cpu className="w-4 h-4" />
+                </button>
+
                 {/* 1-Click Auto Balance */}
                 <button
                   type="button"
@@ -3556,6 +3653,25 @@ export function App() {
       <ActivityOverlay progress={activity} />
 
       <ExportModal progress={exportProgress} onCancel={() => { cancelBatchRef.current = true; }} />
+
+      {appMode === 'edit' && activePhoto && (
+        <LlmAssistantDrawer
+          open={editorLlmOpen}
+          initialTab={editorLlmTab}
+          settings={llmSettings}
+          onChangeSettings={setLlmSettings}
+          context={{
+            mode: 'editor',
+            profileId: activePhoto.recipe.profileId,
+            adjustments: activePhoto.recipe.adjustments,
+          }}
+          onExecuteActions={handleEditorLlmActions}
+          canUndoLast={canUndo}
+          onUndoLast={handleUndo}
+          onClose={() => setEditorLlmOpen(false)}
+          onToast={pushToast}
+        />
+      )}
 
       {appMode !== 'camera' && <ToastStack toasts={toasts} onDismiss={dismissToast} />}
     </div>

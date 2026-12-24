@@ -355,19 +355,19 @@ input[type="range"].darkroom-slider:active::-moz-range-thumb {
 @keyframes vf-hud-pop {
   0% {
     opacity: 0;
-    transform: translate3d(-50%, -6px, 0) scale(0.94);
+    transform: translate3d(0, -6px, 0) scale(0.94);
   }
   14% {
     opacity: 1;
-    transform: translate3d(-50%, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0) scale(1);
   }
   78% {
     opacity: 1;
-    transform: translate3d(-50%, 0, 0) scale(1);
+    transform: translate3d(0, 0, 0) scale(1);
   }
   100% {
     opacity: 0;
-    transform: translate3d(-50%, -4px, 0) scale(0.97);
+    transform: translate3d(0, -4px, 0) scale(0.97);
   }
 }
 
