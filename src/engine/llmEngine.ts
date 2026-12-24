@@ -669,13 +669,54 @@ const BUILTIN_RECIPES: BuiltinRecipe[] = [
     ],
   },
   {
-    match: /\b(soft halation|dreamy|halation|glow)\b/i,
+    match: /\b(soft halation|dreamy|halation|glow|ethereal)\b/i,
     label: 'Soft Halation',
     reply: 'Added gentle highlight bloom and red film halation for a dreamy glow.',
     actions: [
       { kind: 'adjust', key: 'halation', value: 36 },
       { kind: 'adjust', key: 'bloom', value: 26 },
-      { kind: 'adjust', key: 'highlights', value: -18 },
+      { kind: 'adjust', key: 'highlights', value: -14 },
+    ],
+  },
+  {
+    match: /\b(pop|ready to post|social media|instagram|ig ready|clean bright|bright pop|editorial|magazine|vibrant clean|crisp pop)\b/i,
+    label: 'Bright Pop',
+    reply: 'Gave it a clean, bright, ready-to-share pop with crisp contrast and lively colors.',
+    actions: [
+      { kind: 'adjust', key: 'exposure', value: 0.25, relative: true },
+      { kind: 'adjust', key: 'contrast', value: 16, relative: true },
+      { kind: 'adjust', key: 'whites', value: 18, relative: true },
+      { kind: 'adjust', key: 'blacks', value: -14, relative: true },
+      { kind: 'adjust', key: 'vibrance', value: 18, relative: true },
+      { kind: 'adjust', key: 'clarity', value: 10, relative: true },
+      { kind: 'adjust', key: 'sharpen', value: 16, relative: true },
+    ],
+  },
+  {
+    match: /\b(airy|light and airy|bright and airy|fresh|pastel)\b/i,
+    label: 'Light & Airy',
+    reply: 'Opened the midtones and whites for a clean, fresh, airy feel.',
+    actions: [
+      { kind: 'adjust', key: 'exposure', value: 0.35, relative: true },
+      { kind: 'adjust', key: 'whites', value: 22, relative: true },
+      { kind: 'adjust', key: 'shadows', value: 20, relative: true },
+      { kind: 'adjust', key: 'contrast', value: 6, relative: true },
+      { kind: 'adjust', key: 'blacks', value: -8, relative: true },
+      { kind: 'adjust', key: 'vibrance', value: 12, relative: true },
+    ],
+  },
+  {
+    match: /\b(cinematic|movie|film look|teal and orange|dramatic|hollywood)\b/i,
+    label: 'Cinematic',
+    reply: 'Dialed in a rich cinematic look with deep contrast and subtle warmth.',
+    actions: [
+      { kind: 'set_profile', value: 'classic-chrome' },
+      { kind: 'adjust', key: 'contrast', value: 18, relative: true },
+      { kind: 'adjust', key: 'blacks', value: -16, relative: true },
+      { kind: 'adjust', key: 'highlights', value: -18, relative: true },
+      { kind: 'adjust', key: 'clarity', value: 10, relative: true },
+      { kind: 'adjust', key: 'vignette', value: 18 },
+      { kind: 'adjust', key: 'grain', value: 16 },
     ],
   },
 ];
@@ -687,6 +728,29 @@ function extractSignedNumber(text: string, pattern: RegExp): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
+function parseIntensityMultiplier(q: string): number {
+  if (/\b(tiny bit|tiny|barely|just a touch|a touch|hint of|subtle|subtly|slightly|a little bit|a little|a bit|mildly|gently)\b/.test(q)) {
+    return 0.5;
+  }
+  if (/\b(way more|way|much more|much|a lot|heavily|super|very|extremely|strongly|extra|dramatically|tons of|really)\b/.test(q)) {
+    return 1.6;
+  }
+  return 1;
+}
+
+function pushUniqueAdjust(
+  list: LlmAppAction[],
+  key: NumericAdjKey,
+  value: number,
+  relative = true,
+) {
+  const existing = list.findIndex((a) => a.kind === 'adjust' && a.key === key);
+  const rounded = key === 'exposure' ? Number(value.toFixed(2)) : Math.round(value);
+  const next: LlmAppAction = { kind: 'adjust', key, value: rounded, relative };
+  if (existing >= 0) list[existing] = next;
+  else list.push(next);
+}
+
 function parseBuiltinCommand(
   input: string,
   context: LlmContextSnapshot,
@@ -694,13 +758,14 @@ function parseBuiltinCommand(
   const raw = input.trim();
   const q = raw.toLowerCase();
   const actions: LlmAppAction[] = [];
+  const mult = parseIntensityMultiplier(q);
 
   // Navigation
-  if (/\b(open editor|edit photo|go to edit)\b/.test(q) && context.mode === 'camera') {
+  if (/\b(open editor|edit photo|go to edit|start editing|edit this)\b/.test(q) && context.mode === 'camera') {
     actions.push({ kind: 'open_editor' });
     return { reply: 'Opening the editor.', actions };
   }
-  if (/\b(open camera|back to camera|take photo|shoot mode)\b/.test(q) && context.mode === 'editor') {
+  if (/\b(open camera|back to camera|take photo|take a picture|shoot mode|viewfinder)\b/.test(q) && context.mode === 'editor') {
     actions.push({ kind: 'open_camera' });
     return { reply: 'Switching back to the camera viewfinder.', actions };
   }
@@ -723,7 +788,7 @@ function parseBuiltinCommand(
   if (/\b(help|what can you do|commands|how to use)\b/.test(q)) {
     return {
       reply:
-        'Try: "3:2 RAW", "+0.5 EV", "Warm Sunset", "Moody Night", "Film B&W", "lift shadows", "add grain", "ISO 800", "shutter 1/250", or "reset".',
+        'Just talk normally! Try: "it looks flat and dull", "sky is blown out and faces are dark", "too yellow", "make it bright and pop", "a tiny bit warmer", "blur the background", "ISO 800", or "reset".',
       actions: [],
     };
   }
@@ -740,18 +805,18 @@ function parseBuiltinCommand(
     actions.push({ kind: 'reset_camera' });
     return { reply: 'Reset camera settings back to clean Auto defaults.', actions };
   }
-  if (/\b(reset edits|reset photo|reset all|clear edits)\b/.test(q)) {
+  if (/\b(reset edits|reset photo|reset all|clear edits|start over|undo everything|go back to original)\b/.test(q)) {
     actions.push({ kind: 'reset_edits' });
     return { reply: 'Reset all photo edits back to original.', actions };
   }
-  if (/\b(auto balance|auto edit|auto fix|auto enhance|fix exposure)\b/.test(q)) {
+  if (/\b(auto balance|auto edit|auto fix|auto enhance|fix exposure|fix my photo|make it look good|enhance this|optimize|auto)\b/.test(q) && !/\bauto\s+(flash|wb|ae|focus|save)\b/.test(q)) {
     actions.push({ kind: 'auto_balance' });
-    return { reply: 'Balanced exposure, highlights, shadows, and color automatically.', actions };
+    return { reply: 'Applied a bright, punchy Auto Balance with crisp contrast and natural color.', actions };
   }
 
   // Camera aspect ratios
   if (/\b(3:2|3x2)\b/.test(q)) actions.push({ kind: 'set_aspect', value: '3:2' });
-  else if (/\b(16:9|16x9|wide screen|widescreen)\b/.test(q)) actions.push({ kind: 'set_aspect', value: '16:9' });
+  else if (/\b(16:9|16x9|wide screen|widescreen|youtube|landscape wide)\b/.test(q)) actions.push({ kind: 'set_aspect', value: '16:9' });
   else if (/\b(4:3|4x3)\b/.test(q)) actions.push({ kind: 'set_aspect', value: '4:3' });
   else if (/\b(1:1|1x1|square)\b/.test(q)) actions.push({ kind: 'set_aspect', value: '1:1' });
   else if (/\bfull\s*(aspect|frame|sensor)?\b/.test(q) && context.mode === 'camera') {
@@ -759,45 +824,45 @@ function parseBuiltinCommand(
   }
 
   // Formats
-  if (/\braw\s*\+\s*jpg\b|\braw\s+and\s+jpg\b/.test(q)) actions.push({ kind: 'set_format', value: 'raw+jpg' });
-  else if (/\braw\b/.test(q) && !/\braw vs\b/.test(q)) actions.push({ kind: 'set_format', value: 'raw' });
+  if (/\braw\s*\+\s*jpg\b|\braw\s+and\s+jpg\b|\bboth\s+raw\b/.test(q)) actions.push({ kind: 'set_format', value: 'raw+jpg' });
+  else if (/\braw\b|\bdng\b/.test(q) && !/\braw vs\b/.test(q)) actions.push({ kind: 'set_format', value: 'raw' });
   else if (/\b(jpg|jpeg)\b/.test(q)) actions.push({ kind: 'set_format', value: 'jpg' });
 
   // Flash / Grid / Timer / Modes
   if (/\btorch\b|\bflashlight\b/.test(q)) actions.push({ kind: 'set_flash', value: 'torch' });
   else if (/\bflash\s+auto\b|\bauto\s+flash\b/.test(q)) actions.push({ kind: 'set_flash', value: 'auto' });
-  else if (/\bflash\s+on\b|\benable\s+flash\b/.test(q)) actions.push({ kind: 'set_flash', value: 'on' });
-  else if (/\bflash\s+off\b|\bdisable\s+flash\b|\bno\s+flash\b/.test(q)) actions.push({ kind: 'set_flash', value: 'off' });
+  else if (/\bflash\s+on\b|\benable\s+flash\b|\bturn on flash\b/.test(q)) actions.push({ kind: 'set_flash', value: 'on' });
+  else if (/\bflash\s+off\b|\bdisable\s+flash\b|\bno\s+flash\b|\bturn off flash\b/.test(q)) actions.push({ kind: 'set_flash', value: 'off' });
 
   if (/\bgolden\s+grid\b|\bgolden\s+ratio\b/.test(q)) actions.push({ kind: 'set_grid', value: 'golden' });
-  else if (/\bthirds\b|\b3x3\b|\bgrid\s+on\b/.test(q)) actions.push({ kind: 'set_grid', value: 'thirds' });
-  else if (/\bgrid\s+off\b|\bno\s+grid\b/.test(q)) actions.push({ kind: 'set_grid', value: 'off' });
+  else if (/\bthirds\b|\b3x3\b|\bgrid\s+on\b|\bshow\s+grid\b/.test(q)) actions.push({ kind: 'set_grid', value: 'thirds' });
+  else if (/\bgrid\s+off\b|\bno\s+grid\b|\bhide\s+grid\b/.test(q)) actions.push({ kind: 'set_grid', value: 'off' });
 
   if (/\b10\s*s\b|\b10\s*sec/.test(q)) actions.push({ kind: 'set_timer', value: 10 });
   else if (/\b3\s*s\b|\b3\s*sec/.test(q)) actions.push({ kind: 'set_timer', value: 3 });
   else if (/\btimer\s+off\b|\bno\s+timer\b/.test(q)) actions.push({ kind: 'set_timer', value: 0 });
 
-  if (/\bmirror\s+off\b|\bdon'?t\s+mirror\b/.test(q)) actions.push({ kind: 'set_mirror', value: false });
+  if (/\bmirror\s+off\b|\bdon'?t\s+mirror\b|\bunmirror\b|\bflip\s+off\b/.test(q)) actions.push({ kind: 'set_mirror', value: false });
   else if (/\bmirror\s+on\b|\bmirror\s+selfie\b|\bmirror\s+front\b/.test(q)) actions.push({ kind: 'set_mirror', value: true });
 
-  if (/\bportrait\s+off\b/.test(q)) actions.push({ kind: 'set_portrait', value: false });
-  else if (/\bportrait\s+(mode\s+)?on\b|\benable\s+portrait\b|\bclean\s+portrait\b/.test(q)) {
+  if (/\bportrait\s+off\b|\bturn off portrait\b/.test(q)) actions.push({ kind: 'set_portrait', value: false });
+  else if (/\bportrait\s+(mode\s+)?on\b|\benable\s+portrait\b|\bclean\s+portrait\b|\bturn on portrait\b/.test(q)) {
     actions.push({ kind: 'set_portrait', value: true });
   }
 
-  if (/\b(final mode|auto save mode)\b/.test(q)) actions.push({ kind: 'set_capture_mode', value: 'final' });
+  if (/\b(final mode|auto save mode|save directly)\b/.test(q)) actions.push({ kind: 'set_capture_mode', value: 'final' });
   else if (/\b(queue mode|edit later)\b/.test(q)) actions.push({ kind: 'set_capture_mode', value: 'queue' });
 
-  if (/\b(high res|full mp|50mp|200mp|unbinned)\b/.test(q)) {
+  if (/\b(high res|full mp|50mp|200mp|unbinned|max resolution)\b/.test(q)) {
     actions.push({ kind: 'set_max_res', value: !/\boff\b/.test(q) });
   }
 
   // Computational options
   const compPatch: Partial<CompPhotoOptions> = {};
-  if (/\bhdr\s+off\b|\bno\s+hdr\b/.test(q)) compPatch.hdr = false;
+  if (/\bhdr\s+off\b|\bno\s+hdr\b|\bturn off hdr\b/.test(q)) compPatch.hdr = false;
   else if (/\bhdr\b/.test(q)) compPatch.hdr = true;
   if (/\bdenoise\s+off\b/.test(q)) compPatch.denoise = false;
-  else if (/\bdenoise\b|\bnoise\s+reduction\b/.test(q)) compPatch.denoise = true;
+  else if (/\bdenoise\b|\bnoise\s+reduction\b/.test(q) && context.mode === 'camera') compPatch.denoise = true;
   if (/\banti[- ]?blur\b|\bsharp\s+burst\b/.test(q)) compPatch.antiBlur = !/\boff\b/.test(q);
   if (/\bstabiliz/.test(q)) compPatch.stabilize = !/\boff\b/.test(q);
   if (Object.keys(compPatch).length > 0) {
@@ -832,9 +897,9 @@ function parseBuiltinCommand(
     actions.push({ kind: 'set_manual', patch: manualPatch });
   }
 
-  // EV / Exposure
+  // Direct numeric EV / Exposure
   const evMatch =
-    q.match(/([+-]\s*\d+(?:\.\d+)?)\s*ev\b/) ||
+    q.match(/([+-]\s*\d+(?:\.\d+)?)\s*(?:ev|stop|stops)\b/) ||
     q.match(/\bev\s*(?:to\s*)?([+-]?\d+(?:\.\d+)?)/);
   if (evMatch) {
     const val = Number(evMatch[1].replace(/\s+/g, ''));
@@ -842,39 +907,8 @@ function parseBuiltinCommand(
       if (context.mode === 'camera') {
         actions.push({ kind: 'set_ev', value: Math.max(-2, Math.min(2, val)) });
       } else {
-        actions.push({ kind: 'adjust', key: 'exposure', value: Math.max(-3, Math.min(3, val)) });
+        pushUniqueAdjust(actions, 'exposure', Math.max(-3, Math.min(3, val)), false);
       }
-    }
-  } else if (/\b(brighter|brighten|bump exposure|exposure up)\b/.test(q)) {
-    if (context.mode === 'camera') {
-      actions.push({ kind: 'set_ev', value: 0.5, relative: true });
-    } else {
-      actions.push({ kind: 'adjust', key: 'exposure', value: 0.4, relative: true });
-    }
-  } else if (/\b(darker|darken|lower exposure|exposure down)\b/.test(q)) {
-    if (context.mode === 'camera') {
-      actions.push({ kind: 'set_ev', value: -0.5, relative: true });
-    } else {
-      actions.push({ kind: 'adjust', key: 'exposure', value: -0.4, relative: true });
-    }
-  }
-
-  // Check named mood recipes
-  for (const recipe of BUILTIN_RECIPES) {
-    if (recipe.match.test(q)) {
-      const relevantActions =
-        context.mode === 'camera'
-          ? recipe.actions.filter((a) => a.kind === 'set_profile' || a.kind === 'set_bw')
-          : recipe.actions;
-      const merged = [...actions, ...relevantActions];
-      const extraNote =
-        context.mode === 'camera' && relevantActions.length < recipe.actions.length
-          ? ' (Full slider recipe applies inside the Editor.)'
-          : '';
-      return {
-        reply: `${recipe.reply}${extraNote}`,
-        actions: merged.length > 0 ? merged : actions,
-      };
     }
   }
 
@@ -893,85 +927,219 @@ function parseBuiltinCommand(
   } else if (/\bnostalgic\b/.test(q)) actions.push({ kind: 'set_profile', value: 'nostalgic-neg' });
   else if (/\bnatural\b|\bno film\b/.test(q)) actions.push({ kind: 'set_profile', value: 'natural' });
 
-  // Editor slider tweaks
-  if (context.mode === 'editor' || /\b(shadow|highlight|contrast|warm|cool|grain|sharpen|saturation|clarity|dehaze|vignette|bloom|bokeh|halation)\b/.test(q)) {
-    if (/\b(lift shadows|raise shadows|brighter shadows|more shadow)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'shadows', value: 25, relative: true });
-    } else if (/\b(crush shadows|darker shadows|deepen shadows)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'shadows', value: -20, relative: true });
+  // Natural-language problem & mood understanding (maps everyday phrasing to related sliders!)
+  const understoodNotes: string[] = [];
+
+  // Overall brightness / underexposed / overexposed complaints
+  if (!evMatch && /\b(too dark|underexposed|dim|brighter|brighten|lighten|more light|lift exposure|raise exposure|bump exposure|exposure up|needs light|bring up brightness|make it bright|bright)\b/.test(q) && !/\bshadow/.test(q)) {
+    if (context.mode === 'camera') {
+      actions.push({ kind: 'set_ev', value: Number((0.45 * mult).toFixed(2)), relative: true });
+    } else {
+      pushUniqueAdjust(actions, 'exposure', 0.35 * mult, true);
+      if (/\b(too dark|underexposed|dim)\b/.test(q)) {
+        pushUniqueAdjust(actions, 'shadows', 16 * mult, true);
+        pushUniqueAdjust(actions, 'whites', 10 * mult, true);
+      }
     }
-    if (/\b(recover highlights|lower highlights|softer highlights|tame highlights|pull highlights)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'highlights', value: -30, relative: true });
-    } else if (/\b(boost highlights|brighter highlights)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'highlights', value: 20, relative: true });
+    understoodNotes.push('brightened the image');
+  } else if (!evMatch && /\b(too bright|overexposed|washed out light|darker|darken|lower exposure|exposure down|bring down brightness|less bright|too much light)\b/.test(q) && !/\b(highlight|sky|shadow)\b/.test(q)) {
+    if (context.mode === 'camera') {
+      actions.push({ kind: 'set_ev', value: Number((-0.45 * mult).toFixed(2)), relative: true });
+    } else {
+      pushUniqueAdjust(actions, 'exposure', -0.35 * mult, true);
+      if (/\b(overexposed|too bright)\b/.test(q)) {
+        pushUniqueAdjust(actions, 'highlights', -18 * mult, true);
+      }
     }
-    if (/\b(more contrast|punchy|boost contrast|add contrast)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'contrast', value: 14, relative: true });
-    } else if (/\b(less contrast|softer contrast|flat look|low contrast)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'contrast', value: -14, relative: true });
+    understoodNotes.push('dialed down brightness');
+  }
+
+  // Flat / dull / muddy / washed out / hazy / lacking punch -> coordinated contrast + whites + blacks + vibrance + dehaze!
+  if (/\b(dull|flat|boring|lifeless|muddy|gray|grey|low contrast|lacks punch|no punch|needs punch|washed out|hazy|foggy|misty|cloudy haze|milky|faded)\b/.test(q)) {
+    pushUniqueAdjust(actions, 'contrast', 16 * mult, true);
+    pushUniqueAdjust(actions, 'whites', 14 * mult, true);
+    pushUniqueAdjust(actions, 'blacks', -14 * mult, true);
+    pushUniqueAdjust(actions, 'dehaze', 14 * mult, true);
+    pushUniqueAdjust(actions, 'clarity', 10 * mult, true);
+    if (!/\b(b&w|black and white|mono|less color|muted)\b/.test(q)) {
+      pushUniqueAdjust(actions, 'vibrance', 16 * mult, true);
     }
-    if (/\b(warmer|warm up|more warm)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'warmth', value: 16, relative: true });
-    } else if (/\b(cooler|cool down|bluer)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'warmth', value: -16, relative: true });
+    understoodNotes.push('fixed flatness and added crisp pop');
+  }
+
+  // Blown out sky / harsh bright spots / glare -> highlights + gentle whites pull
+  if (/\b(blown out|blown sky|sky is too bright|sky too bright|bright sky|harsh highlights|clipped|glare|too white|recover highlights|lower highlights|softer highlights|tame highlights|pull highlights|save highlights|bring back sky|highlights down|less highlights)\b/.test(q)) {
+    pushUniqueAdjust(actions, 'highlights', -26 * mult, true);
+    pushUniqueAdjust(actions, 'whites', -10 * mult, true);
+    understoodNotes.push('recovered bright highlights');
+  } else if (/\b(boost highlights|brighter highlights|more highlights|highlights up|sparkle|bright whites|whiter whites|pop whites)\b/.test(q)) {
+    pushUniqueAdjust(actions, 'highlights', 18 * mult, true);
+    pushUniqueAdjust(actions, 'whites', 14 * mult, true);
+    understoodNotes.push('boosted highlights');
+  }
+
+  // Dark shadows / dark faces / can't see details in dark areas -> shadows lift (keep blacks slightly anchored!)
+  if (/\b(lift shadows|raise shadows|brighter shadows|more shadow|shadows up|dark shadows|shadow detail|faces are dark|face is dark|subject is dark|too dark in shadows|see the dark|open shadows|open up dark|crushed blacks)\b/.test(q)) {
+    pushUniqueAdjust(actions, 'shadows', 24 * mult, true);
+    if (/\b(face|faces|subject|backlit)\b/.test(q)) {
+      pushUniqueAdjust(actions, 'exposure', 0.18 * mult, true);
     }
-    if (/\b(more saturation|vivid|punchy color|richer color)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'saturation', value: 18, relative: true });
-    } else if (/\b(desaturate|muted|less saturation|subtle color)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'saturation', value: -18, relative: true });
-    }
-    if (/\b(remove grain|no grain|grain off)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'grain', value: 0 });
-    } else if (/\b(more grain|add grain|grainy|grain)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'grain', value: 22, relative: true });
-    }
-    if (/\b(sharpen|crisper|more sharp)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'sharpen', value: 22, relative: true });
-    }
-    if (/\b(dehaze|clear haze|cut haze)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'dehaze', value: 18, relative: true });
-    }
-    if (/\b(clarity|more clarity)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'clarity', value: 18, relative: true });
-    }
-    if (/\b(vignette)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'vignette', value: /\boff\b|\bremove\b/.test(q) ? 0 : 22 });
-    }
-    if (/\b(bokeh|blur background)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'bokeh', value: /\boff\b|\bremove\b/.test(q) ? 0 : 35 });
-    }
-    if (/\b(bloom)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'bloom', value: /\boff\b|\bremove\b/.test(q) ? 0 : 24 });
-    }
-    if (/\b(halation)\b/.test(q)) {
-      actions.push({ kind: 'adjust', key: 'halation', value: /\boff\b|\bremove\b/.test(q) ? 0 : 30 });
-    }
-    if (/\b(color mode|disable b&w|back to color)\b/.test(q)) {
-      actions.push({ kind: 'set_bw', value: false });
-    } else if (/\b(b&w|black & white|monochrome)\b/.test(q)) {
-      actions.push({ kind: 'set_bw', value: true });
+    understoodNotes.push('opened up shadow detail');
+  } else if (/\b(crush shadows|darker shadows|deepen shadows|deeper shadows|shadows down|less shadows|darker blacks|deeper blacks|richer blacks|deep black)\b/.test(q)) {
+    pushUniqueAdjust(actions, 'shadows', -18 * mult, true);
+    pushUniqueAdjust(actions, 'blacks', -14 * mult, true);
+    understoodNotes.push('deepened shadows and blacks');
+  }
+
+  // Contrast phrasing
+  if (/\b(more contrast|punchy|boost contrast|add contrast|stronger contrast|contrast up|crisper contrast|bold look|higher contrast)\b/.test(q)) {
+    pushUniqueAdjust(actions, 'contrast', 14 * mult, true);
+    pushUniqueAdjust(actions, 'blacks', -10 * mult, true);
+    understoodNotes.push('added contrast');
+  } else if (/\b(less contrast|softer contrast|too harsh|harsh|tone down contrast|lower contrast|contrast down|softer look|gentle contrast|matte)\b/.test(q)) {
+    pushUniqueAdjust(actions, 'contrast', -14 * mult, true);
+    pushUniqueAdjust(actions, 'highlights', -12 * mult, true);
+    understoodNotes.push('softened contrast');
+  }
+
+  // White balance / color cast complaints ("too yellow", "too blue", "too green", "too pink")
+  if (/\b(too yellow|too orange|too warm|too amber|make it cooler|cooler|cool down|bluer|more blue|less yellow|less orange|less warm|cool tone|colder|icy|cold look)\b/.test(q)) {
+    pushUniqueAdjust(actions, 'warmth', -16 * mult, true);
+    understoodNotes.push('cooled the color balance');
+  } else if (/\b(too blue|too cold|too cool|warmer|warm up|more warm|sunny feel|cozy|golden feel|less blue|less cold|warm tone|more yellow|more orange)\b/.test(q)) {
+    pushUniqueAdjust(actions, 'warmth', 16 * mult, true);
+    understoodNotes.push('warmed the color balance');
+  }
+  if (/\b(too green|green cast|greenish|less green|fix green|more magenta|more pink)\b/.test(q)) {
+    pushUniqueAdjust(actions, 'tint', 16 * mult, true);
+    understoodNotes.push('removed green cast');
+  } else if (/\b(too pink|too magenta|too purple|magenta cast|pinkish|less pink|less magenta|more green)\b/.test(q)) {
+    pushUniqueAdjust(actions, 'tint', -16 * mult, true);
+    understoodNotes.push('balanced magenta tint');
+  }
+
+  // Color vibrancy / dull colors / oversaturated complaints
+  if (/\b(more saturation|vivid|punchy color|richer color|more color|colorful|colors pop|color pop|stand out|boost color|vibrant|lively color|more vibrance)\b/.test(q)) {
+    pushUniqueAdjust(actions, 'vibrance', 18 * mult, true);
+    pushUniqueAdjust(actions, 'saturation', 6 * mult, true);
+    understoodNotes.push('boosted color vibrancy');
+  } else if (/\b(too saturated|oversaturated|neon|fake color|too colorful|desaturate|muted|less saturation|subtle color|less color|calm color|toned down|less vibrant)\b/.test(q)) {
+    pushUniqueAdjust(actions, 'saturation', -16 * mult, true);
+    pushUniqueAdjust(actions, 'vibrance', -10 * mult, true);
+    understoodNotes.push('toned down color intensity');
+  }
+
+  // Sharpness / blur / noise / grain
+  if (/\b(sharpen|crisper|more sharp|crisp|blurry|too soft|bring out details|more detail|clearer|clarity|add detail|defined)\b/.test(q) && !/\bbackground\b/.test(q)) {
+    pushUniqueAdjust(actions, 'sharpen', 20 * mult, true);
+    pushUniqueAdjust(actions, 'clarity', 12 * mult, true);
+    understoodNotes.push('sharpened fine detail');
+  }
+  if (/\b(noisy|too much noise|fix noise|reduce noise|smooth noise|grainy photo|clean up noise|denoise|less noisy)\b/.test(q)) {
+    pushUniqueAdjust(actions, 'noiseReduction', 26 * mult, true);
+    understoodNotes.push('reduced image noise');
+  }
+  if (/\b(remove grain|no grain|grain off|less grain|clean look|no film grain)\b/.test(q)) {
+    pushUniqueAdjust(actions, 'grain', 0, false);
+    understoodNotes.push('removed grain');
+  } else if (/\b(more grain|add grain|grainy|film grain)\b/.test(q)) {
+    pushUniqueAdjust(actions, 'grain', 20 * mult, true);
+    understoodNotes.push('added film grain');
+  }
+
+  // Dehaze / Vignette / Bokeh / Bloom / Halation / B&W
+  if (/\b(dehaze|clear haze|cut haze|remove fog|remove haze)\b/.test(q)) {
+    pushUniqueAdjust(actions, 'dehaze', 18 * mult, true);
+    understoodNotes.push('cleared haze');
+  }
+  if (/\b(vignette|darken edges|darken corners|focus on center)\b/.test(q)) {
+    const off = /\boff\b|\bremove\b|\bno\b/.test(q);
+    pushUniqueAdjust(actions, 'vignette', off ? 0 : Math.round(22 * mult), false);
+    understoodNotes.push(off ? 'removed vignette' : 'added subtle vignette');
+  }
+  if (/\b(bokeh|blur background|blur the background|blurred background|shallow depth|stand out from background|separate subject|portrait blur)\b/.test(q)) {
+    const off = /\boff\b|\bremove\b|\bno\b/.test(q);
+    pushUniqueAdjust(actions, 'bokeh', off ? 0 : Math.round(38 * mult), false);
+    understoodNotes.push(off ? 'removed background blur' : 'added background bokeh');
+  }
+  if (/\b(bloom|soft glow|dreamy light)\b/.test(q)) {
+    const off = /\boff\b|\bremove\b|\bno\b/.test(q);
+    pushUniqueAdjust(actions, 'bloom', off ? 0 : Math.round(24 * mult), false);
+    understoodNotes.push(off ? 'removed bloom' : 'added highlight bloom');
+  }
+  if (/\b(halation|red glow)\b/.test(q)) {
+    const off = /\boff\b|\bremove\b|\bno\b/.test(q);
+    pushUniqueAdjust(actions, 'halation', off ? 0 : Math.round(30 * mult), false);
+    understoodNotes.push(off ? 'removed halation' : 'added film halation');
+  }
+  if (/\b(color mode|disable b&w|back to color|make it color|in color)\b/.test(q)) {
+    actions.push({ kind: 'set_bw', value: false });
+    understoodNotes.push('restored color');
+  } else if (/\b(b&w|black & white|black and white|monochrome|grayscale|greyscale)\b/.test(q)) {
+    actions.push({ kind: 'set_bw', value: true });
+    understoodNotes.push('switched to black & white');
+  }
+
+  // If the user explicitly asked for a named mood recipe (and didn't already trigger a pile of custom tweaks, blend both!)
+  for (const recipe of BUILTIN_RECIPES) {
+    if (recipe.match.test(q)) {
+      const relevantActions =
+        context.mode === 'camera'
+          ? recipe.actions.filter((a) => a.kind === 'set_profile' || a.kind === 'set_bw')
+          : recipe.actions;
+      const merged = [...actions];
+      for (const ra of relevantActions) {
+        if (ra.kind === 'adjust') {
+          if (!merged.some((m) => m.kind === 'adjust' && m.key === ra.key)) {
+            merged.push(ra);
+          }
+        } else if (!merged.some((m) => m.kind === ra.kind)) {
+          merged.push(ra);
+        }
+      }
+      const extraNote =
+        context.mode === 'camera' && relevantActions.length < recipe.actions.length
+          ? ' (Full slider recipe applies inside the Editor.)'
+          : '';
+      return {
+        reply: `${recipe.reply}${extraNote}`,
+        actions: merged,
+      };
     }
   }
 
   if (actions.length > 0) {
-    const labels = actions.map(describeAction).join(', ');
+    const summary =
+      understoodNotes.length > 0
+        ? understoodNotes.join(', ')
+        : actions.map(describeAction).join(', ');
     return {
-      reply: `Done — updated ${labels}.`,
+      reply: `Got it — ${summary}.`,
       actions,
     };
   }
 
   return {
     reply:
-      'I did not match a specific camera or edit command. Try phrases like "3:2 RAW", "+0.5 EV", "Warm Sunset", "lift shadows", "ISO 400", or "reset".',
+      'Tell me what you want the photo to look or feel like — e.g. "looks flat and dull, make it pop", "sky is blown out and faces are dark", "too yellow", "a little brighter", "blur the background", or "3:2 RAW".',
     actions: [],
   };
 }
 
 function buildSystemPrompt(context: LlmContextSnapshot): string {
   return [
-    'You are the local assistant inside FilmSim Pocket (a camera & film simulation editor).',
-    'Respond ONLY with valid JSON: {"reply":"short plain text","actions":[...]}',
+    'You are the expert photography assistant inside FilmSim Pocket (a camera & film simulation editor).',
+    'Understand natural, casual human language, complaints, and desired moods—never require exact keywords.',
+    'Map everyday photography requests to the RIGHT combination of settings so the photo looks bright, crisp, and ready to share (not flat or muddy):',
+    '- "dull / flat / muddy / washed out" -> contrast+, whites+, blacks-, dehaze+, vibrance+, clarity+',
+    '- "make it pop / ready to share / clean bright" -> exposure+, contrast+, whites+, blacks-, vibrance+, clarity+, sharpen+',
+    '- "too dark / underexposed" -> exposure+, shadows+, whites+',
+    '- "sky blown out / harsh glare" -> highlights-, whites-',
+    '- "faces/subject too dark" -> shadows+, exposure+',
+    '- "too yellow / orange" -> warmth- | "too blue / cold" -> warmth+ | "too green" -> tint+ | "too pink" -> tint-',
+    '- "noisy" -> noiseReduction+ | "blurry / soft" -> sharpen+, clarity+ | "blur background" -> bokeh',
+    '- "a little / slightly" -> smaller delta | "way / very / much" -> larger delta',
+    'Respond ONLY with valid JSON: {"reply":"short warm plain-English reply","actions":[...]}',
     'Allowed action objects:',
     '{"kind":"set_ev","value":-2..2,"relative":boolean}',
     '{"kind":"set_aspect","value":"full"|"4:3"|"3:2"|"16:9"|"1:1"}',
@@ -1467,46 +1635,52 @@ function builtinDevelopFromDigest(base: AutoBase, d: ImageDigest): { autoBase: A
   const reasons: string[] = [];
 
   if (d.isBacklit) {
-    shadowLift = Math.max(shadowLift, 0.34);
-    highlightRecovery = Math.max(highlightRecovery, 0.42);
-    ev = clampNum(ev + 0.18, -1.2, 1.8);
-    reasons.push('backlit subject');
+    // Keep shadowLift & highlightRecovery restrained so the RAW doesn't go flat or muddy gray!
+    shadowLift = clampNum(Math.max(shadowLift, 0.2), 0.1, 0.26);
+    highlightRecovery = clampNum(Math.max(highlightRecovery, 0.22), 0.1, 0.3);
+    ev = clampNum(ev + 0.24, -1.0, 1.85);
+    reasons.push('backlit lifted cleanly');
   } else if (d.isNightScene) {
-    shadowLift = clampNum(Math.min(shadowLift, 0.22), 0.04, 0.26);
-    highlightRecovery = Math.max(highlightRecovery, 0.36);
-    ev = clampNum(Math.min(ev, 0.85), -0.4, 1.0);
-    reasons.push('night mood preserved');
+    shadowLift = clampNum(Math.min(shadowLift, 0.14), 0.02, 0.18);
+    highlightRecovery = clampNum(Math.max(highlightRecovery, 0.2), 0.08, 0.28);
+    ev = clampNum(Math.min(ev + 0.12, 0.95), -0.35, 1.0);
+    reasons.push('night contrast preserved');
   } else if (d.isGoldenWarm) {
     warmth = clampNum(warmth + 6, -24, 24);
-    highlightRecovery = Math.max(highlightRecovery, 0.34);
-    reasons.push('golden light kept warm');
+    highlightRecovery = clampNum(Math.min(highlightRecovery, 0.22), 0.06, 0.26);
+    ev = clampNum(ev + 0.1, -1.0, 1.6);
+    reasons.push('golden pop preserved');
   } else if (d.isHazy) {
-    shadowLift = Math.max(0.02, shadowLift * 0.65);
-    ev = clampNum(ev - 0.08, -1.2, 1.6);
-    reasons.push('haze depth tightened');
+    shadowLift = Math.max(0.0, shadowLift * 0.35);
+    highlightRecovery = Math.max(0.04, highlightRecovery * 0.5);
+    ev = clampNum(ev + 0.05, -1.0, 1.6);
+    reasons.push('haze depth restored');
+  } else {
+    // Gentle bright development with natural dynamic contrast (avoid dull HDR compression)
+    shadowLift = clampNum(Math.min(shadowLift, 0.14), 0, 0.18);
+    highlightRecovery = clampNum(Math.min(highlightRecovery, 0.2), 0, 0.24);
+    ev = clampNum(ev + 0.14, -1.0, 1.7);
+    reasons.push('bright punchy base');
   }
 
-  if (d.clippedHighlightsPct > 2.5) {
-    highlightRecovery = Math.max(highlightRecovery, 0.48);
-    ev = Math.min(ev, 0.9);
-    reasons.push('bright highlights protected');
+  if (d.clippedHighlightsPct > 3.5) {
+    highlightRecovery = clampNum(Math.max(highlightRecovery, 0.28), 0.12, 0.34);
+    ev = Math.min(ev, 1.0);
+    reasons.push('clipped highlights saved');
   }
-  if (d.crushedShadowsPct > 12 && !d.isNightScene) {
-    shadowLift = Math.max(shadowLift, 0.3);
-    reasons.push('crushed shadows opened');
-  }
-  if (d.skinToneLabel) {
-    reasons.push(`${d.skinToneLabel} skin protected`);
+  if (d.crushedShadowsPct > 16 && !d.isNightScene) {
+    shadowLift = clampNum(Math.max(shadowLift, 0.2), 0.1, 0.26);
+    reasons.push('deep shadows opened');
   }
 
   const label = reasons.length > 0 ? reasons.slice(0, 2).join(', ') : d.sceneLabel.toLowerCase();
   return {
     autoBase: {
-      ev: Number(clampNum(ev, -1.4, 1.9).toFixed(2)),
+      ev: Number(clampNum(ev, -1.2, 1.9).toFixed(2)),
       wbGain: base.wbGain,
       warmth: Number(clampNum(warmth, -30, 30).toFixed(1)),
-      shadowLift: Number(clampNum(shadowLift, 0, 0.55).toFixed(2)),
-      highlightRecovery: Number(clampNum(highlightRecovery, 0, 0.65).toFixed(2)),
+      shadowLift: Number(clampNum(shadowLift, 0, 0.32).toFixed(2)),
+      highlightRecovery: Number(clampNum(highlightRecovery, 0, 0.36).toFixed(2)),
     },
     summary: `RAW auto-developed (${label})`,
   };
@@ -1529,9 +1703,10 @@ export async function runLlmRawAutoDevelop(
   if (settings.activeSource === 'endpoint' && settings.endpointUrl.trim()) {
     const systemPrompt = [
       'You are an expert RAW photo developer inside FilmSim Pocket.',
-      'Understand the scene, lighting direction, sky/subject contrast, skin tones, and mood, then output optimal natural RAW base development.',
+      'Understand the scene, lighting direction, subject, and mood, then output a BRIGHT, CLEAN, PUNCHY RAW base development ready for immediate use.',
+      'CRITICAL: Do NOT over-lift shadowLift or over-crush highlightRecovery — heavy HDR compression makes the photo dull, gray, and low-contrast! Keep shadowLift modest (0.0..0.24) and highlightRecovery gentle (0.0..0.30) unless truly blown out.',
       'Return ONLY valid JSON:',
-      '{"ev":number(-1.4..1.9),"warmth":number(-30..30),"shadowLift":number(0..0.55),"highlightRecovery":number(0..0.65),"summary":"short plain sentence explaining what you see and did"}',
+      '{"ev":number(-1.2..1.9),"warmth":number(-30..30),"shadowLift":number(0..0.32),"highlightRecovery":number(0..0.36),"summary":"short plain sentence explaining what you see and did"}',
     ].join('\n');
     const userPrompt = `Baseline autoBase: ${JSON.stringify(builtin.autoBase)}\nImage telemetry: ${JSON.stringify(digest)}`;
     try {
@@ -1554,11 +1729,11 @@ export async function runLlmRawAutoDevelop(
             : builtin.autoBase.warmth,
         shadowLift:
           typeof parsed.shadowLift === 'number' && Number.isFinite(parsed.shadowLift)
-            ? Number(clampNum(parsed.shadowLift, 0, 0.55).toFixed(2))
+            ? Number(clampNum(parsed.shadowLift, 0, 0.32).toFixed(2))
             : builtin.autoBase.shadowLift,
         highlightRecovery:
           typeof parsed.highlightRecovery === 'number' && Number.isFinite(parsed.highlightRecovery)
-            ? Number(clampNum(parsed.highlightRecovery, 0, 0.65).toFixed(2))
+            ? Number(clampNum(parsed.highlightRecovery, 0, 0.36).toFixed(2))
             : builtin.autoBase.highlightRecovery,
       };
       const sum =
@@ -1623,47 +1798,65 @@ export async function runLlmAutoEdit(
   const baseEdit = computeAutoEdit(canvas, autoBase, autoBaseEnabled, scene);
   const digest = analyzeImageDigest(canvas, scene);
 
-  // Enhanced Built-in scene-aware refinement over baseline computeAutoEdit
+  // Enhanced Built-in bright-pop refinement over baseline computeAutoEdit (rich contrast, never dull!)
   const smartPatch: Partial<Adjustments> = { ...baseEdit.patch };
   const notes: string[] = [];
+
   if (digest.isBacklit) {
-    smartPatch.shadows = Math.max(smartPatch.shadows ?? 0, 34);
-    smartPatch.highlights = Math.min(smartPatch.highlights ?? 0, -42);
-    smartPatch.exposure = Number(clampNum((smartPatch.exposure ?? 0) + 0.15, -1.5, 1.5).toFixed(2));
-    notes.push('backlit recovery');
+    smartPatch.shadows = clampNum(Math.max(smartPatch.shadows ?? 0, 24), 10, 38);
+    smartPatch.highlights = clampNum(Math.min(smartPatch.highlights ?? 0, -24), -36, -12);
+    smartPatch.exposure = Number(clampNum((smartPatch.exposure ?? 0) + 0.16, -1.0, 1.5).toFixed(2));
+    smartPatch.contrast = Math.max(smartPatch.contrast ?? 0, 16);
+    smartPatch.blacks = Math.min(smartPatch.blacks ?? 0, -14);
+    notes.push('backlit bright pop');
   } else if (digest.isGoldenWarm) {
     smartPatch.warmth = clampNum((smartPatch.warmth ?? 0) + 8, -45, 45);
-    smartPatch.highlights = Math.min(smartPatch.highlights ?? 0, -28);
-    notes.push('warm golden light preserved');
+    smartPatch.highlights = Math.max(smartPatch.highlights ?? 0, -20);
+    smartPatch.contrast = Math.max(smartPatch.contrast ?? 0, 14);
+    smartPatch.vibrance = Math.max(smartPatch.vibrance ?? 0, 18);
+    notes.push('golden pop');
   } else if (digest.isHazy) {
-    smartPatch.dehaze = Math.max(smartPatch.dehaze ?? 0, 18);
-    smartPatch.contrast = Math.max(smartPatch.contrast ?? 0, 10);
-    notes.push('haze cleared');
+    smartPatch.dehaze = Math.max(smartPatch.dehaze ?? 0, 20);
+    smartPatch.contrast = Math.max(smartPatch.contrast ?? 0, 18);
+    smartPatch.blacks = Math.min(smartPatch.blacks ?? 0, -18);
+    smartPatch.vibrance = Math.max(smartPatch.vibrance ?? 0, 18);
+    notes.push('haze cleared & punchy');
   } else if (digest.isNightScene) {
-    smartPatch.highlights = Math.min(smartPatch.highlights ?? 0, -32);
+    smartPatch.highlights = Math.max(smartPatch.highlights ?? 0, -24);
+    smartPatch.contrast = Math.max(smartPatch.contrast ?? 0, 12);
+    smartPatch.blacks = Math.min(smartPatch.blacks ?? 0, -10);
     smartPatch.noiseReduction = Math.max(smartPatch.noiseReduction ?? 0, 18);
-    notes.push('night highlights tamed');
+    notes.push('crisp night contrast');
+  } else {
+    smartPatch.contrast = Math.max(smartPatch.contrast ?? 0, 14);
+    smartPatch.whites = Math.max(smartPatch.whites ?? 0, 14);
+    smartPatch.blacks = Math.min(smartPatch.blacks ?? 0, -12);
+    smartPatch.vibrance = Math.max(smartPatch.vibrance ?? 0, 16);
+    smartPatch.clarity = Math.max(smartPatch.clarity ?? 0, 10);
+    notes.push('bright & crisp contrast');
   }
-  if (digest.clippedHighlightsPct > 2.5) {
-    smartPatch.highlights = Math.min(smartPatch.highlights ?? 0, -48);
-    smartPatch.whites = Math.min(smartPatch.whites ?? 0, -14);
-    notes.push('highlights saved');
-  }
-  if (digest.skinToneLabel) {
-    notes.push(`${digest.skinToneLabel} skin kept natural`);
+
+  if (digest.clippedHighlightsPct > 3.5) {
+    smartPatch.highlights = Math.min(smartPatch.highlights ?? 0, -32);
+    smartPatch.whites = Math.min(smartPatch.whites ?? 0, -6);
+    notes.push('highlights controlled');
   }
 
   const builtinSummary =
     notes.length > 0
-      ? `Smart Auto: ${notes.slice(0, 3).join(', ')}`
+      ? `Bright Pop Auto: ${notes.slice(0, 3).join(', ')}`
       : baseEdit.summary;
 
   if (settings.activeSource === 'endpoint' && settings.endpointUrl.trim()) {
     const systemPrompt = [
       'You are an expert colorist inside FilmSim Pocket performing 1-click Auto Balance.',
-      'Look at the photo and telemetry, understand the subject, light, color cast, and mood, then refine the baseline sliders naturally (no over-processing).',
+      'GOAL: Make the photo look BRIGHT, CRISP, LIVELY, AND READY TO SHARE with strong natural contrast and color pop.',
+      'CRITICAL ANTI-DULL RULES:',
+      '- NEVER flatten the photo by crushing highlights to -60 and lifting shadows to +60 together!',
+      '- Keep contrast positive (+10..+24), anchor blacks slightly negative (-8..-24), brighten whites cleanly (+8..+28 unless heavily clipped), and add lively vibrance (+12..+26) and mild clarity (+6..+18).',
+      '- Use only gentle highlight recovery (-10..-36) and balanced shadow lift (+8..+36) so the photo keeps punch and depth.',
       'Return ONLY valid JSON with any subset of:',
-      '{"exposure":(-2..2),"contrast":(-35..35),"highlights":(-85..60),"shadows":(-50..80),"whites":(-50..50),"blacks":(-50..50),"warmth":(-50..50),"tint":(-40..40),"vibrance":(-30..45),"saturation":(-25..25),"clarity":(-20..35),"dehaze":(-10..40),"sharpen":(0..45),"noiseReduction":(0..50),"profileId":"natural"|"classic-chrome"|"velvia-50"|"portra-400"|"gold-200"|"cinestill-800t"|"acros-100"|"trix-400"|"nostalgic-neg"(optional),"summary":"short plain sentence describing what you saw and adjusted"}',
+      '{"exposure":(-1.5..1.8),"contrast":(0..35),"highlights":(-45..40),"shadows":(-25..50),"whites":(-15..45),"blacks":(-40..10),"warmth":(-45..45),"tint":(-40..40),"vibrance":(-10..42),"saturation":(-15..22),"clarity":(0..32),"dehaze":(0..35),"sharpen":(8..40),"noiseReduction":(0..45),"profileId":"natural"|"classic-chrome"|"velvia-50"|"portra-400"|"gold-200"|"cinestill-800t"|"acros-100"|"trix-400"|"nostalgic-neg"(optional),"summary":"short plain sentence describing what you saw and adjusted"}',
     ].join('\n');
     const userPrompt = `Baseline adjustments: ${JSON.stringify(smartPatch)}\nImage telemetry: ${JSON.stringify(digest)}`;
     try {
@@ -1688,20 +1881,20 @@ export async function runLlmAutoEdit(
             : Math.round(clampNum(val, min, max));
         }
       };
-      applyNum('exposure', -2, 2, true);
-      applyNum('contrast', -35, 35);
-      applyNum('highlights', -85, 60);
-      applyNum('shadows', -50, 80);
-      applyNum('whites', -50, 50);
-      applyNum('blacks', -50, 50);
-      applyNum('warmth', -50, 50);
+      applyNum('exposure', -1.5, 1.8, true);
+      applyNum('contrast', 0, 35);
+      applyNum('highlights', -45, 40);
+      applyNum('shadows', -25, 50);
+      applyNum('whites', -15, 45);
+      applyNum('blacks', -40, 10);
+      applyNum('warmth', -45, 45);
       applyNum('tint', -40, 40);
-      applyNum('vibrance', -30, 45);
-      applyNum('saturation', -25, 25);
-      applyNum('clarity', -20, 35);
-      applyNum('dehaze', -10, 40);
-      applyNum('sharpen', 0, 45);
-      applyNum('noiseReduction', 0, 50);
+      applyNum('vibrance', -10, 42);
+      applyNum('saturation', -15, 22);
+      applyNum('clarity', 0, 32);
+      applyNum('dehaze', 0, 35);
+      applyNum('sharpen', 8, 40);
+      applyNum('noiseReduction', 0, 45);
 
       const maybeProfile =
         typeof parsed.profileId === 'string' && VALID_PROFILE_IDS.has(parsed.profileId as FilmProfileId)

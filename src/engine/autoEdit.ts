@@ -139,115 +139,126 @@ export function computeAutoEdit(
   const isBacklit = scene.scene === 'backlit' || (scene.sceneLabel.toLowerCase().includes('backlit'));
   const dynRange = p95 - p05;
 
-  // 1. Exposure: respect Smart Exposure target when already calibrated for subject/skin tone
-  const skinTargetSrgb = skinTone ? linearToSrgb(scene.targetLuma) : 0.48;
+  // 1. Exposure: target a clean, bright, ready-to-share midtone without blowing out highlights
+  const skinTargetSrgb = skinTone ? linearToSrgb(scene.targetLuma) : 0.51;
   const targetMid = isNight
-    ? 0.28
+    ? 0.3
     : isHighKey
-      ? clamp(p50, 0.56, 0.72)
+      ? clamp(p50, 0.58, 0.74)
       : skinTone
-        ? clamp(skinTargetSrgb, 0.36, 0.68)
+        ? clamp(skinTargetSrgb + 0.02, 0.38, 0.68)
         : hasPortrait
-          ? 0.49
+          ? 0.52
           : isBacklit
-            ? 0.48
-            : 0.46;
+            ? 0.51
+            : 0.5;
 
-  // When smart exposure base is ON and already calibrated by subject/skin tone, apply only a gentle refinement
   const measuredSrgb = autoBaseEnabled && skinTone ? linearToSrgb(scene.subjectLuma * evMul) : p50;
   const rawEv = Math.log2(
     Math.max(0.02, srgbToLinear(targetMid)) / Math.max(0.015, srgbToLinear(measuredSrgb)),
   );
   const maxSafeEv = Math.log2(
-    (skinTone?.category === 'very-light' ? 0.88 : 0.92) / Math.max(0.18, srgbToLinear(p98Safe(p95, p99))),
+    (skinTone?.category === 'very-light' ? 0.9 : 0.95) / Math.max(0.18, srgbToLinear(p98Safe(p95, p99))),
   );
-  const evBlend = autoBaseEnabled && skinTone ? 0.32 : isNight ? 0.45 : 0.62;
-  const evFloor = isNight ? -0.45 : skinTone && (skinTone.category === 'deep' || skinTone.category === 'dark') ? -0.65 : -1.25;
-  const evCeiling = isNight ? 0.9 : skinTone && (skinTone.category === 'deep' || skinTone.category === 'dark') ? 1.15 : 1.45;
-  const exposure = Number(clamp(Math.min(rawEv * evBlend, maxSafeEv + 0.22), evFloor, evCeiling).toFixed(2));
+  const evBlend = autoBaseEnabled && skinTone ? 0.36 : isNight ? 0.45 : 0.66;
+  const evFloor = isNight ? -0.4 : skinTone && (skinTone.category === 'deep' || skinTone.category === 'dark') ? -0.55 : -1.0;
+  const evCeiling = isNight ? 0.95 : skinTone && (skinTone.category === 'deep' || skinTone.category === 'dark') ? 1.2 : 1.5;
+  const exposure = Number(clamp(Math.min(rawEv * evBlend, maxSafeEv + 0.28), evFloor, evCeiling).toFixed(2));
 
   const expGain = Math.pow(2, exposure);
   const estP99 = Math.min(1.5, srgbToLinear(p99) * expGain);
   const estP95 = Math.min(1.3, srgbToLinear(p95) * expGain);
   const estP05 = Math.max(0, srgbToLinear(p05) * expGain);
 
-  // 2. Highlights & Shadows (protect very-light skin highlights, preserve deep-skin richness)
+  // Respect existing autoBase tone compression so we don't stack double shadow lift / highlight crush
+  const baseShadowLoad = autoBaseEnabled ? autoBase.shadowLift : 0;
+  const baseHiLoad = autoBaseEnabled ? autoBase.highlightRecovery : 0;
+
+  // 2. Highlights & Shadows (gentle recovery only — keep sparkle and depth, never gray flatness!)
   let highlights = 0;
-  if (estP99 > 0.84 || isBacklit || skinTone?.category === 'very-light') {
-    highlights = -clamp(
-      Math.round((estP99 - 0.6) * 76 + (isBacklit ? 18 : 0) + (skinTone?.category === 'very-light' ? 10 : 0)),
-      8,
-      72,
-    );
-  } else if (estP95 < 0.42 && !isNight) {
-    highlights = Math.round((0.52 - estP95) * 38);
+  if (estP99 > 0.88 || isBacklit) {
+    const rawHi = Math.round((estP99 - 0.68) * 52 + (isBacklit ? 14 : 0) - baseHiLoad * 36);
+    highlights = rawHi > 4 ? -clamp(rawHi, 6, 38) : 0;
+  } else if (estP95 < 0.5 && !isNight) {
+    highlights = clamp(Math.round((0.58 - estP95) * 44), 6, 24);
   }
 
   let shadows = 0;
-  if (p25 < 0.28 || isBacklit) {
-    const deepBoost = skinTone && (skinTone.category === 'deep' || skinTone.category === 'dark') ? 10 : 0;
-    shadows = clamp(Math.round((0.32 - p25) * 155 + (isBacklit ? 22 : 0) + deepBoost), 0, 66);
+  if (p25 < 0.26 || isBacklit) {
+    const rawSh = Math.round((0.29 - p25) * 110 + (isBacklit ? 16 : 0) - baseShadowLoad * 52);
+    shadows = rawSh > 4 ? clamp(rawSh, 6, 40) : 0;
   } else if (p05 > 0.14 && !isNight && !isHighKey) {
-    shadows = -clamp(Math.round((p05 - 0.1) * 75), 0, 20);
+    shadows = -clamp(Math.round((p05 - 0.1) * 70), 4, 22);
   }
   if (isNight) {
-    shadows = clamp(Math.round(shadows * 0.65), 0, 42);
+    shadows = clamp(Math.round(shadows * 0.6), 0, 26);
   }
 
-  // 3. Whites & Blacks
+  // 3. Whites & Blacks (establish clean white sparkle & rich black anchor so image pops!)
   let whites = 0;
-  if (p99 < 0.91 && !isNight) {
-    whites = clamp(Math.round((0.94 - p99) * 110), 0, skinTone?.category === 'very-light' ? 24 : 44);
-  } else if (estP99 > 1.05) {
-    whites = -clamp(Math.round((estP99 - 1.0) * 65), 0, 32);
+  if (p99 < 0.94 && !isNight) {
+    whites = clamp(Math.round((0.96 - p99) * 125 + 8), 8, skinTone?.category === 'very-light' ? 28 : 42);
+  } else if (estP99 > 1.1) {
+    whites = -clamp(Math.round((estP99 - 1.05) * 40), 4, 18);
+  } else if (!isNight) {
+    whites = 10;
   }
 
   let blacks = 0;
-  if (p01 > 0.045) {
-    blacks = -clamp(Math.round((p01 - 0.025) * 200), 0, skinTone?.category === 'deep' ? 28 : 46);
-  } else if (estP05 < 0.008 && !isNight) {
-    blacks = clamp(Math.round((0.015 - estP05) * 1300), 0, 26);
+  if (p01 > 0.03) {
+    blacks = -clamp(Math.round((p01 - 0.012) * 210 + 8), 8, skinTone?.category === 'deep' ? 26 : 38);
+  } else if (estP05 < 0.005 && !isNight) {
+    blacks = clamp(Math.round((0.01 - estP05) * 800), 4, 14);
+  } else {
+    blacks = -10;
   }
 
-  // 4. Contrast, Dehaze & Clarity (keep portraits smooth & flattering)
-  let contrast = 0;
-  if (dynRange < 0.56) {
-    contrast = clamp(Math.round((0.64 - dynRange) * 54), 4, 22);
-  } else if (dynRange > 0.84) {
-    contrast = -clamp(Math.round((dynRange - 0.82) * 38), 0, 14);
+  // 4. Contrast, Dehaze & Clarity (bright crisp pop with natural texture)
+  let contrast = 12;
+  if (dynRange < 0.62) {
+    contrast = clamp(Math.round((0.72 - dynRange) * 65 + 10), 12, 26);
+  } else if (dynRange > 0.86) {
+    contrast = 6;
   }
-  const dehaze = p05 > 0.1 && dynRange < 0.62 ? clamp(Math.round((p05 - 0.08) * 135), 0, 26) : 0;
-  const clarity = hasPortrait ? 2 : isNight ? 10 : clamp(Math.round((0.7 - dynRange) * 30 + 6), 4, 18);
+  if (autoBaseEnabled && (baseShadowLoad > 0.18 || baseHiLoad > 0.24)) {
+    // Restore punch if RAW auto-develop compressed dynamic range
+    contrast = clamp(contrast + 6, 12, 28);
+    blacks = Math.min(blacks, -14);
+  }
+
+  const dehaze = p05 > 0.08 && dynRange < 0.68 ? clamp(Math.round((p05 - 0.06) * 130 + 6), 6, 24) : dynRange < 0.56 ? 8 : 0;
+  const clarity = hasPortrait ? 6 : isNight ? 12 : clamp(Math.round((0.74 - dynRange) * 32 + 10), 8, 22);
 
   // 5. Skin-safe White Balance
   let warmth = 0;
   let tint = 0;
   if (wbW > 14) {
     const solved = solveWhiteBalanceFromLinear(wbR / wbW, wbG / wbW, wbB / wbW);
-    const wbStrength = skinTone ? 0.28 : isNight ? 0.24 : scene.scene === 'bright_sun' ? 0.32 : hasPortrait ? 0.38 : 0.58;
-    warmth = clamp(Math.round(solved.warmth * wbStrength), -48, 48);
-    tint = clamp(Math.round(solved.tint * Math.max(wbStrength, 0.45)), -55, 55);
+    const wbStrength = skinTone ? 0.28 : isNight ? 0.24 : scene.scene === 'bright_sun' ? 0.32 : hasPortrait ? 0.38 : 0.55;
+    warmth = clamp(Math.round(solved.warmth * wbStrength), -45, 45);
+    tint = clamp(Math.round(solved.tint * Math.max(wbStrength, 0.45)), -50, 50);
     if (Math.abs(warmth) <= 2) warmth = 0;
     if (Math.abs(tint) <= 2) tint = 0;
   }
 
-  // 6. Vibrance & Saturation
-  let vibrance = 0;
-  if (avgSat < 0.38) {
-    vibrance = clamp(Math.round((0.42 - avgSat) * 90), 5, hasPortrait ? 16 : 32);
-  } else if (avgSat > 0.62) {
-    vibrance = -clamp(Math.round((avgSat - 0.58) * 52), 0, 18);
+  // 6. Vibrance & Saturation (lively, ready-to-share pop without neon skin)
+  let vibrance = 14;
+  if (avgSat < 0.42) {
+    vibrance = clamp(Math.round((0.46 - avgSat) * 95 + 10), 12, hasPortrait ? 22 : 34);
+  } else if (avgSat > 0.64) {
+    vibrance = -clamp(Math.round((avgSat - 0.6) * 40), 0, 14);
   }
-  const saturation = avgSat < 0.22 ? 5 : avgSat > 0.68 ? -8 : 0;
-  const sharpen = hasPortrait ? 10 : 14;
+  const saturation = avgSat < 0.24 ? 8 : avgSat < 0.36 ? 4 : avgSat > 0.68 ? -6 : 0;
+  const sharpen = hasPortrait ? 16 : 22;
 
   const parts: string[] = [];
-  if (skinTone) parts.push(`${skinTone.label} skin`);
   if (Math.abs(exposure) >= 0.05) parts.push(`${exposure > 0 ? '+' : ''}${exposure.toFixed(2)} EV`);
-  if (Math.abs(highlights) >= 5) parts.push(`${highlights > 0 ? '+' : ''}${highlights} Hi`);
-  if (Math.abs(shadows) >= 5) parts.push(`${shadows > 0 ? '+' : ''}${shadows} Sh`);
-  if (Math.abs(warmth) >= 4) parts.push(`${warmth > 0 ? '+' : ''}${warmth} Temp`);
-  if (Math.abs(vibrance) >= 5) parts.push(`${vibrance > 0 ? '+' : ''}${vibrance} Vib`);
+  if (contrast >= 8) parts.push(`+${contrast} Con`);
+  if (whites >= 6) parts.push(`+${whites} Wht`);
+  if (blacks <= -6) parts.push(`${blacks} Blk`);
+  if (vibrance >= 8) parts.push(`+${vibrance} Vib`);
+  if (Math.abs(highlights) >= 6) parts.push(`${highlights > 0 ? '+' : ''}${highlights} Hi`);
+  if (Math.abs(shadows) >= 6) parts.push(`${shadows > 0 ? '+' : ''}${shadows} Sh`);
 
   return {
     patch: {
@@ -265,7 +276,7 @@ export function computeAutoEdit(
       dehaze,
       sharpen,
     },
-    summary: parts.length > 0 ? `Auto balanced: ${parts.slice(0, 4).join(', ')}` : 'Already well balanced',
+    summary: parts.length > 0 ? `Bright pop: ${parts.slice(0, 4).join(', ')}` : 'Clean bright balance applied',
   };
 }
 
