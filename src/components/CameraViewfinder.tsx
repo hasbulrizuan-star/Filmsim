@@ -2868,7 +2868,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     manualSettings.mode === 'manual' ||
     compEnabledCount > 0 ||
     captureMode === 'final' ||
-    selectedProfileId !== 'natural';
+    selectedProfileId !== 'natural' ||
+    llmSettings.enabled;
 
   // Exact 1:1 WYSIWYG viewfinder frame size inside vfContainerRef
   const vfFrameRect = useMemo(() => {
@@ -3080,18 +3081,20 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
               {/* Sheet Tab Navigation with sliding compositor indicator */}
               <div className="flex items-center justify-between gap-2 px-3 pt-3 pb-2 border-b border-white/[0.08]">
                 {(() => {
-                  const tabs: Array<{ id: OptionsTab; label: string }> = [
-                    { id: 'quick', label: 'General' },
+                  const tabs: Array<{ id: OptionsTab; label: string; shortLabel: string }> = [
+                    { id: 'quick', label: 'General', shortLabel: 'Gen' },
                     {
                       id: 'exposure',
                       label: manualSettings.mode === 'manual' ? 'Exp · M' : 'Exposure',
+                      shortLabel: manualSettings.mode === 'manual' ? 'Exp·M' : 'Exp',
                     },
                     {
                       id: 'compute',
                       label: compEnabledCount > 0 ? `HDR · ${compEnabledCount}` : 'Compute',
+                      shortLabel: compEnabledCount > 0 ? `HDR·${compEnabledCount}` : 'HDR',
                     },
-                    { id: 'film', label: 'Film' },
-                    { id: 'ai', label: llmSettings.enabled ? 'AI · On' : 'AI' },
+                    { id: 'film', label: 'Film', shortLabel: 'Film' },
+                    { id: 'ai', label: llmSettings.enabled ? 'AI · On' : 'AI', shortLabel: llmSettings.enabled ? 'AI·On' : 'AI' },
                   ];
                   const activeTabIdx = Math.max(
                     0,
@@ -3117,13 +3120,14 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                             role="tab"
                             aria-selected={isActive}
                             onClick={() => setOptionsTab(tab.id)}
-                            className={`relative z-10 min-h-[34px] px-1 rounded-lg text-[10px] sm:text-[11px] font-medium transition-colors duration-150 whitespace-nowrap truncate ${
+                            className={`relative z-10 min-h-[34px] px-0.5 sm:px-1 rounded-lg text-[10px] sm:text-[11px] font-medium transition-colors duration-150 whitespace-nowrap truncate ${
                               isActive
                                 ? 'text-[#09090b]'
                                 : 'text-[#a1a1aa] hover:text-white'
                             }`}
                           >
-                            {tab.label}
+                            <span className="sm:hidden">{tab.shortLabel}</span>
+                            <span className="hidden sm:inline">{tab.label}</span>
                           </button>
                         );
                       })}
@@ -3616,8 +3620,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                       </div>
                     </div>
 
-                    {/* Quick Summary Row: jump directly to Exposure / Compute / Film */}
-                    <div className="grid grid-cols-3 gap-2 pt-3 border-t border-white/[0.08]">
+                    {/* Quick Summary Row: jump directly to Exposure / Compute / Film / AI */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-3 border-t border-white/[0.08]">
                       <button
                         type="button"
                         onClick={() => setOptionsTab('exposure')}
@@ -3646,6 +3650,20 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                         <span className="block text-[10px] text-[#8a8a93]">Film look</span>
                         <span className="block text-xs font-medium text-[#f4f4f5] truncate">
                           {activeFilmProfile?.shortName || 'None'}
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setOptionsTab('ai')}
+                        className="min-h-[44px] px-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] text-left transition-colors"
+                      >
+                        <span className="block text-[10px] text-[#8a8a93]">AI / LLM</span>
+                        <span
+                          className={`block text-xs font-medium truncate ${
+                            llmSettings.enabled ? 'text-[#f6b73c]' : 'text-[#a1a1aa]'
+                          }`}
+                        >
+                          {llmSettings.enabled ? 'On' : 'Off'}
                         </span>
                       </button>
                     </div>
@@ -4081,7 +4099,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
 
                 {/* TAB 5: AI / Local LLM Models (OFF by default) */}
                 {optionsTab === 'ai' && (
-                  <div className="max-h-[58dvh] overflow-y-auto pr-0.5">
+                  <div className="max-h-[58dvh] overflow-y-auto touch-pan-y overscroll-contain pr-0.5">
                     <LlmModelsSettingsBody
                       settings={llmSettings}
                       onChangeSettings={onChangeLlmSettings}

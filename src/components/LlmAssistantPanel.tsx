@@ -34,6 +34,7 @@ import {
   StoredLlmModel,
   testLlmEndpoint,
 } from '../engine/llmEngine';
+import { isAndroidBrowser } from '../engine/rawAndExif';
 import { LlmSettings } from '../engine/settings';
 
 interface ChatMessage {
@@ -276,7 +277,7 @@ export const LlmModelsSettingsBody: React.FC<LlmModelsBodyProps> = ({
       <input
         ref={fileInputRef}
         type="file"
-        accept=".gguf,.onnx,.task,.litertlm,.bin,.safetensors,.json"
+        accept={isAndroidBrowser() ? undefined : '.gguf,.onnx,.task,.litertlm,.bin,.safetensors,.json'}
         onChange={handleImportFile}
         className="hidden"
         aria-label="Choose local LLM model file"
@@ -883,7 +884,7 @@ export const LlmAssistantDrawer: React.FC<LlmAssistantDrawerProps> = ({
 
         {/* Body */}
         {tab === 'models' ? (
-          <div className="flex-1 min-h-0 overflow-y-auto p-4">
+          <div className="flex-1 min-h-0 overflow-y-auto touch-pan-y overscroll-contain p-4">
             <LlmModelsSettingsBody
               settings={settings}
               onChangeSettings={onChangeSettings}
@@ -947,7 +948,7 @@ export const LlmAssistantDrawer: React.FC<LlmAssistantDrawerProps> = ({
             </div>
 
             {/* Messages */}
-            <div className="flex-1 min-h-[160px] max-h-[38dvh] overflow-y-auto px-3 py-3 space-y-2.5">
+            <div className="flex-1 min-h-[160px] max-h-[38dvh] overflow-y-auto touch-pan-y overscroll-contain px-3 py-3 space-y-2.5">
               {messages.map((m) => (
                 <div
                   key={m.id}
