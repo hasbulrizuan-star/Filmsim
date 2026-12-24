@@ -400,7 +400,7 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
             <span aria-hidden="true" className="text-white/25">·</span>
             <span className="font-mono text-[11px] text-[#a1a1aa] truncate">
               {photo.sceneAnalysis.sceneLabel}
-              {photo.sceneAnalysis.meterEngine === 'ai' ? ' · AI' : ''}
+              {photo.sceneAnalysis.meterEngine === 'llm' ? ' · LLM' : ''}
             </span>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -408,7 +408,7 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
               type="button"
               onClick={onToggleMeteringOverlay}
               aria-pressed={showMeteringOverlay}
-              title="Show detected subject and skin-tone overlay"
+              title="Show LLM subject detection overlay"
               className={`min-w-[32px] min-h-[32px] rounded-lg border flex items-center justify-center transition-colors ${
                 showMeteringOverlay
                   ? 'bg-emerald-500/15 border-emerald-400/50 text-emerald-300'

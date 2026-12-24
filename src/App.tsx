@@ -12,6 +12,7 @@ import {
   Film,
   ImagePlus,
   Layers,
+  Loader2,
   Maximize2,
   Minimize2,
   Palette,
@@ -49,7 +50,12 @@ import { BrushToolSettings, MaskOverlay } from './components/MaskOverlay';
 import { LlmAssistantDrawer } from './components/LlmAssistantPanel';
 import { MeteringOverlay } from './components/MeteringOverlay';
 import { ToastStack } from './components/ToastStack';
-import { LlmAppAction } from './engine/llmEngine';
+import {
+  detectSubjectsWithLlm,
+  LlmAppAction,
+  runLlmAutoEdit,
+  runLlmRawAutoDevelop,
+} from './engine/llmEngine';
 import { computeAutoEdit } from './engine/autoEdit';
 import {
   buildCroppedCanvas,
@@ -95,7 +101,7 @@ import {
   setCachedMaskRaster,
 } from './engine/smartMasking';
 import { PROFILE_MAP } from './engine/profiles';
-import { analyzeSceneWithAi } from './engine/sceneMeter';
+import { solveExposureFromLlmDetection } from './engine/sceneMeter';
 import {
   CameraCaptureMode,
   LlmSettings,
@@ -433,6 +439,9 @@ export function App() {
   const [llmSettings, setLlmSettings] = useState<LlmSettings>(() => loadLlmSettings());
   const [editorLlmOpen, setEditorLlmOpen] = useState(false);
   const [editorLlmTab, setEditorLlmTab] = useState<'chat' | 'models'>('chat');
+  const [llmAutoBusy, setLlmAutoBusy] = useState(false);
+  const [llmDetectBusy, setLlmDetectBusy] = useState(false);
+  const llmDevelopedIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     saveLlmSettings(llmSettings);
@@ -532,7 +541,7 @@ export function App() {
   const compareDownAtRef = useRef<number>(0);
   const croppedPreviewRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null);
   const croppedLinearRef = useRef<{ key: string; buffer: LinearHdrBuffer } | null>(null);
-  const aiMeteredIdsRef = useRef<Set<string>>(new Set());
+  const llmDetectedIdsRef = useRef<Set<string>>(new Set());
   const photosRef = useRef<PhotoItem[]>(photos);
   photosRef.current = photos;
 
@@ -572,22 +581,25 @@ export function App() {
     pushToast(`Final shots will save to ${dir}`, 'success', 2600);
   }, [persistCameraModePatch, pushToast]);
 
-  // Refine Smart Exposure asynchronously with MediaPipe human/skin/animal/object recognition
+  // Run LLM-powered multi-subject detection & smart exposure refinement when LLM is enabled
   useEffect(() => {
     if (appMode !== 'edit' || !activePhoto) return;
+    if (!llmSettings.enabled) return;
     const photoId = activePhoto.id;
     const source = activePhoto.previewCanvas;
     if (!source || source.width < 16 || source.height < 16) return;
-    if (activePhoto.sceneAnalysis.meterEngine === 'ai') return;
-    if (aiMeteredIdsRef.current.has(photoId)) return;
+
+    const detKey = `${photoId}|${llmSettings.activeSource}|${llmSettings.endpointUrl.trim()}|${llmSettings.endpointModel.trim()}`;
+    if (llmDetectedIdsRef.current.has(detKey)) return;
 
     let cancelled = false;
-
     const timer = window.setTimeout(() => {
-      aiMeteredIdsRef.current.add(photoId);
-      void analyzeSceneWithAi(source)
-        .then((refined) => {
-          if (cancelled || !refined) return;
+      llmDetectedIdsRef.current.add(detKey);
+      setLlmDetectBusy(true);
+      void detectSubjectsWithLlm(source, activePhoto.sceneAnalysis, llmSettings)
+        .then((detection) => {
+          if (cancelled || !detection) return;
+          const refined = solveExposureFromLlmDetection(source, detection);
           setPhotos((prev) =>
             prev.map((p) =>
               p.id === photoId
@@ -601,15 +613,84 @@ export function App() {
           );
         })
         .catch(() => {
-          // Keep the synchronous local CIE L*a*b* + ITA° baseline silently on failure
+          // Keep clean photometric baseline silently on error
+        })
+        .finally(() => {
+          if (!cancelled) setLlmDetectBusy(false);
         });
-    }, 120);
+    }, 180);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [appMode, activePhoto?.id, activePhoto?.previewCanvas, activePhoto?.sceneAnalysis.meterEngine]);
+  }, [
+    appMode,
+    activePhoto?.id,
+    activePhoto?.previewCanvas,
+    llmSettings.enabled,
+    llmSettings.activeSource,
+    llmSettings.endpointUrl,
+    llmSettings.endpointModel,
+    showMeteringOverlay,
+  ]);
+
+  // Refine RAW autoBase with the chosen LLM when LLM & auto-develop are enabled
+  useEffect(() => {
+    if (appMode !== 'edit' || !activePhoto) return;
+    if (!activePhoto.isRaw || !activePhoto.autoBaseEnabled) return;
+    if (!llmSettings.enabled || !llmSettings.autoDevelopEnabled) return;
+
+    const photoId = activePhoto.id;
+    const source = activePhoto.previewCanvas;
+    if (!source || source.width < 16 || source.height < 16) return;
+
+    const devKey = `${photoId}|${llmSettings.activeSource}|${llmSettings.activeModelId || ''}|${llmSettings.endpointModel || ''}`;
+    if (llmDevelopedIdsRef.current.has(devKey)) return;
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      llmDevelopedIdsRef.current.add(devKey);
+      void runLlmRawAutoDevelop(
+        source,
+        activePhoto.autoBase,
+        activePhoto.sceneAnalysis,
+        llmSettings,
+      )
+        .then((res) => {
+          if (cancelled) return;
+          setPhotos((prev) =>
+            prev.map((p) =>
+              p.id === photoId
+                ? {
+                    ...p,
+                    autoBase: res.autoBase,
+                  }
+                : p,
+            ),
+          );
+          pushToast(`${res.providerLabel}: ${res.summary}`, 'info', 2600);
+        })
+        .catch(() => {
+          // Keep baseline RAW autoBase silently if LLM auto-develop fails
+        });
+    }, 240);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    appMode,
+    activePhoto?.id,
+    activePhoto?.isRaw,
+    activePhoto?.autoBaseEnabled,
+    activePhoto?.previewCanvas,
+    activePhoto?.autoBase,
+    activePhoto?.sceneAnalysis,
+    llmSettings,
+    pushToast,
+  ]);
 
   // Build effective preview source (uncropped when actively adjusting crop frame; cropped otherwise)
   const getPreviewSource = useCallback(
@@ -1050,14 +1131,7 @@ export function App() {
             }
           }
 
-          if (autoBaseEnabled && previewCanvas.width >= 16 && previewCanvas.height >= 16) {
-            try {
-              const refined = await analyzeSceneWithAi(previewCanvas);
-              if (refined) autoBase = refined.autoBase;
-            } catch {
-              // Keep baseline smart exposure
-            }
-          }
+          // Subject detection & smart exposure refinement now run asynchronously via LLM in edit mode
 
           if (decoded.isRaw && decoded.rawSource === 'decoded') {
             fullLinear = (await decodeRawLinearFullRes(job.file)) ?? decoded.linearPreview;
@@ -1334,39 +1408,82 @@ export function App() {
     [updateActiveRecipe],
   );
 
-  // 1-Click Auto Edit (balances exposure, tone, WB, vibrance, clarity, dehaze, sharpen)
+  // 1-Click Auto Edit (uses chosen LLM when enabled + autoEditEnabled, else instant local CIE L*a*b* balance)
   const handleOneClickAutoEdit = useCallback(() => {
     if (!activePhoto) return;
-    const result = computeAutoEdit(
+    const targetId = activePhoto.id;
+
+    const applyEditPatch = (
+      patch: Partial<Adjustments>,
+      summary: string,
+      profileId?: FilmProfileId,
+    ) => {
+      setPhotos((prev) =>
+        prev.map((item) => {
+          if (item.id !== targetId) return item;
+          const nextRecipe = cloneRecipe(item.recipe);
+          nextRecipe.adjustments = {
+            ...nextRecipe.adjustments,
+            ...patch,
+          };
+          if (profileId && PROFILE_MAP[profileId]) {
+            nextRecipe.profileId = profileId;
+            if (PROFILE_MAP[profileId].isMono) {
+              nextRecipe.adjustments.saturation = Math.min(nextRecipe.adjustments.saturation, 0);
+            }
+          }
+          const sliced = item.history.slice(0, item.historyIndex + 1);
+          const history = [...sliced, cloneRecipe(nextRecipe)].slice(-MAX_HISTORY);
+          return {
+            ...item,
+            recipe: nextRecipe,
+            autoEdited: true,
+            history,
+            historyIndex: history.length - 1,
+            status: 'auto-adjusted',
+          };
+        }),
+      );
+      setWbPickMode(false);
+      pushToast(summary, 'success', 2800);
+    };
+
+    if (!llmSettings.enabled || !llmSettings.autoEditEnabled) {
+      const result = computeAutoEdit(
+        activePhoto.previewCanvas,
+        activePhoto.autoBase,
+        activePhoto.autoBaseEnabled,
+        activePhoto.sceneAnalysis,
+      );
+      applyEditPatch(result.patch, result.summary);
+      return;
+    }
+
+    if (llmAutoBusy) return;
+    setLlmAutoBusy(true);
+    void runLlmAutoEdit(
       activePhoto.previewCanvas,
       activePhoto.autoBase,
       activePhoto.autoBaseEnabled,
       activePhoto.sceneAnalysis,
-    );
-    const targetId = activePhoto.id;
-    setPhotos((prev) =>
-      prev.map((item) => {
-        if (item.id !== targetId) return item;
-        const nextRecipe = cloneRecipe(item.recipe);
-        nextRecipe.adjustments = {
-          ...nextRecipe.adjustments,
-          ...result.patch,
-        };
-        const sliced = item.history.slice(0, item.historyIndex + 1);
-        const history = [...sliced, cloneRecipe(nextRecipe)].slice(-MAX_HISTORY);
-        return {
-          ...item,
-          recipe: nextRecipe,
-          autoEdited: true,
-          history,
-          historyIndex: history.length - 1,
-          status: 'auto-adjusted',
-        };
-      }),
-    );
-    setWbPickMode(false);
-    pushToast(result.summary, 'success', 2800);
-  }, [activePhoto, pushToast]);
+      llmSettings,
+    )
+      .then((res) => {
+        applyEditPatch(res.patch, `${res.providerLabel}: ${res.summary}`, res.profileId);
+      })
+      .catch(() => {
+        const fallback = computeAutoEdit(
+          activePhoto.previewCanvas,
+          activePhoto.autoBase,
+          activePhoto.autoBaseEnabled,
+          activePhoto.sceneAnalysis,
+        );
+        applyEditPatch(fallback.patch, fallback.summary);
+      })
+      .finally(() => {
+        setLlmAutoBusy(false);
+      });
+  }, [activePhoto, llmSettings, llmAutoBusy, pushToast]);
 
   const handleApplyWbPreset = useCallback(
     (warmth: number, tint: number) => {
@@ -2061,6 +2178,13 @@ export function App() {
   const handleToggleAutoBase = useCallback(() => {
     if (!activePhoto) return;
     const targetId = activePhoto.id;
+    const turningOn = !activePhoto.autoBaseEnabled;
+    if (turningOn && llmSettings.enabled && llmSettings.autoDevelopEnabled) {
+      const prefix = `${targetId}|`;
+      for (const k of Array.from(llmDevelopedIdsRef.current)) {
+        if (k.startsWith(prefix)) llmDevelopedIdsRef.current.delete(k);
+      }
+    }
     setPhotos((prev) =>
       prev.map((item) =>
         item.id === targetId
@@ -2072,7 +2196,7 @@ export function App() {
           : item,
       ),
     );
-  }, [activePhoto]);
+  }, [activePhoto, llmSettings.enabled, llmSettings.autoDevelopEnabled]);
 
   const handleSelectLut = useCallback(
     (lutId: string | null) => {
@@ -3079,10 +3203,19 @@ export function App() {
                 <button
                   type="button"
                   onClick={handleOneClickAutoEdit}
-                  title="1-click auto balance exposure and color"
-                  className="min-h-[36px] px-3 rounded-xl bg-white/[0.09] hover:bg-white/[0.15] lg:bg-[#e85d2a] lg:hover:bg-[#f06d3d] active:scale-[0.97] text-white text-xs font-medium flex items-center gap-1.5 transition-all whitespace-nowrap"
+                  disabled={llmAutoBusy}
+                  title={
+                    llmSettings.enabled && llmSettings.autoEditEnabled
+                      ? '1-click LLM auto balance exposure, tone, and color'
+                      : '1-click auto balance exposure and color'
+                  }
+                  className="min-h-[36px] px-3 rounded-xl bg-white/[0.09] hover:bg-white/[0.15] lg:bg-[#e85d2a] lg:hover:bg-[#f06d3d] active:scale-[0.97] text-white text-xs font-medium flex items-center gap-1.5 transition-all whitespace-nowrap disabled:opacity-60"
                 >
-                  <Sparkles className="w-3.5 h-3.5" />
+                  {llmAutoBusy ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Sparkles className="w-3.5 h-3.5" />
+                  )}
                   <span>Auto</span>
                 </button>
 
@@ -3137,9 +3270,14 @@ export function App() {
                     <button
                       type="button"
                       onClick={handleOneClickAutoEdit}
-                      className="min-h-[32px] px-2.5 rounded-lg bg-[#e85d2a] text-white text-xs font-medium flex items-center gap-1"
+                      disabled={llmAutoBusy}
+                      className="min-h-[32px] px-2.5 rounded-lg bg-[#e85d2a] text-white text-xs font-medium flex items-center gap-1 disabled:opacity-60"
                     >
-                      <Sparkles className="w-3.5 h-3.5" />
+                      {llmAutoBusy ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <Sparkles className="w-3.5 h-3.5" />
+                      )}
                       Auto
                     </button>
                     <button
@@ -3326,6 +3464,8 @@ export function App() {
                     visible={showMeteringOverlay && !compareOriginal && !wbPickMode && !isEditingCrop}
                     canvasRef={canvasRef}
                     analysis={activePhoto.sceneAnalysis}
+                    busy={llmDetectBusy}
+                    llmEnabled={llmSettings.enabled}
                   />
 
                   <MaskOverlay

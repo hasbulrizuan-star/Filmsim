@@ -312,12 +312,20 @@ export interface SubjectBox {
   h: number;
 }
 
+export interface DetectedSubject {
+  label: string;
+  kind: SubjectCategory;
+  box: SubjectBox;
+  confidence?: number;
+}
+
 export interface SceneAnalysis {
   scene: SceneKind;
   sceneLabel: string;
   explanation: string;
   subjectBox: SubjectBox | null;
   skinBox?: SubjectBox | null;
+  subjects?: DetectedSubject[];
   lightSources: LightSourceMark[];
   subjectLuma: number;
   targetLuma: number;
@@ -325,7 +333,7 @@ export interface SceneAnalysis {
   subjectType?: SubjectCategory;
   subjectDetail?: string;
   skinTone?: SkinToneAnalysis | null;
-  meterEngine?: 'ai' | 'local';
+  meterEngine?: 'llm' | 'ai' | 'local';
 }
 
 export interface LutData {

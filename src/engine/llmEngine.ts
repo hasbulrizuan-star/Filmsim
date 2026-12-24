@@ -1,3 +1,4 @@
+import { computeAutoEdit } from './autoEdit';
 import {
   CaptureFormat,
   CompPhotoOptions,
@@ -5,7 +6,17 @@ import {
   ManualCameraSettings,
 } from './nativeCamera';
 import { CameraAspectRatio, CameraCaptureMode, LlmSettings, SavedGridMode, SavedTimerMode } from './settings';
-import { Adjustments, FilmProfileId } from './types';
+import { LlmSubjectDetection } from './sceneMeter';
+import {
+  Adjustments,
+  AutoBase,
+  DetectedSubject,
+  FilmProfileId,
+  LightSourceMark,
+  SceneAnalysis,
+  SceneKind,
+  SubjectCategory,
+} from './types';
 
 export type LlmContextMode = 'camera' | 'editor';
 
@@ -1140,3 +1151,820 @@ export async function runLlmCommand(
       : undefined,
   };
 }
+
+// =============================================================================
+// IMAGE UNDERSTANDING: LLM-POWERED RAW AUTO-DEVELOP & 1-CLICK AUTO BALANCE
+// =============================================================================
+
+export interface ImageDigest {
+  p01: number;
+  p05: number;
+  p25: number;
+  p50: number;
+  p75: number;
+  p95: number;
+  p99: number;
+  avgSat: number;
+  clippedHighlightsPct: number;
+  crushedShadowsPct: number;
+  topLuma: number;
+  centerLuma: number;
+  bottomLuma: number;
+  warmBias: number; // positive = warm/amber cast, negative = cool/blue cast
+  greenBias: number; // positive = green cast, negative = magenta cast
+  dynamicRange: number;
+  sceneLabel: string;
+  subjectType: string;
+  skinToneLabel: string | null;
+  isBacklit: boolean;
+  isGoldenWarm: boolean;
+  isHazy: boolean;
+  isNightScene: boolean;
+}
+
+function clampNum(v: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, v));
+}
+
+export function analyzeImageDigest(
+  canvas: HTMLCanvasElement,
+  scene: SceneAnalysis,
+): ImageDigest {
+  const sampleEdge = 128;
+  const scale = Math.min(1, sampleEdge / Math.max(canvas.width || 1, canvas.height || 1));
+  const w = Math.max(12, Math.round((canvas.width || 16) * scale));
+  const h = Math.max(12, Math.round((canvas.height || 16) * scale));
+
+  const tmp = document.createElement('canvas');
+  tmp.width = w;
+  tmp.height = h;
+  const ctx = tmp.getContext('2d', { willReadFrequently: true });
+  if (!ctx) {
+    return {
+      p01: 0.02, p05: 0.08, p25: 0.22, p50: 0.45, p75: 0.68, p95: 0.88, p99: 0.96,
+      avgSat: 0.3, clippedHighlightsPct: 0, crushedShadowsPct: 0,
+      topLuma: 0.5, centerLuma: 0.45, bottomLuma: 0.4,
+      warmBias: 0, greenBias: 0, dynamicRange: 0.8,
+      sceneLabel: scene.sceneLabel || 'Balanced',
+      subjectType: scene.subjectType || 'scenery',
+      skinToneLabel: scene.skinTone?.label ?? null,
+      isBacklit: false, isGoldenWarm: false, isHazy: false, isNightScene: false,
+    };
+  }
+  ctx.drawImage(canvas, 0, 0, w, h);
+  const data = ctx.getImageData(0, 0, w, h).data;
+  tmp.width = 0;
+  tmp.height = 0;
+
+  const n = w * h;
+  const hist = new Uint32Array(256);
+  let clippedHi = 0;
+  let crushedSh = 0;
+  let satSum = 0;
+  let rSum = 0;
+  let gSum = 0;
+  let bSum = 0;
+  let topSum = 0;
+  let topCnt = 0;
+  let ctrSum = 0;
+  let ctrCnt = 0;
+  let botSum = 0;
+  let botCnt = 0;
+
+  for (let y = 0; y < h; y++) {
+    const ny = y / Math.max(1, h - 1);
+    for (let x = 0; x < w; x++) {
+      const nx = x / Math.max(1, w - 1);
+      const o = (y * w + x) * 4;
+      const r = data[o] / 255;
+      const g = data[o + 1] / 255;
+      const b = data[o + 2] / 255;
+      const yVal = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      const bin = Math.min(255, Math.max(0, Math.round(yVal * 255)));
+      hist[bin]++;
+      if (yVal >= 0.965) clippedHi++;
+      if (yVal <= 0.025) crushedSh++;
+      const maxC = Math.max(r, g, b);
+      const minC = Math.min(r, g, b);
+      satSum += maxC > 0.02 ? (maxC - minC) / maxC : 0;
+      rSum += r;
+      gSum += g;
+      bSum += b;
+      if (ny < 0.34) {
+        topSum += yVal;
+        topCnt++;
+      } else if (ny > 0.66) {
+        botSum += yVal;
+        botCnt++;
+      }
+      if (nx > 0.28 && nx < 0.72 && ny > 0.28 && ny < 0.72) {
+        ctrSum += yVal;
+        ctrCnt++;
+      }
+    }
+  }
+
+  const pct = (p: number): number => {
+    const target = p * n;
+    let acc = 0;
+    for (let i = 0; i < 256; i++) {
+      acc += hist[i];
+      if (acc >= target) return i / 255;
+    }
+    return 1;
+  };
+
+  const p01 = pct(0.01);
+  const p05 = pct(0.05);
+  const p25 = pct(0.25);
+  const p50 = pct(0.5);
+  const p75 = pct(0.75);
+  const p95 = pct(0.95);
+  const p99 = pct(0.99);
+  const avgR = rSum / n;
+  const avgG = gSum / n;
+  const avgB = bSum / n;
+  const topLuma = topCnt > 0 ? topSum / topCnt : p50;
+  const centerLuma = ctrCnt > 0 ? ctrSum / ctrCnt : p50;
+  const bottomLuma = botCnt > 0 ? botSum / botCnt : p50;
+  const warmBias = Number((avgR - avgB).toFixed(3));
+  const greenBias = Number((avgG - (avgR + avgB) * 0.5).toFixed(3));
+  const dynamicRange = Number((p95 - p05).toFixed(3));
+  const avgSat = Number((satSum / n).toFixed(3));
+
+  const isBacklit =
+    scene.scene === 'backlit' ||
+    (topLuma > centerLuma + 0.22 && centerLuma < 0.42);
+  const isGoldenWarm = warmBias > 0.085 && p95 > 0.72 && avgSat > 0.24;
+  const isHazy = p05 > 0.11 && dynamicRange < 0.58;
+  const isNightScene =
+    scene.scene === 'night_lights' ||
+    scene.scene === 'low_key' ||
+    (p50 < 0.23 && p75 < 0.36);
+
+  return {
+    p01: Number(p01.toFixed(3)),
+    p05: Number(p05.toFixed(3)),
+    p25: Number(p25.toFixed(3)),
+    p50: Number(p50.toFixed(3)),
+    p75: Number(p75.toFixed(3)),
+    p95: Number(p95.toFixed(3)),
+    p99: Number(p99.toFixed(3)),
+    avgSat,
+    clippedHighlightsPct: Number(((clippedHi / n) * 100).toFixed(1)),
+    crushedShadowsPct: Number(((crushedSh / n) * 100).toFixed(1)),
+    topLuma: Number(topLuma.toFixed(3)),
+    centerLuma: Number(centerLuma.toFixed(3)),
+    bottomLuma: Number(bottomLuma.toFixed(3)),
+    warmBias,
+    greenBias,
+    dynamicRange,
+    sceneLabel: scene.sceneLabel || 'Balanced',
+    subjectType: scene.subjectType || 'scenery',
+    skinToneLabel: scene.skinTone?.label ?? null,
+    isBacklit,
+    isGoldenWarm,
+    isHazy,
+    isNightScene,
+  };
+}
+
+function encodeCompactJpegBase64(canvas: HTMLCanvasElement, maxEdge = 384): string | null {
+  try {
+    const scale = Math.min(1, maxEdge / Math.max(canvas.width || 1, canvas.height || 1));
+    const w = Math.max(16, Math.round((canvas.width || 32) * scale));
+    const h = Math.max(16, Math.round((canvas.height || 32) * scale));
+    const tmp = document.createElement('canvas');
+    tmp.width = w;
+    tmp.height = h;
+    const ctx = tmp.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(canvas, 0, 0, w, h);
+    const dataUrl = tmp.toDataURL('image/jpeg', 0.74);
+    tmp.width = 0;
+    tmp.height = 0;
+    const comma = dataUrl.indexOf(',');
+    return comma >= 0 ? dataUrl.slice(comma + 1) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function callEndpointVisionJson(
+  systemPrompt: string,
+  userPrompt: string,
+  settings: LlmSettings,
+  base64Jpeg: string | null,
+): Promise<{ parsed: Record<string, unknown>; usedVision: boolean }> {
+  const base = settings.endpointUrl.trim().replace(/\/+$/, '');
+  const model = settings.endpointModel.trim() || 'qwen2.5:0.5b';
+
+  const sendAttempt = async (withImage: boolean): Promise<Record<string, unknown> | null> => {
+    const ctrl = new AbortController();
+    const timer = window.setTimeout(() => ctrl.abort(), 22000);
+    try {
+      if (!base.endsWith('/v1')) {
+        const msg: Record<string, unknown> = { role: 'user', content: userPrompt };
+        if (withImage && base64Jpeg) {
+          msg.images = [base64Jpeg];
+        }
+        const r = await fetch(`${base}/api/chat`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
+          body: JSON.stringify({
+            model,
+            stream: false,
+            format: 'json',
+            messages: [
+              { role: 'system', content: systemPrompt },
+              msg,
+            ],
+          }),
+        });
+        if (!r.ok) return null;
+        const data = (await r.json()) as { message?: { content?: string } };
+        return extractAnyJsonObject(data.message?.content ?? '');
+      }
+
+      const v1Base = base.endsWith('/v1') ? base : `${base}/v1`;
+      const content: unknown =
+        withImage && base64Jpeg
+          ? [
+              { type: 'text', text: userPrompt },
+              {
+                type: 'image_url',
+                image_url: { url: `data:image/jpeg;base64,${base64Jpeg}` },
+              },
+            ]
+          : userPrompt;
+      const r2 = await fetch(`${v1Base}/chat/completions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
+        body: JSON.stringify({
+          model,
+          temperature: 0.15,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content },
+          ],
+        }),
+      });
+      if (!r2.ok) return null;
+      const data2 = (await r2.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      return extractAnyJsonObject(data2.choices?.[0]?.message?.content ?? '');
+    } catch {
+      return null;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  };
+
+  if (base64Jpeg) {
+    const withImg = await sendAttempt(true);
+    if (withImg) return { parsed: withImg, usedVision: true };
+  }
+  const textOnly = await sendAttempt(false);
+  if (textOnly) return { parsed: textOnly, usedVision: false };
+  throw new Error('Local runtime did not return valid JSON.');
+}
+
+function extractAnyJsonObject(text: string): Record<string, unknown> | null {
+  const trimmed = text.trim();
+  const candidates = [trimmed];
+  const fence = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fence) candidates.unshift(fence[1].trim());
+  const s = trimmed.indexOf('{');
+  const e = trimmed.lastIndexOf('}');
+  if (s >= 0 && e > s) candidates.push(trimmed.slice(s, e + 1));
+  for (const c of candidates) {
+    try {
+      const obj = JSON.parse(c) as unknown;
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        return obj as Record<string, unknown>;
+      }
+    } catch {
+      // next candidate
+    }
+  }
+  return null;
+}
+
+export interface LlmRawAutoDevelopResult {
+  autoBase: AutoBase;
+  summary: string;
+  providerLabel: string;
+}
+
+function builtinDevelopFromDigest(base: AutoBase, d: ImageDigest): { autoBase: AutoBase; summary: string } {
+  let ev = base.ev;
+  let warmth = base.warmth;
+  let shadowLift = base.shadowLift;
+  let highlightRecovery = base.highlightRecovery;
+  const reasons: string[] = [];
+
+  if (d.isBacklit) {
+    shadowLift = Math.max(shadowLift, 0.34);
+    highlightRecovery = Math.max(highlightRecovery, 0.42);
+    ev = clampNum(ev + 0.18, -1.2, 1.8);
+    reasons.push('backlit subject');
+  } else if (d.isNightScene) {
+    shadowLift = clampNum(Math.min(shadowLift, 0.22), 0.04, 0.26);
+    highlightRecovery = Math.max(highlightRecovery, 0.36);
+    ev = clampNum(Math.min(ev, 0.85), -0.4, 1.0);
+    reasons.push('night mood preserved');
+  } else if (d.isGoldenWarm) {
+    warmth = clampNum(warmth + 6, -24, 24);
+    highlightRecovery = Math.max(highlightRecovery, 0.34);
+    reasons.push('golden light kept warm');
+  } else if (d.isHazy) {
+    shadowLift = Math.max(0.02, shadowLift * 0.65);
+    ev = clampNum(ev - 0.08, -1.2, 1.6);
+    reasons.push('haze depth tightened');
+  }
+
+  if (d.clippedHighlightsPct > 2.5) {
+    highlightRecovery = Math.max(highlightRecovery, 0.48);
+    ev = Math.min(ev, 0.9);
+    reasons.push('bright highlights protected');
+  }
+  if (d.crushedShadowsPct > 12 && !d.isNightScene) {
+    shadowLift = Math.max(shadowLift, 0.3);
+    reasons.push('crushed shadows opened');
+  }
+  if (d.skinToneLabel) {
+    reasons.push(`${d.skinToneLabel} skin protected`);
+  }
+
+  const label = reasons.length > 0 ? reasons.slice(0, 2).join(', ') : d.sceneLabel.toLowerCase();
+  return {
+    autoBase: {
+      ev: Number(clampNum(ev, -1.4, 1.9).toFixed(2)),
+      wbGain: base.wbGain,
+      warmth: Number(clampNum(warmth, -30, 30).toFixed(1)),
+      shadowLift: Number(clampNum(shadowLift, 0, 0.55).toFixed(2)),
+      highlightRecovery: Number(clampNum(highlightRecovery, 0, 0.65).toFixed(2)),
+    },
+    summary: `RAW auto-developed (${label})`,
+  };
+}
+
+/**
+ * Powers RAW auto-develop (`autoBase`) with the chosen LLM.
+ * - Local runtime endpoint: sends a compact 384px JPEG + photometric/spatial digest (retries text-only if non-vision).
+ * - Built-in / stored raw files: runs the enhanced scene-aware photometric reasoner instantly offline.
+ */
+export async function runLlmRawAutoDevelop(
+  canvas: HTMLCanvasElement,
+  base: AutoBase,
+  scene: SceneAnalysis,
+  settings: LlmSettings,
+): Promise<LlmRawAutoDevelopResult> {
+  const digest = analyzeImageDigest(canvas, scene);
+  const builtin = builtinDevelopFromDigest(base, digest);
+
+  if (settings.activeSource === 'endpoint' && settings.endpointUrl.trim()) {
+    const systemPrompt = [
+      'You are an expert RAW photo developer inside FilmSim Pocket.',
+      'Understand the scene, lighting direction, sky/subject contrast, skin tones, and mood, then output optimal natural RAW base development.',
+      'Return ONLY valid JSON:',
+      '{"ev":number(-1.4..1.9),"warmth":number(-30..30),"shadowLift":number(0..0.55),"highlightRecovery":number(0..0.65),"summary":"short plain sentence explaining what you see and did"}',
+    ].join('\n');
+    const userPrompt = `Baseline autoBase: ${JSON.stringify(builtin.autoBase)}\nImage telemetry: ${JSON.stringify(digest)}`;
+    try {
+      const b64 = encodeCompactJpegBase64(canvas, 384);
+      const { parsed, usedVision } = await callEndpointVisionJson(
+        systemPrompt,
+        userPrompt,
+        settings,
+        b64,
+      );
+      const nextBase: AutoBase = {
+        ev:
+          typeof parsed.ev === 'number' && Number.isFinite(parsed.ev)
+            ? Number(clampNum(parsed.ev, -1.4, 1.9).toFixed(2))
+            : builtin.autoBase.ev,
+        wbGain: base.wbGain,
+        warmth:
+          typeof parsed.warmth === 'number' && Number.isFinite(parsed.warmth)
+            ? Number(clampNum(parsed.warmth, -30, 30).toFixed(1))
+            : builtin.autoBase.warmth,
+        shadowLift:
+          typeof parsed.shadowLift === 'number' && Number.isFinite(parsed.shadowLift)
+            ? Number(clampNum(parsed.shadowLift, 0, 0.55).toFixed(2))
+            : builtin.autoBase.shadowLift,
+        highlightRecovery:
+          typeof parsed.highlightRecovery === 'number' && Number.isFinite(parsed.highlightRecovery)
+            ? Number(clampNum(parsed.highlightRecovery, 0, 0.65).toFixed(2))
+            : builtin.autoBase.highlightRecovery,
+      };
+      const sum =
+        typeof parsed.summary === 'string' && parsed.summary.trim()
+          ? parsed.summary.trim()
+          : builtin.summary;
+      return {
+        autoBase: nextBase,
+        summary: sum,
+        providerLabel: `${settings.endpointModel || 'Local Runtime'}${usedVision ? ' (vision)' : ''}`,
+      };
+    } catch {
+      return {
+        autoBase: builtin.autoBase,
+        summary: builtin.summary,
+        providerLabel: 'Built-in fallback',
+      };
+    }
+  }
+
+  return {
+    autoBase: builtin.autoBase,
+    summary: builtin.summary,
+    providerLabel:
+      settings.activeSource === 'builtin'
+        ? 'Built-in Scene AI'
+        : 'Built-in Scene AI (offline)',
+  };
+}
+
+export interface LlmAutoEditResult {
+  patch: Partial<Adjustments>;
+  profileId?: FilmProfileId;
+  summary: string;
+  providerLabel: string;
+}
+
+const VALID_PROFILE_IDS = new Set<FilmProfileId>([
+  'natural',
+  'classic-chrome',
+  'velvia-50',
+  'portra-400',
+  'gold-200',
+  'cinestill-800t',
+  'acros-100',
+  'trix-400',
+  'nostalgic-neg',
+]);
+
+/**
+ * Powers the 1-Click Auto button with the chosen LLM.
+ * Starts from skin-safe photometric `computeAutoEdit` baseline and refines every slider
+ * using image understanding (vision on capable local endpoints, spatial/scene digest otherwise).
+ */
+export async function runLlmAutoEdit(
+  canvas: HTMLCanvasElement,
+  autoBase: AutoBase,
+  autoBaseEnabled: boolean,
+  scene: SceneAnalysis,
+  settings: LlmSettings,
+): Promise<LlmAutoEditResult> {
+  const baseEdit = computeAutoEdit(canvas, autoBase, autoBaseEnabled, scene);
+  const digest = analyzeImageDigest(canvas, scene);
+
+  // Enhanced Built-in scene-aware refinement over baseline computeAutoEdit
+  const smartPatch: Partial<Adjustments> = { ...baseEdit.patch };
+  const notes: string[] = [];
+  if (digest.isBacklit) {
+    smartPatch.shadows = Math.max(smartPatch.shadows ?? 0, 34);
+    smartPatch.highlights = Math.min(smartPatch.highlights ?? 0, -42);
+    smartPatch.exposure = Number(clampNum((smartPatch.exposure ?? 0) + 0.15, -1.5, 1.5).toFixed(2));
+    notes.push('backlit recovery');
+  } else if (digest.isGoldenWarm) {
+    smartPatch.warmth = clampNum((smartPatch.warmth ?? 0) + 8, -45, 45);
+    smartPatch.highlights = Math.min(smartPatch.highlights ?? 0, -28);
+    notes.push('warm golden light preserved');
+  } else if (digest.isHazy) {
+    smartPatch.dehaze = Math.max(smartPatch.dehaze ?? 0, 18);
+    smartPatch.contrast = Math.max(smartPatch.contrast ?? 0, 10);
+    notes.push('haze cleared');
+  } else if (digest.isNightScene) {
+    smartPatch.highlights = Math.min(smartPatch.highlights ?? 0, -32);
+    smartPatch.noiseReduction = Math.max(smartPatch.noiseReduction ?? 0, 18);
+    notes.push('night highlights tamed');
+  }
+  if (digest.clippedHighlightsPct > 2.5) {
+    smartPatch.highlights = Math.min(smartPatch.highlights ?? 0, -48);
+    smartPatch.whites = Math.min(smartPatch.whites ?? 0, -14);
+    notes.push('highlights saved');
+  }
+  if (digest.skinToneLabel) {
+    notes.push(`${digest.skinToneLabel} skin kept natural`);
+  }
+
+  const builtinSummary =
+    notes.length > 0
+      ? `Smart Auto: ${notes.slice(0, 3).join(', ')}`
+      : baseEdit.summary;
+
+  if (settings.activeSource === 'endpoint' && settings.endpointUrl.trim()) {
+    const systemPrompt = [
+      'You are an expert colorist inside FilmSim Pocket performing 1-click Auto Balance.',
+      'Look at the photo and telemetry, understand the subject, light, color cast, and mood, then refine the baseline sliders naturally (no over-processing).',
+      'Return ONLY valid JSON with any subset of:',
+      '{"exposure":(-2..2),"contrast":(-35..35),"highlights":(-85..60),"shadows":(-50..80),"whites":(-50..50),"blacks":(-50..50),"warmth":(-50..50),"tint":(-40..40),"vibrance":(-30..45),"saturation":(-25..25),"clarity":(-20..35),"dehaze":(-10..40),"sharpen":(0..45),"noiseReduction":(0..50),"profileId":"natural"|"classic-chrome"|"velvia-50"|"portra-400"|"gold-200"|"cinestill-800t"|"acros-100"|"trix-400"|"nostalgic-neg"(optional),"summary":"short plain sentence describing what you saw and adjusted"}',
+    ].join('\n');
+    const userPrompt = `Baseline adjustments: ${JSON.stringify(smartPatch)}\nImage telemetry: ${JSON.stringify(digest)}`;
+    try {
+      const b64 = encodeCompactJpegBase64(canvas, 384);
+      const { parsed, usedVision } = await callEndpointVisionJson(
+        systemPrompt,
+        userPrompt,
+        settings,
+        b64,
+      );
+      const nextPatch: Partial<Adjustments> = { ...smartPatch };
+      const applyNum = (
+        key: keyof Adjustments,
+        min: number,
+        max: number,
+        isFloat = false,
+      ) => {
+        const val = parsed[key];
+        if (typeof val === 'number' && Number.isFinite(val)) {
+          (nextPatch as Record<string, number>)[key] = isFloat
+            ? Number(clampNum(val, min, max).toFixed(2))
+            : Math.round(clampNum(val, min, max));
+        }
+      };
+      applyNum('exposure', -2, 2, true);
+      applyNum('contrast', -35, 35);
+      applyNum('highlights', -85, 60);
+      applyNum('shadows', -50, 80);
+      applyNum('whites', -50, 50);
+      applyNum('blacks', -50, 50);
+      applyNum('warmth', -50, 50);
+      applyNum('tint', -40, 40);
+      applyNum('vibrance', -30, 45);
+      applyNum('saturation', -25, 25);
+      applyNum('clarity', -20, 35);
+      applyNum('dehaze', -10, 40);
+      applyNum('sharpen', 0, 45);
+      applyNum('noiseReduction', 0, 50);
+
+      const maybeProfile =
+        typeof parsed.profileId === 'string' && VALID_PROFILE_IDS.has(parsed.profileId as FilmProfileId)
+          ? (parsed.profileId as FilmProfileId)
+          : undefined;
+
+      const sum =
+        typeof parsed.summary === 'string' && parsed.summary.trim()
+          ? parsed.summary.trim()
+          : builtinSummary;
+
+      return {
+        patch: nextPatch,
+        profileId: maybeProfile,
+        summary: sum,
+        providerLabel: `${settings.endpointModel || 'Local Runtime'}${usedVision ? ' (vision)' : ''}`,
+      };
+    } catch {
+      return {
+        patch: smartPatch,
+        summary: builtinSummary,
+        providerLabel: 'Built-in fallback',
+      };
+    }
+  }
+
+  return {
+    patch: smartPatch,
+    summary: builtinSummary,
+    providerLabel:
+      settings.activeSource === 'builtin'
+        ? 'Built-in Scene AI'
+        : 'Built-in Scene AI (offline)',
+  };
+}
+
+// ============================================================================
+// Vision-LLM Multi-Subject Detection (replaces old MediaPipe / blob heuristics)
+// ============================================================================
+
+const VALID_SCENE_KINDS = new Set<SceneKind>([
+  'balanced',
+  'portrait',
+  'animal',
+  'object',
+  'backlit',
+  'bright_sun',
+  'night_lights',
+  'high_key',
+  'low_key',
+  'landscape',
+]);
+
+const VALID_LIGHTING = new Set<LlmSubjectDetection['primaryLighting']>([
+  'even',
+  'backlit',
+  'night',
+  'golden',
+  'high_key',
+  'low_key',
+]);
+
+function normalizeSubjectKind(raw: unknown): SubjectCategory {
+  if (raw === 'human' || raw === 'animal' || raw === 'object' || raw === 'scenery') {
+    return raw;
+  }
+  const s = typeof raw === 'string' ? raw.toLowerCase() : '';
+  if (/person|human|man|woman|face|portrait|child|kid|people|selfie/.test(s)) return 'human';
+  if (/cat|dog|bird|animal|pet|horse|cow|sheep/.test(s)) return 'animal';
+  return 'object';
+}
+
+function sanitizeSubjects(raw: unknown): DetectedSubject[] {
+  if (!Array.isArray(raw)) return [];
+  const out: DetectedSubject[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const boxRaw = (rec.box && typeof rec.box === 'object' ? rec.box : rec) as Record<string, unknown>;
+    const x = typeof boxRaw.x === 'number' ? boxRaw.x : NaN;
+    const y = typeof boxRaw.y === 'number' ? boxRaw.y : NaN;
+    const w = typeof boxRaw.w === 'number' ? boxRaw.w : NaN;
+    const h = typeof boxRaw.h === 'number' ? boxRaw.h : NaN;
+    if (![x, y, w, h].every((v) => Number.isFinite(v))) continue;
+
+    // Support endpoints that return 0..1000 or 0..100 normalized boxes gracefully
+    const maxVal = Math.max(Math.abs(x), Math.abs(y), Math.abs(w), Math.abs(h));
+    const scale = maxVal > 1.5 ? (maxVal > 105 ? 1000 : 100) : 1;
+
+    const nx = clampNum(x / scale, 0, 0.94);
+    const ny = clampNum(y / scale, 0, 0.94);
+    const nw = clampNum(w / scale, 0.04, 1 - nx);
+    const nh = clampNum(h / scale, 0.04, 1 - ny);
+    // Reject degenerate full-frame boxes that add zero framing value
+    if (nw * nh > 0.94) continue;
+
+    const conf =
+      typeof rec.confidence === 'number' && Number.isFinite(rec.confidence)
+        ? clampNum(rec.confidence, 0, 1)
+        : 0.85;
+    if (conf < 0.35) continue;
+
+    const rawLabel = typeof rec.label === 'string' && rec.label.trim() ? rec.label.trim().slice(0, 28) : '';
+    const kind = normalizeSubjectKind(rec.kind ?? rawLabel);
+    const label =
+      rawLabel ||
+      (kind === 'human' ? 'Person' : kind === 'animal' ? 'Animal' : 'Object');
+
+    out.push({
+      label,
+      kind,
+      box: {
+        x: Number(nx.toFixed(4)),
+        y: Number(ny.toFixed(4)),
+        w: Number(nw.toFixed(4)),
+        h: Number(nh.toFixed(4)),
+      },
+      confidence: conf,
+    });
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
+function sanitizeLightSources(raw: unknown): LightSourceMark[] {
+  if (!Array.isArray(raw)) return [];
+  const out: LightSourceMark[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Record<string, unknown>;
+    const kind = rec.kind === 'sun' || rec.kind === 'lamp' ? rec.kind : null;
+    if (!kind) continue;
+    const x = typeof rec.x === 'number' ? rec.x : NaN;
+    const y = typeof rec.y === 'number' ? rec.y : NaN;
+    const r = typeof rec.r === 'number' ? rec.r : 0.05;
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(r)) continue;
+    const maxVal = Math.max(Math.abs(x), Math.abs(y));
+    const scale = maxVal > 1.5 ? (maxVal > 105 ? 1000 : 100) : 1;
+    out.push({
+      x: Number(clampNum(x / scale, 0.02, 0.98).toFixed(4)),
+      y: Number(clampNum(y / scale, 0.02, 0.98).toFixed(4)),
+      r: Number(clampNum(r / (scale > 1 ? scale : 1), 0.025, 0.14).toFixed(4)),
+      kind,
+    });
+    if (out.length >= 3) break;
+  }
+  return out;
+}
+
+/**
+ * Runs multi-subject detection & semantic scene classification using the user's chosen LLM.
+ * - Vision-capable local runtime server: returns accurate bounding boxes for ALL main subjects
+ *   (e.g., every person in a group selfie) and ONLY flags real suns/lamps—never bright cups,
+ *   mirror reflections, ceilings, or walls.
+ * - Text-only endpoints or Built-in engine: honestly returns empty `subjects` / `lightSources`
+ *   so the UI never draws fake or wrong bounding boxes.
+ */
+export async function detectSubjectsWithLlm(
+  canvas: HTMLCanvasElement,
+  sceneHint: SceneAnalysis,
+  settings: LlmSettings,
+): Promise<LlmSubjectDetection | null> {
+  if (!settings.enabled) return null;
+  if (canvas.width < 16 || canvas.height < 16) return null;
+
+  const digest = analyzeImageDigest(canvas, sceneHint);
+
+  if (settings.activeSource === 'endpoint' && settings.endpointUrl.trim()) {
+    const systemPrompt = [
+      'You are a precise computer-vision subject detector for a camera editor app.',
+      'Carefully inspect the photo and identify EVERY main foreground subject separately (for example, if there are 2 people in a selfie, return 2 separate person bounding boxes—do NOT merge them or drop one person).',
+      'Return normalized bounding boxes {x, y, w, h} in range 0..1 with top-left origin.',
+      'CRITICAL ANTI-ERROR RULES for lightSources:',
+      '- ONLY include a lightSource entry if you literally see the direct SUN disk or an actual glowing LAMP/BULB/FIXTURE.',
+      '- NEVER mark white coffee cups, plates, food, walls, ceilings, windows, mirrors, reflections, clothes, or bright skin as sun or lamp.',
+      '- If unsure, leave lightSources as an empty array [].',
+      'Return ONLY valid JSON matching this schema:',
+      '{"scene":"balanced|portrait|animal|object|backlit|bright_sun|night_lights|high_key|low_key|landscape","sceneLabel":"short 1-3 word title","primaryLighting":"even|backlit|night|golden|high_key|low_key","explanation":"1 concise honest sentence describing what is in the photo","subjects":[{"label":"Person","kind":"human|animal|object","box":{"x":0.1,"y":0.1,"w":0.3,"h":0.6},"confidence":0.95}],"lightSources":[{"kind":"sun|lamp","x":0.5,"y":0.1,"r":0.05}]}',
+    ].join('\n');
+
+    const userPrompt = `Image dimensions: ${canvas.width}x${canvas.height}. Photometric summary: ${JSON.stringify({
+      medianLuma: digest.p50,
+      dynamicRange: digest.dynamicRange,
+      isBacklit: digest.isBacklit,
+      isNightScene: digest.isNightScene,
+      isGoldenWarm: digest.isGoldenWarm,
+    })}`;
+
+    try {
+      const b64 = encodeCompactJpegBase64(canvas, 512);
+      const { parsed, usedVision } = await callEndpointVisionJson(
+        systemPrompt,
+        userPrompt,
+        settings,
+        b64,
+      );
+
+      const scene: SceneKind =
+        typeof parsed.scene === 'string' && VALID_SCENE_KINDS.has(parsed.scene as SceneKind)
+          ? (parsed.scene as SceneKind)
+          : digest.isNightScene
+            ? 'night_lights'
+            : digest.isBacklit
+              ? 'backlit'
+              : 'balanced';
+
+      const primaryLighting: LlmSubjectDetection['primaryLighting'] =
+        typeof parsed.primaryLighting === 'string' &&
+        VALID_LIGHTING.has(parsed.primaryLighting as LlmSubjectDetection['primaryLighting'])
+          ? (parsed.primaryLighting as LlmSubjectDetection['primaryLighting'])
+          : digest.isNightScene
+            ? 'night'
+            : digest.isBacklit
+              ? 'backlit'
+              : digest.isGoldenWarm
+                ? 'golden'
+                : 'even';
+
+      const subjects = usedVision ? sanitizeSubjects(parsed.subjects) : [];
+      const lightSources = usedVision ? sanitizeLightSources(parsed.lightSources) : [];
+
+      const sceneLabel =
+        typeof parsed.sceneLabel === 'string' && parsed.sceneLabel.trim()
+          ? parsed.sceneLabel.trim().slice(0, 28)
+          : subjects.some((s) => s.kind === 'human')
+            ? subjects.filter((s) => s.kind === 'human').length > 1
+              ? 'Group Portrait'
+              : 'Portrait'
+            : digest.sceneLabel;
+
+      const explanation =
+        typeof parsed.explanation === 'string' && parsed.explanation.trim()
+          ? parsed.explanation.trim()
+          : usedVision
+            ? `Detected ${subjects.length} subject${subjects.length === 1 ? '' : 's'}`
+            : 'Text-only LLM endpoint · connect a vision model for bounding boxes';
+
+      return {
+        scene,
+        sceneLabel,
+        explanation,
+        primaryLighting,
+        subjects,
+        lightSources,
+        usedVision,
+        providerLabel: settings.endpointModel || 'Local Runtime',
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  // Honest non-vision fallback: never invent wrong pixel boxes or fake Sun/Lamp marks
+  return {
+    scene: digest.isNightScene ? 'night_lights' : digest.isBacklit ? 'backlit' : 'balanced',
+    sceneLabel: digest.sceneLabel,
+    explanation: 'Connect a vision LLM server (Ollama / LM Studio) in AI / Models for bounding boxes',
+    primaryLighting: digest.isNightScene ? 'night' : digest.isBacklit ? 'backlit' : digest.isGoldenWarm ? 'golden' : 'even',
+    subjects: [],
+    lightSources: [],
+    usedVision: false,
+    providerLabel: settings.activeSource === 'builtin' ? 'Built-in LLM' : 'Offline LLM',
+  };
+}
+
+

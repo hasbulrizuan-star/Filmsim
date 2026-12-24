@@ -253,6 +253,10 @@ export interface LlmSettings {
   /** Automatically apply safe, undoable camera/editor actions parsed from prompts. */
   autoApplyActions: boolean;
   voiceEnabled: boolean;
+  /** When LLM is enabled, let it refine RAW auto-develop (autoBase). */
+  autoDevelopEnabled: boolean;
+  /** When LLM is enabled, let it power the 1-click Auto Balance button. */
+  autoEditEnabled: boolean;
 }
 
 export const DEFAULT_LLM_SETTINGS: LlmSettings = {
@@ -264,6 +268,8 @@ export const DEFAULT_LLM_SETTINGS: LlmSettings = {
   pauseDuringCapture: true,
   autoApplyActions: true,
   voiceEnabled: true,
+  autoDevelopEnabled: true,
+  autoEditEnabled: true,
 };
 
 const VALID_LLM_SOURCES: LlmSourceKind[] = ['builtin', 'local-file', 'downloaded', 'endpoint'];
@@ -298,6 +304,10 @@ export function loadLlmSettings(): LlmSettings {
         typeof p.autoApplyActions === 'boolean' ? p.autoApplyActions : true,
       voiceEnabled:
         typeof p.voiceEnabled === 'boolean' ? p.voiceEnabled : true,
+      autoDevelopEnabled:
+        typeof p.autoDevelopEnabled === 'boolean' ? p.autoDevelopEnabled : true,
+      autoEditEnabled:
+        typeof p.autoEditEnabled === 'boolean' ? p.autoEditEnabled : true,
     };
   } catch {
     return DEFAULT_LLM_SETTINGS;
