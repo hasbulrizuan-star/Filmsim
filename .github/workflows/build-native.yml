@@ -105,6 +105,7 @@ jobs:
 
               import android.Manifest;
               import android.app.Activity;
+              import android.app.ActivityManager;
               import android.content.ContentResolver;
               import android.content.ContentValues;
               import android.content.Context;
@@ -137,8 +138,11 @@ jobs:
               import android.hardware.camera2.CaptureResult;
               import android.hardware.camera2.DngCreator;
               import android.hardware.camera2.TotalCaptureResult;
+              import android.hardware.camera2.params.BlackLevelPattern;
+              import android.hardware.camera2.params.ColorSpaceTransform;
               import android.hardware.camera2.params.MeteringRectangle;
               import android.hardware.camera2.params.OutputConfiguration;
+              import android.hardware.camera2.params.RggbChannelVector;
               import android.hardware.camera2.params.SessionConfiguration;
               import android.hardware.camera2.params.StreamConfigurationMap;
               import android.media.ExifInterface;
@@ -410,6 +414,8 @@ jobs:
                       final int rawOrientation;
                       final CameraCharacteristics rawCc;
                       final List<byte[]> frames = new ArrayList<>();
+                      final List<RawFrameSnapshot> rawFrames = new ArrayList<>();
+                      final List<TotalCaptureResult> rawResults = new ArrayList<>();
                       TotalCaptureResult rawResult;
                       Image rawImage;
                       byte[] rawJpegBytes;
@@ -446,8 +452,30 @@ jobs:
                   }
 
                   private final Map<String, File> capturedFiles = new HashMap<>();
+                  private final Map<String, byte[]> capturedRamBytes = new HashMap<>();
+                  private long capturedRamBytesTotal = 0L;
+                  private static final long MAX_RAM_CAPTURE_ITEM_BYTES = 32L * 1024L * 1024L;
+                  private static final long MAX_RAM_CAPTURE_TOTAL_BYTES = 64L * 1024L * 1024L;
                   private final Map<String, String> captureFilenames = new HashMap<>();
                   private final Map<String, String> captureMimes = new HashMap<>();
+
+                  private static boolean isRawToJpgMode(String mode) {
+                      return "raw_jpg".equals(mode)
+                          || "raw_hdr".equals(mode)
+                          || "raw_denoise".equals(mode)
+                          || "raw_antiblur".equals(mode);
+                  }
+
+                  private static class RawFrameSnapshot {
+                      final short[] samples;
+                      final int width;
+                      final int height;
+                      RawFrameSnapshot(short[] samples, int width, int height) {
+                          this.samples = samples;
+                          this.width = width;
+                          this.height = height;
+                      }
+                  }
 
                   @Override
                   public void onCreate(Bundle savedInstanceState) {
@@ -2795,6 +2823,20 @@ jobs:
                   }
 
                   private void writeCaptureResult(String reqId, byte[] bytes, String filename, String mime) throws Exception {
+                      // Store finished photos directly in bounded RAM to avoid slow flash storage writes/reads.
+                      // Fall back to cache file for oversized DNGs or when total in-flight RAM budget is full.
+                      if (bytes != null && bytes.length <= MAX_RAM_CAPTURE_ITEM_BYTES) {
+                          synchronized (capturedFiles) {
+                              if (capturedRamBytesTotal + bytes.length <= MAX_RAM_CAPTURE_TOTAL_BYTES) {
+                                  byte[] prev = capturedRamBytes.put(reqId, bytes);
+                                  if (prev != null) capturedRamBytesTotal -= prev.length;
+                                  capturedRamBytesTotal += bytes.length;
+                                  captureFilenames.put(reqId, filename);
+                                  captureMimes.put(reqId, mime);
+                                  return;
+                              }
+                          }
+                      }
                       File out = new File(getCacheDir(), "filmsim_" + reqId + (mime.contains("dng") ? ".dng" : ".jpg"));
                       FileOutputStream fos = new FileOutputStream(out);
                       fos.write(bytes);
@@ -2855,6 +2897,430 @@ jobs:
                                       try { dng.close(); } catch (Exception ignored) {}
                                   }
                                   try { rawImg.close(); } catch (Exception ignored) {}
+                              }
+                          }
+                      });
+                  }
+
+                  private boolean isRawInRamSupported(CameraCharacteristics cc) {
+                      if (cc == null) return false;
+                      try {
+                          Integer cfa = cc.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT);
+                          Integer wl = cc.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL);
+                          if (cfa == null || wl == null || wl <= 16) return false;
+                          return cfa == CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB
+                              || cfa == CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG
+                              || cfa == CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG
+                              || cfa == CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_BGGR;
+                      } catch (Exception e) {
+                          return false;
+                      }
+                  }
+
+                  private boolean hasRamBudgetForRaw(Size rawSize, int frameCount) {
+                      if (rawSize == null || frameCount <= 0) return false;
+                      long px = (long) rawSize.getWidth() * rawSize.getHeight();
+                      // Guard against 50MP+ full-res RAW bursts OOMing WebView/Android heap
+                      if (px > 20_000_000L && frameCount > 1) return false;
+                      if (px > 36_000_000L) return false;
+                      long estBytes = (px * 2L * frameCount) + (px * 4L) + (48L * 1024L * 1024L);
+                      try {
+                          Runtime rt = Runtime.getRuntime();
+                          long heapUsed = rt.totalMemory() - rt.freeMemory();
+                          long heapFree = Math.max(0L, rt.maxMemory() - heapUsed);
+                          if (heapFree < estBytes) return false;
+                          ActivityManager am = (ActivityManager) getSystemService(Context.ACTIVITY_SERVICE);
+                          if (am != null) {
+                              ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+                              am.getMemoryInfo(mi);
+                              if (mi.lowMemory || mi.availMem < estBytes) return false;
+                          }
+                          return true;
+                      } catch (Exception e) {
+                          return false;
+                      }
+                  }
+
+                  private RawFrameSnapshot copyRawImageToRamSnapshot(Image img) {
+                      if (img == null) return null;
+                      int w = img.getWidth();
+                      int h = img.getHeight();
+                      Image.Plane[] planes = img.getPlanes();
+                      if (planes == null || planes.length == 0 || w <= 0 || h <= 0) return null;
+                      Image.Plane p = planes[0];
+                      ByteBuffer buf = p.getBuffer();
+                      int rowStride = p.getRowStride();
+                      int pixelStride = Math.max(2, p.getPixelStride());
+                      if (buf == null || rowStride < w * 2) return null;
+                      buf.rewind();
+                      short[] samples = new short[w * h];
+                      byte[] rowBytes = new byte[rowStride];
+                      int limit = buf.limit();
+                      for (int y = 0; y < h; y++) {
+                          int pos = y * rowStride;
+                          if (pos >= limit) break;
+                          buf.position(pos);
+                          int toRead = Math.min(rowStride, buf.remaining());
+                          if (toRead < w * 2) break;
+                          buf.get(rowBytes, 0, toRead);
+                          int dstRow = y * w;
+                          for (int x = 0; x < w; x++) {
+                              int o = x * pixelStride;
+                              if (o + 1 < toRead) {
+                                  int lo = rowBytes[o] & 0xFF;
+                                  int hi = rowBytes[o + 1] & 0xFF;
+                                  samples[dstRow + x] = (short) (lo | (hi << 8));
+                              }
+                          }
+                      }
+                      return new RawFrameSnapshot(samples, w, h);
+                  }
+
+                  private static float[] extractBlackLevels(CameraCharacteristics cc, TotalCaptureResult res) {
+                      float[] bl = new float[]{ 64f, 64f, 64f, 64f };
+                      try {
+                          if (res != null) {
+                              float[] dyn = res.get(CaptureResult.SENSOR_DYNAMIC_BLACK_LEVEL);
+                              if (dyn != null && dyn.length >= 4) {
+                                  for (int i = 0; i < 4; i++) bl[i] = dyn[i];
+                                  return bl;
+                              }
+                          }
+                          if (cc != null) {
+                              BlackLevelPattern pat = cc.get(CameraCharacteristics.SENSOR_BLACK_LEVEL_PATTERN);
+                              if (pat != null) {
+                                  int[] arr = new int[4];
+                                  pat.copyTo(arr, 0);
+                                  for (int i = 0; i < 4; i++) bl[i] = arr[i];
+                              }
+                          }
+                      } catch (Exception ignored) {}
+                      return bl;
+                  }
+
+                  private static float[] extractWbGains(TotalCaptureResult res) {
+                      float[] g = new float[]{ 1f, 1f, 1f, 1f };
+                      try {
+                          RggbChannelVector v = res != null ? res.get(CaptureResult.COLOR_CORRECTION_GAINS) : null;
+                          if (v != null) {
+                              float r = v.getRed();
+                              float ge = v.getGreenEven();
+                              float go = v.getGreenOdd();
+                              float b = v.getBlue();
+                              if (Float.isFinite(r) && r > 0.1f && Float.isFinite(b) && b > 0.1f) {
+                                  float gAvg = Math.max(0.1f, 0.5f * (ge + go));
+                                  g[0] = r / gAvg;
+                                  g[1] = 1f;
+                                  g[2] = 1f;
+                                  g[3] = b / gAvg;
+                              }
+                          }
+                      } catch (Exception ignored) {}
+                      return g;
+                  }
+
+                  private static float[] extractCcm(TotalCaptureResult res) {
+                      float[] m = new float[]{ 1f, 0f, 0f, 0f, 1f, 0f, 0f, 0f, 1f };
+                      try {
+                          ColorSpaceTransform cst = res != null ? res.get(CaptureResult.COLOR_CORRECTION_TRANSFORM) : null;
+                          if (cst != null) {
+                              Rational[] els = new Rational[9];
+                              cst.copyElements(els, 0);
+                              float[] parsed = new float[9];
+                              boolean ok = true;
+                              float sum = 0f;
+                              for (int i = 0; i < 9; i++) {
+                                  if (els[i] == null || els[i].getDenominator() == 0) { ok = false; break; }
+                                  float val = els[i].floatValue();
+                                  if (!Float.isFinite(val)) { ok = false; break; }
+                                  parsed[i] = val;
+                                  sum += Math.abs(val);
+                              }
+                              if (ok && sum > 0.5f) return parsed;
+                          }
+                      } catch (Exception ignored) {}
+                      return m;
+                  }
+
+                  private static int bayerChannel(int cfa, int x, int y) {
+                      // 0 = R, 1 = Gr/G, 2 = Gb/G, 3 = B
+                      int idx = ((y & 1) << 1) | (x & 1);
+                      if (cfa == CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_RGGB) {
+                          return idx;
+                      } else if (cfa == CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GRBG) {
+                          final int[] map = new int[]{ 1, 0, 3, 2 };
+                          return map[idx];
+                      } else if (cfa == CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT_GBRG) {
+                          final int[] map = new int[]{ 2, 3, 0, 1 };
+                          return map[idx];
+                      } else {
+                          final int[] map = new int[]{ 3, 2, 1, 0 };
+                          return map[idx];
+                      }
+                  }
+
+                  private static float scoreRawSharpness(RawFrameSnapshot f) {
+                      int w = f.width;
+                      int h = f.height;
+                      short[] s = f.samples;
+                      int step = Math.max(4, Math.min(w, h) / 160);
+                      double energy = 0.0;
+                      int count = 0;
+                      for (int y = step; y < h - step; y += step) {
+                          int row = y * w;
+                          for (int x = step; x < w - step; x += step) {
+                              int c = s[row + x] & 0xFFFF;
+                              int r = s[row + x + step] & 0xFFFF;
+                              int d = s[(y + step) * w + x] & 0xFFFF;
+                              int gx = r - c;
+                              int gy = d - c;
+                              energy += gx * gx + gy * gy;
+                              count++;
+                          }
+                      }
+                      return count > 0 ? (float) (energy / count) : 0f;
+                  }
+
+                  private float[] normalizeRawFrame(RawFrameSnapshot f, float[] blackLevel, float whiteLevel) {
+                      int len = f.width * f.height;
+                      float[] out = new float[len];
+                      float blAvg = 0.25f * (blackLevel[0] + blackLevel[1] + blackLevel[2] + blackLevel[3]);
+                      float denom = Math.max(16f, whiteLevel - blAvg);
+                      float invDenom = 1f / denom;
+                      short[] src = f.samples;
+                      for (int i = 0; i < len; i++) {
+                          float v = ((src[i] & 0xFFFF) - blAvg) * invDenom;
+                          out[i] = v < 0f ? 0f : (v > 1.25f ? 1.25f : v);
+                      }
+                      return out;
+                  }
+
+                  private byte[] developRawFramesToJpeg(
+                      List<RawFrameSnapshot> frames,
+                      List<TotalCaptureResult> results,
+                      CameraCharacteristics cc,
+                      String mode,
+                      int orientationDeg,
+                      boolean isSelfie,
+                      boolean wantDetail,
+                      boolean wantPortrait
+                  ) throws Exception {
+                      if (frames == null || frames.isEmpty()) throw new Exception("No RAW frames captured");
+                      RawFrameSnapshot refSnap = frames.get(0);
+                      TotalCaptureResult refRes = (results != null && !results.isEmpty()) ? results.get(0) : latestPreviewResult;
+
+                      int bestIdx = 0;
+                      if ("raw_antiblur".equals(mode) && frames.size() > 1) {
+                          float bestSharp = -1f;
+                          for (int i = 0; i < frames.size(); i++) {
+                              float sc = scoreRawSharpness(frames.get(i));
+                              if (sc > bestSharp) {
+                                  bestSharp = sc;
+                                  bestIdx = i;
+                              }
+                          }
+                          refSnap = frames.get(bestIdx);
+                          if (results != null && bestIdx < results.size()) refRes = results.get(bestIdx);
+                      } else if ("raw_hdr".equals(mode) && frames.size() >= 3) {
+                          // Prefer the middle-exposed frame as reference metadata anchor
+                          bestIdx = frames.size() / 2;
+                          refSnap = frames.get(bestIdx);
+                          if (results != null && bestIdx < results.size()) refRes = results.get(bestIdx);
+                      }
+
+                      final int w = refSnap.width;
+                      final int h = refSnap.height;
+                      final int cfa = cc.get(CameraCharacteristics.SENSOR_INFO_COLOR_FILTER_ARRANGEMENT);
+                      final Integer wlObj = cc.get(CameraCharacteristics.SENSOR_INFO_WHITE_LEVEL);
+                      final float whiteLevel = (wlObj != null && wlObj > 16) ? wlObj.floatValue() : 1023f;
+                      final float[] blackLevel = extractBlackLevels(cc, refRes);
+                      final float[] wbGains = extractWbGains(refRes);
+                      final float[] ccm = extractCcm(refRes);
+
+                      final float[] mergedBayer;
+                      if ("raw_hdr".equals(mode) && frames.size() > 1) {
+                          final float[] refLin = normalizeRawFrame(refSnap, blackLevel, whiteLevel);
+                          final Long refExpObj = refRes != null ? refRes.get(CaptureResult.SENSOR_EXPOSURE_TIME) : null;
+                          final Integer refIsoObj = refRes != null ? refRes.get(CaptureResult.SENSOR_SENSITIVITY) : null;
+                          final double refEv = Math.max(1e-6, (refExpObj != null ? refExpObj : 16_000_000L) * (refIsoObj != null ? refIsoObj : 100));
+                          mergedBayer = new float[w * h];
+                          final float[] wSum = new float[w * h];
+                          // Base frame weight
+                          for (int i = 0; i < w * h; i++) {
+                              float v = refLin[i];
+                              float wt = (v > 0.04f && v < 0.88f) ? 1.0f : 0.35f;
+                              mergedBayer[i] = v * wt;
+                              wSum[i] = wt;
+                          }
+                          for (int fi = 0; fi < frames.size(); fi++) {
+                              if (fi == bestIdx) continue;
+                              RawFrameSnapshot f = frames.get(fi);
+                              if (f.width != w || f.height != h) continue;
+                              TotalCaptureResult r = (results != null && fi < results.size()) ? results.get(fi) : refRes;
+                              float[] blF = extractBlackLevels(cc, r);
+                              float[] fLin = normalizeRawFrame(f, blF, whiteLevel);
+                              Long fExpObj = r != null ? r.get(CaptureResult.SENSOR_EXPOSURE_TIME) : null;
+                              Integer fIsoObj = r != null ? r.get(CaptureResult.SENSOR_SENSITIVITY) : null;
+                              double fEv = Math.max(1e-6, (fExpObj != null ? fExpObj : 16_000_000L) * (fIsoObj != null ? fIsoObj : 100));
+                              float gain = (float) Math.max(0.15, Math.min(6.0, refEv / fEv));
+                              for (int i = 0; i < w * h; i++) {
+                                  float rawV = fLin[i];
+                                  // Skip clipped highlights or crushed shadows on alternate bracket frames
+                                  if (rawV >= 0.96f || (gain > 1.2f && rawV <= 0.01f)) continue;
+                                  float aligned = rawV * gain;
+                                  float refV = refLin[i];
+                                  // Simple anti-ghost weight when scene moved dramatically relative to base
+                                  float diff = Math.abs(aligned - refV);
+                                  float ghost = (refV < 0.85f && refV > 0.05f) ? Math.max(0.08f, 1f - diff * 3.5f) : 1.0f;
+                                  float wt = (rawV > 0.08f && rawV < 0.82f ? 0.9f : 0.4f) * ghost;
+                                  mergedBayer[i] += aligned * wt;
+                                  wSum[i] += wt;
+                              }
+                          }
+                          for (int i = 0; i < w * h; i++) {
+                              mergedBayer[i] = wSum[i] > 0f ? (mergedBayer[i] / wSum[i]) : refLin[i];
+                          }
+                      } else if ("raw_denoise".equals(mode) && frames.size() > 1) {
+                          final float[] refLin = normalizeRawFrame(refSnap, blackLevel, whiteLevel);
+                          mergedBayer = new float[w * h];
+                          final float[] wSum = new float[w * h];
+                          for (int i = 0; i < w * h; i++) {
+                              mergedBayer[i] = refLin[i];
+                              wSum[i] = 1f;
+                          }
+                          for (int fi = 1; fi < frames.size(); fi++) {
+                              RawFrameSnapshot f = frames.get(fi);
+                              if (f.width != w || f.height != h) continue;
+                              TotalCaptureResult r = (results != null && fi < results.size()) ? results.get(fi) : refRes;
+                              float[] fLin = normalizeRawFrame(f, extractBlackLevels(cc, r), whiteLevel);
+                              for (int i = 0; i < w * h; i++) {
+                                  float d = Math.abs(fLin[i] - refLin[i]);
+                                  float wt = d < 0.06f ? 1f : (d < 0.16f ? 0.35f : 0.05f);
+                                  mergedBayer[i] += fLin[i] * wt;
+                                  wSum[i] += wt;
+                              }
+                          }
+                          for (int i = 0; i < w * h; i++) {
+                              mergedBayer[i] /= Math.max(1f, wSum[i]);
+                          }
+                      } else {
+                          mergedBayer = normalizeRawFrame(refSnap, blackLevel, whiteLevel);
+                      }
+
+                      final int[] pixels = new int[w * h];
+                      final float gR = wbGains[0];
+                      final float gB = wbGains[3];
+                      final float m0 = ccm[0], m1 = ccm[1], m2 = ccm[2];
+                      final float m3 = ccm[3], m4 = ccm[4], m5 = ccm[5];
+                      final float m6 = ccm[6], m7 = ccm[7], m8 = ccm[8];
+
+                      runRowParallel(h, new RowTask() {
+                          @Override
+                          public void run(int rowStart, int rowEnd) {
+                              for (int y = rowStart; y < rowEnd; y++) {
+                                  int y0 = y > 0 ? y - 1 : 0;
+                                  int y1 = y + 1 < h ? y + 1 : h - 1;
+                                  int rC = y * w;
+                                  int rU = y0 * w;
+                                  int rD = y1 * w;
+                                  for (int x = 0; x < w; x++) {
+                                      int x0 = x > 0 ? x - 1 : 0;
+                                      int x1 = x + 1 < w ? x + 1 : w - 1;
+                                      int ch = bayerChannel(cfa, x, y);
+                                      float c = mergedBayer[rC + x];
+                                      float rVal, gVal, bVal;
+                                      if (ch == 0) {
+                                          rVal = c;
+                                          gVal = 0.25f * (mergedBayer[rC + x0] + mergedBayer[rC + x1] + mergedBayer[rU + x] + mergedBayer[rD + x]);
+                                          bVal = 0.25f * (mergedBayer[rU + x0] + mergedBayer[rU + x1] + mergedBayer[rD + x0] + mergedBayer[rD + x1]);
+                                      } else if (ch == 3) {
+                                          bVal = c;
+                                          gVal = 0.25f * (mergedBayer[rC + x0] + mergedBayer[rC + x1] + mergedBayer[rU + x] + mergedBayer[rD + x]);
+                                          rVal = 0.25f * (mergedBayer[rU + x0] + mergedBayer[rU + x1] + mergedBayer[rD + x0] + mergedBayer[rD + x1]);
+                                      } else {
+                                          gVal = c;
+                                          int chH = bayerChannel(cfa, x1, y);
+                                          float hAvg = 0.5f * (mergedBayer[rC + x0] + mergedBayer[rC + x1]);
+                                          float vAvg = 0.5f * (mergedBayer[rU + x] + mergedBayer[rD + x]);
+                                          if (chH == 0) {
+                                              rVal = hAvg;
+                                              bVal = vAvg;
+                                          } else {
+                                              rVal = vAvg;
+                                              bVal = hAvg;
+                                          }
+                                      }
+                                      rVal *= gR;
+                                      bVal *= gB;
+                                      float lr = Math.max(0f, m0 * rVal + m1 * gVal + m2 * bVal);
+                                      float lg = Math.max(0f, m3 * rVal + m4 * gVal + m5 * bVal);
+                                      float lb = Math.max(0f, m6 * rVal + m7 * gVal + m8 * bVal);
+                                      pixels[rC + x] = packToneMappedHdrPixel(lr, lg, lb);
+                                  }
+                              }
+                          }
+                      });
+
+                      Bitmap bmp = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888);
+                      Matrix mat = new Matrix();
+                      if (orientationDeg != 0) mat.postRotate(orientationDeg);
+                      if (isSelfie) mat.postScale(-1f, 1f);
+                      Bitmap finalBmp = bmp;
+                      if (!mat.isIdentity()) {
+                          finalBmp = Bitmap.createBitmap(bmp, 0, 0, bmp.getWidth(), bmp.getHeight(), mat, true);
+                          if (finalBmp != bmp) bmp.recycle();
+                      }
+                      ByteArrayOutputStream out = new ByteArrayOutputStream(2 * 1024 * 1024);
+                      finalBmp.compress(Bitmap.CompressFormat.JPEG, 98, out);
+                      finalBmp.recycle();
+                      byte[] jpgBytes = out.toByteArray();
+                      if (wantDetail || wantPortrait) {
+                          jpgBytes = applyPortraitBokehIfEnabled(jpgBytes, wantPortrait);
+                      }
+                      return jpgBytes;
+                  }
+
+                  private void tryFinalizeRawToJpeg(final CaptureJob job) {
+                      final List<RawFrameSnapshot> readySnaps;
+                      final List<TotalCaptureResult> readyRes;
+                      synchronized (camLock) {
+                          if (job == null || !isRawToJpgMode(job.mode)) return;
+                          if (job.rawFrames.size() < job.expectedFrames) return;
+                          if (job.rawResults.size() < job.expectedFrames) return;
+                          pendingJobs.remove(job);
+                          readySnaps = new ArrayList<>(job.rawFrames);
+                          readyRes = new ArrayList<>(job.rawResults);
+                          job.rawFrames.clear();
+                          job.rawResults.clear();
+                      }
+
+                      submitProcTask(job.requestId, new Runnable() {
+                          @Override
+                          public void run() {
+                              try {
+                                  notifyCaptureStatus(job.requestId,
+                                      "raw_hdr".equals(job.mode) ? "Merging RAW HDR in RAM…"
+                                      : "raw_denoise".equals(job.mode) ? "Merging RAW denoise in RAM…"
+                                      : "Developing RAW in RAM…");
+                                  byte[] jpg = developRawFramesToJpeg(
+                                      readySnaps,
+                                      readyRes,
+                                      job.rawCc,
+                                      job.mode,
+                                      job.rawOrientation,
+                                      job.isSelfie,
+                                      job.wantDetail,
+                                      job.wantPortrait
+                                  );
+                                  String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
+                                  String name = "IMG_" + stamp + "_" + job.equiv35mm + "mm_RAW.jpg";
+                                  writeCaptureResult(job.requestId, jpg, name, "image/jpeg");
+                                  notifyNativePhotoReady(job.requestId, true, "");
+                              } catch (Exception e) {
+                                  notifyNativePhotoReady(job.requestId, false, "RAW_RAM_FALLBACK: " + e.getMessage());
+                              } finally {
+                                  readySnaps.clear();
+                                  readyRes.clear();
                               }
                           }
                       });
@@ -3450,7 +3916,12 @@ jobs:
                           }, camHandler);
 
                           final ImageReader rawReader = sessionHasRaw
-                              ? ImageReader.newInstance(rawSize.getWidth(), rawSize.getHeight(), ImageFormat.RAW_SENSOR, 2)
+                              ? ImageReader.newInstance(
+                                  rawSize.getWidth(),
+                                  rawSize.getHeight(),
+                                  ImageFormat.RAW_SENSOR,
+                                  sessionRawIsMaxRes ? 2 : 3
+                              )
                               : null;
                           if (rawReader != null) {
                               rawReader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
@@ -3461,22 +3932,48 @@ jobs:
                                           img = r.acquireNextImage();
                                           if (img == null) return;
                                           CaptureJob rawJob = null;
+                                          CaptureJob rawToJpgJob = null;
                                           synchronized (camLock) {
                                               for (CaptureJob cand : pendingJobs) {
                                                   if ("raw".equals(cand.mode) && cand.rawImage == null) {
                                                       rawJob = cand;
                                                       break;
                                                   }
+                                                  if (isRawToJpgMode(cand.mode) && cand.rawFrames.size() < cand.expectedFrames) {
+                                                      rawToJpgJob = cand;
+                                                      break;
+                                                  }
                                               }
-                                              if (rawJob == null) {
-                                                  img.close();
+                                              if (rawJob != null) {
+                                                  rawJob.rawImage = img;
                                                   img = null;
+                                              }
+                                          }
+                                          if (rawJob != null) {
+                                              tryFinalizeRawCapture(rawJob);
+                                              return;
+                                          }
+                                          if (rawToJpgJob != null) {
+                                              RawFrameSnapshot snap = copyRawImageToRamSnapshot(img);
+                                              try { img.close(); } catch (Exception ignored) {}
+                                              img = null;
+                                              if (snap == null) {
+                                                  synchronized (camLock) {
+                                                      pendingJobs.remove(rawToJpgJob);
+                                                      rawToJpgJob.rawFrames.clear();
+                                                      rawToJpgJob.rawResults.clear();
+                                                  }
+                                                  notifyNativePhotoReady(rawToJpgJob.requestId, false, "RAW_RAM_FALLBACK: Failed to copy RAW buffer");
                                                   return;
                                               }
-                                              rawJob.rawImage = img;
-                                              img = null;
+                                              synchronized (camLock) {
+                                                  rawToJpgJob.rawFrames.add(snap);
+                                              }
+                                              tryFinalizeRawToJpeg(rawToJpgJob);
+                                              return;
                                           }
-                                          tryFinalizeRawCapture(rawJob);
+                                          img.close();
+                                          img = null;
                                       } catch (Exception e) {
                                           if (img != null) {
                                               try { img.close(); } catch (Exception ignored) {}
@@ -4637,6 +5134,13 @@ jobs:
                               } catch (Exception ignored) {}
                           }
                           final boolean wantPortraitNow = portraitMode;
+                          boolean reqRawInRam = false;
+                          if (controlsJson != null && !controlsJson.isEmpty()) {
+                              try {
+                                  reqRawInRam = new JSONObject(controlsJson).optBoolean("rawInRam", false);
+                              } catch (Exception ignored) {}
+                          }
+                          final boolean wantRawInRam = reqRawInRam;
                           final JSONObject sJson = parsedSettings != null ? parsedSettings : new JSONObject();
                           final JSONObject cJson = parsedComp != null ? parsedComp : new JSONObject();
                           final String reqFormat = (format == null || format.isEmpty()) ? "jpg" : format;
@@ -4766,6 +5270,72 @@ jobs:
 
                                                   final int burstCount = Math.max(2, Math.min(7, cJson.optInt("burstCount", 3)));
 
+                                                  // In-RAM RAW_SENSOR -> JPEG & fast RAM linear bracketing pipeline (skips OEM JPEG compression/sharpening)
+                                                  if (wantRawInRam && "jpg".equals(reqFormat) && curSessionHasRaw && activeRawReader != null && curRawSize != null) {
+                                                      final CameraCharacteristics rawCcNow = curTargetChars != null ? curTargetChars : curOpenChars;
+                                                      final int rawBurstCount = (wantHdr || wantDenoise || wantAntiBlur) ? Math.min(3, burstCount) : 1;
+                                                      if (isRawInRamSupported(rawCcNow) && hasRamBudgetForRaw(curRawSize, rawBurstCount)) {
+                                                          final String rMode = wantHdr ? "raw_hdr" : (wantDenoise ? "raw_denoise" : (wantAntiBlur ? "raw_antiblur" : "raw_jpg"));
+                                                          final int rawOriNow = computeJpegOrientation(curTargetChars);
+                                                          final CaptureJob rJob = new CaptureJob(
+                                                              requestId, rMode, rawBurstCount, wantDetail, wantPortraitNow, isSelfieNow, mmNow, "jpg", rawOriNow, rawCcNow
+                                                          );
+                                                          pendingJobs.addLast(rJob);
+                                                          enqueuedJob = rJob;
+
+                                                          CameraCaptureSession.CaptureCallback rawCb = new CameraCaptureSession.CaptureCallback() {
+                                                              @Override
+                                                              public void onCaptureCompleted(
+                                                                  @NonNull CameraCaptureSession s,
+                                                                  @NonNull CaptureRequest req,
+                                                                  @NonNull TotalCaptureResult res
+                                                              ) {
+                                                                  synchronized (camLock) {
+                                                                      rJob.rawResults.add(res);
+                                                                  }
+                                                                  tryFinalizeRawToJpeg(rJob);
+                                                              }
+                                                          };
+
+                                                          if (rawBurstCount == 1) {
+                                                              notifyCaptureStatus(requestId, "Shooting RAW in RAM…");
+                                                              CaptureRequest.Builder rawReq = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                                                              rawReq.addTarget(activeRawReader.getSurface());
+                                                              applyControlsToBuilder(rawReq, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, flashMode, null, null);
+                                                              if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
+                                                                  applyZoomOnBuilder(rawReq, curOpenChars, curZoomRatio);
+                                                              }
+                                                              activeSession.capture(rawReq.build(), rawCb, camHandler);
+                                                          } else {
+                                                              notifyCaptureStatus(requestId, wantHdr ? "RAW HDR bracket in RAM…" : "RAW burst in RAM…");
+                                                              Rational evStepRat = rawCcNow != null ? rawCcNow.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP) : null;
+                                                              float evStep = (evStepRat != null && evStepRat.floatValue() > 0f) ? evStepRat.floatValue() : (1f / 3f);
+                                                              float baseEv = (float) sJson.optDouble("evComp", 0.0);
+                                                              List<CaptureRequest> rawBurst = new ArrayList<>();
+                                                              for (int i = 0; i < rawBurstCount; i++) {
+                                                                  CaptureRequest.Builder rb = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                                                                  rb.addTarget(activeRawReader.getSurface());
+                                                                  if (wantHdr) {
+                                                                      float stop = (rawBurstCount == 2) ? (i == 0 ? -1.0f : 1.0f) : (-1.2f + 1.2f * i);
+                                                                      float mult = (float) Math.pow(2.0, stop);
+                                                                      int evSteps = Math.round((baseEv + stop) / evStep);
+                                                                      applyControlsToBuilder(rb, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, "off", evSteps, mult);
+                                                                  } else {
+                                                                      applyControlsToBuilder(rb, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, flashMode, null, null);
+                                                                  }
+                                                                  if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
+                                                                      applyZoomOnBuilder(rb, curOpenChars, curZoomRatio);
+                                                                  }
+                                                                  rawBurst.add(rb.build());
+                                                              }
+                                                              activeSession.captureBurst(rawBurst, rawCb, camHandler);
+                                                          }
+                                                          return;
+                                                      } else {
+                                                          notifyCaptureStatus(requestId, "Standard JPG (low RAM / no RAW)");
+                                                      }
+                                                  }
+
                                                   if (wantHdr) {
                                                       CaptureJob hdrJob = new CaptureJob(
                                                           requestId, "hdr", burstCount, wantDetail, wantPortraitNow, isSelfieNow, mmNow, "jpg", 0, null
@@ -4892,6 +5462,8 @@ jobs:
                       @JavascriptInterface
                       public int getCaptureSize(String requestId) {
                           synchronized (capturedFiles) {
+                              byte[] ram = capturedRamBytes.get(requestId);
+                              if (ram != null) return ram.length;
                               File f = capturedFiles.get(requestId);
                               return (f != null && f.exists()) ? (int) f.length() : 0;
                           }
@@ -4899,9 +5471,16 @@ jobs:
 
                       @JavascriptInterface
                       public String readCaptureChunk(String requestId, int offset, int length) {
+                          byte[] ram;
                           File f;
                           synchronized (capturedFiles) {
+                              ram = capturedRamBytes.get(requestId);
                               f = capturedFiles.get(requestId);
+                          }
+                          if (ram != null) {
+                              if (offset < 0 || offset >= ram.length || length <= 0) return "";
+                              int toCopy = Math.min(length, ram.length - offset);
+                              return Base64.encodeToString(ram, offset, toCopy, Base64.NO_WRAP);
                           }
                           if (f == null || !f.exists() || length <= 0) return "";
                           try {
@@ -4929,6 +5508,10 @@ jobs:
                       public void deleteCaptureFile(String requestId) {
                           File f;
                           synchronized (capturedFiles) {
+                              byte[] ram = capturedRamBytes.remove(requestId);
+                              if (ram != null) {
+                                  capturedRamBytesTotal = Math.max(0L, capturedRamBytesTotal - ram.length);
+                              }
                               f = capturedFiles.remove(requestId);
                               captureFilenames.remove(requestId);
                               captureMimes.remove(requestId);

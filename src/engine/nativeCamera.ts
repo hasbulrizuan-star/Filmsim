@@ -596,6 +596,7 @@ export async function captureNativeLiveStill(
   aspectRatio?: string,
   maxResMode?: boolean,
   portraitMode?: boolean,
+  rawInRam?: boolean,
 ): Promise<File> {
   const bridge = window.AndroidFilmSim;
   if (!bridge?.captureNativeStill && !bridge?.captureNativeStillPro) {
@@ -604,7 +605,7 @@ export async function captureNativeLiveStill(
   const requestId = `still-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
   const needsLongTimeout =
-    comp.hdr || comp.denoise || comp.antiBlur || format !== 'jpg' || Boolean(maxResMode);
+    comp.hdr || comp.denoise || comp.antiBlur || format !== 'jpg' || Boolean(maxResMode) || Boolean(rawInRam);
   const timeoutMs = needsLongTimeout ? 40000 : 18000;
 
   ensureNativeCaptureDispatchers();
@@ -624,6 +625,7 @@ export async function captureNativeLiveStill(
         if (typeof aspectRatio === 'string' && aspectRatio) payload.aspectRatio = aspectRatio;
         if (typeof maxResMode === 'boolean') payload.maxRes = maxResMode;
         if (typeof portraitMode === 'boolean') payload.portraitMode = portraitMode;
+        if (rawInRam) payload.rawInRam = true;
         bridge.captureNativeStillPro(
           flashMode,
           format,

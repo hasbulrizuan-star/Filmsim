@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Aperture,
   Camera,
   Check,
   ChevronDown,
@@ -703,6 +704,13 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   useEffect(() => {
     maxResModeRef.current = maxResMode;
   }, [maxResMode]);
+  const [rawPipelineForJpeg, setRawPipelineForJpeg] = useState<boolean>(
+    initialCamSettings.rawPipelineForJpeg,
+  );
+  const rawPipelineForJpegRef = useRef<boolean>(initialCamSettings.rawPipelineForJpeg);
+  useEffect(() => {
+    rawPipelineForJpegRef.current = rawPipelineForJpeg;
+  }, [rawPipelineForJpeg]);
 
   const [preferredGalleryPackage, setPreferredGalleryPackage] = useState<string | null>(
     initialCamSettings.preferredGalleryPackage,
@@ -767,6 +775,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       mirrorFrontCamera,
       portraitMode,
       maxResMode,
+      rawPipelineForJpeg,
       preferredGalleryPackage,
     });
   }, [
@@ -784,6 +793,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     mirrorFrontCamera,
     portraitMode,
     maxResMode,
+    rawPipelineForJpeg,
     preferredGalleryPackage,
   ]);
 
@@ -1018,7 +1028,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       setSwitchingLabel(`Opening ${sensor.equiv35mm}mm…`);
 
       const wantRaw =
-        rawOverride !== undefined ? rawOverride : captureFormatRef.current !== 'jpg';
+        rawOverride !== undefined
+          ? rawOverride
+          : captureFormatRef.current !== 'jpg' || rawPipelineForJpegRef.current;
       setNativeMaxResMode(maxResModeRef.current);
       const started = startNativeCameraPreview(sensor, Boolean(wantRaw && sensor.supportsRaw));
       if (!started) {
@@ -1606,8 +1618,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     nextComp?: CompPhotoOptions,
     toastSuffix?: string,
   ) => {
-    const prevNeedsRaw = captureFormat !== 'jpg';
-    const nextNeedsRaw = next !== 'jpg';
+    const prevNeedsRaw = captureFormat !== 'jpg' || rawPipelineForJpegRef.current;
+    const nextNeedsRaw = next !== 'jpg' || rawPipelineForJpegRef.current;
     if (nextComp) setCompOptions(nextComp);
     setCaptureFormat(next);
     if (selectedNativeSensor && prevNeedsRaw !== nextNeedsRaw) {
@@ -2443,6 +2455,11 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     const snapshotAspect = aspectRatio;
     const snapshotMaxRes = maxResModeRef.current;
     const snapshotPortrait = portraitModeRef.current;
+    const snapshotRawInRam =
+      useNativeLive &&
+      activeSupportsRaw &&
+      snapshotFormat === 'jpg' &&
+      rawPipelineForJpegRef.current;
 
     // Case 0: Real native Camera2 live preview still capture (concurrent background queue)
     if (useNativeLive && hasNativeLivePreviewBridge()) {
@@ -2466,15 +2483,39 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
               snapshotFormat,
               snapshotManual,
               snapshotComp,
-              undefined,
+              (statusLabel) => {
+                if (statusLabel) showHudPulse(statusLabel);
+              },
               snapshotMirror,
               snapshotAspect,
               snapshotMaxRes,
               snapshotPortrait,
+              snapshotRawInRam,
             );
             onCapture(file, snapshotProfileId);
-          } catch {
-            // Keep viewfinder completely uncluttered; errors are logged cleanly without blocking
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : '';
+            if (snapshotRawInRam && msg.includes('RAW_RAM_FALLBACK')) {
+              try {
+                const fallbackFile = await captureNativeLiveStill(
+                  nativeFlash,
+                  snapshotMmLabel,
+                  'jpg',
+                  snapshotManual,
+                  snapshotComp,
+                  undefined,
+                  snapshotMirror,
+                  snapshotAspect,
+                  snapshotMaxRes,
+                  snapshotPortrait,
+                  false,
+                );
+                onCapture(fallbackFile, snapshotProfileId);
+                onToast('RAW-in-RAM unavailable on this shot — saved standard JPEG.', 'warning');
+              } catch {
+                // Keep viewfinder uncluttered
+              }
+            }
           } finally {
             inFlightCapturesRef.current = Math.max(0, inFlightCapturesRef.current - 1);
             if (usedScreenFlash) {
@@ -2938,6 +2979,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     }
     if (captureFormat === 'raw+jpg') items.push({ label: 'RAW+JPG' });
     else if (captureFormat === 'raw') items.push({ label: 'RAW' });
+    else if (rawPipelineForJpeg && activeSupportsRaw) items.push({ label: 'R→J', accent: true });
     if (captureMode === 'final') {
       items.push({ label: finalAutoEdit ? 'Final · Auto' : 'Final', accent: true });
     }
@@ -2955,6 +2997,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     useNativeLive,
     activeNativeInfo,
     captureFormat,
+    rawPipelineForJpeg,
+    activeSupportsRaw,
     captureMode,
     finalAutoEdit,
     manualSettings.mode,
@@ -3601,6 +3645,61 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                           <span
                             className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
                               mirrorFrontCamera ? 'translate-x-4' : 'translate-x-0'
+                            }`}
+                          />
+                        </span>
+                      </button>
+
+                      {/* Shoot JPG from RAW in RAM (Android Camera2 RAW-capable sensors) */}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!activeSupportsRaw) {
+                            onToast(
+                              useNativeLive
+                                ? 'This lens does not report RAW_SENSOR support — stays on standard JPEG.'
+                                : 'RAW-in-RAM works in the Android APK on RAW-capable lenses.',
+                              'warning',
+                            );
+                            return;
+                          }
+                          setRawPipelineForJpeg((prev) => {
+                            const next = !prev;
+                            rawPipelineForJpegRef.current = next;
+                            if (selectedNativeSensor && captureFormatRef.current === 'jpg') {
+                              launchNativeSensor(selectedNativeSensor, next);
+                            }
+                            showHudPulse(next ? 'RAW → JPG (RAM) on' : 'RAW → JPG off');
+                            return next;
+                          });
+                        }}
+                        aria-pressed={rawPipelineForJpeg && activeSupportsRaw}
+                        className={`vf-press w-full min-h-[52px] px-3 py-2 rounded-2xl flex items-center justify-between gap-3 border transition-colors text-left ${
+                          rawPipelineForJpeg && activeSupportsRaw
+                            ? 'bg-[#e85d2a]/12 border-[#e85d2a]/45 text-[#f4f4f5]'
+                            : 'bg-white/[0.04] border-transparent text-[#a1a1aa] hover:bg-white/[0.08]'
+                        } ${!activeSupportsRaw ? 'opacity-60' : ''}`}
+                      >
+                        <span className="min-w-0">
+                          <span className="flex items-center gap-2 text-xs font-medium text-[#f4f4f5]">
+                            <Aperture className={`w-4 h-4 shrink-0 ${rawPipelineForJpeg && activeSupportsRaw ? 'text-[#f6b73c]' : 'text-[#8a8a93]'}`} />
+                            <span className="truncate">Shoot JPG from RAW (RAM)</span>
+                          </span>
+                          <span className="block text-[10px] text-[#8a8a93] mt-0.5 leading-snug">
+                            {activeSupportsRaw
+                              ? 'Captures linear RAW & HDR brackets in RAM, saves clean final JPEG only.'
+                              : 'Android RAW-capable lenses only — falls back to standard JPEG.'}
+                          </span>
+                        </span>
+                        <span
+                          aria-hidden="true"
+                          className={`relative shrink-0 w-9 h-5 rounded-full transition-colors duration-200 ${
+                            rawPipelineForJpeg && activeSupportsRaw ? 'bg-[#e85d2a]' : 'bg-white/[0.16]'
+                          }`}
+                        >
+                          <span
+                            className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow transition-transform duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+                              rawPipelineForJpeg && activeSupportsRaw ? 'translate-x-4' : 'translate-x-0'
                             }`}
                           />
                         </span>

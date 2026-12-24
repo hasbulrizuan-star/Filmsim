@@ -78,6 +78,17 @@ export async function stopLocalLlmRuntime(): Promise<void> {
  * Loads a GGUF model Blob directly inside the browser / Android WebView / Electron app
  * using embedded llama.cpp WebAssembly (@wllama/wllama). No PC, cloud, or external server needed.
  */
+async function validateGgufHeader(blob: Blob): Promise<void> {
+  if (blob.size < 24) {
+    throw new Error('Model file is empty or truncated.');
+  }
+  const head = new Uint8Array(await blob.slice(0, 4).arrayBuffer());
+  // "GGUF" magic bytes: 0x47 0x47 0x55 0x46
+  if (head[0] !== 0x47 || head[1] !== 0x47 || head[2] !== 0x55 || head[3] !== 0x46) {
+    throw new Error('Invalid GGUF file header — re-download or choose a valid .gguf model.');
+  }
+}
+
 export async function startLocalLlmRuntime(
   modelId: string,
   modelName: string,
@@ -122,6 +133,8 @@ export async function startLocalLlmRuntime(
     : 1;
 
   try {
+    await validateGgufHeader(blob);
+    if (token !== loadToken) return;
     const { Wllama } = await import('@wllama/wllama');
     if (token !== loadToken) return;
 

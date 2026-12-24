@@ -50,6 +50,8 @@ export interface PersistedCameraSettings {
   mirrorFrontCamera: boolean;
   portraitMode: boolean;
   maxResMode: boolean;
+  /** When true (Android RAW-capable lenses), capture RAW_SENSOR in RAM and output clean JPEG. */
+  rawPipelineForJpeg: boolean;
   preferredGalleryPackage: string | null;
 }
 
@@ -75,6 +77,7 @@ export const DEFAULT_CAMERA_SETTINGS: PersistedCameraSettings = {
   mirrorFrontCamera: true,
   portraitMode: false,
   maxResMode: false,
+  rawPipelineForJpeg: false,
   preferredGalleryPackage: null,
 };
 
@@ -176,6 +179,7 @@ export function loadCameraSettings(): PersistedCameraSettings {
         typeof p.mirrorFrontCamera === 'boolean' ? p.mirrorFrontCamera : true,
       portraitMode: Boolean(p.portraitMode),
       maxResMode: Boolean(p.maxResMode),
+      rawPipelineForJpeg: Boolean(p.rawPipelineForJpeg),
       preferredGalleryPackage:
         typeof p.preferredGalleryPackage === 'string' && p.preferredGalleryPackage.trim()
           ? p.preferredGalleryPackage.trim()
