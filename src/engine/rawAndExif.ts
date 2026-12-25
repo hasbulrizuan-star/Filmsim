@@ -751,104 +751,205 @@ export async function decodeRawLinearFullRes(file: File): Promise<LinearHdrBuffe
   return null;
 }
 
-async function tryLibRawDecode(buffer: ArrayBuffer): Promise<HTMLCanvasElement | null> {
-  type LibRawInstance = {
-    open: (data: Uint8Array, opts: Record<string, unknown>) => Promise<void>;
-    imageData: () => Promise<{ width?: number; height?: number; data?: Uint8Array | Uint8ClampedArray } | null>;
-    close?: () => Promise<void> | void;
+type LibRawDecodedImage = {
+  width?: number;
+  height?: number;
+  colors?: number;
+  data?: Uint8Array | Uint8ClampedArray;
+};
+
+type LibRawInstance = {
+  open: (data: Uint8Array, opts: Record<string, unknown>) => Promise<void>;
+  imageData: () => Promise<LibRawDecodedImage | null>;
+  dispose?: () => Promise<void> | void;
+  close?: () => Promise<void> | void;
+  _libraw?: {
+    delete?: () => void;
+    isDeleted?: () => boolean;
   };
-  type LibRawModule = { default?: new () => LibRawInstance };
+};
 
-  let raw: LibRawInstance | null = null;
-  try {
-    let mod: LibRawModule | null = null;
+type LibRawModule = { default?: new () => LibRawInstance };
 
-    // 1. Prefer locally bundled offline WASM (inside native APK / EXE when copied to public/libraw-wasm/)
-    // libraw-wasm ships dist/index.js (not index.mjs); check both for compatibility.
-    for (const localUrl of ['./libraw-wasm/index.js', './libraw-wasm/index.mjs']) {
-      try {
-        mod = await import(/* @vite-ignore */ localUrl);
-        if (mod?.default) break;
-      } catch {
-        mod = null;
-      }
-    }
+const libRawModuleCache = new Map<string, Promise<LibRawModule | null>>();
 
-    // 2. Fallback to online CDN on web when internet is available
-    if (!mod?.default && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-      for (const cdnUrl of [
-        'https://cdn.jsdelivr.net/npm/libraw-wasm/dist/index.js',
-        'https://cdn.jsdelivr.net/npm/libraw-wasm@latest/dist/index.js',
-      ]) {
-        try {
-          mod = await Promise.race([
-            import(/* @vite-ignore */ cdnUrl),
-            new Promise<null>((resolve) => setTimeout(() => resolve(null), 20000)),
-          ]);
-          if (mod?.default) break;
-        } catch {
-          mod = null;
-        }
-      }
-    }
+function getLibRawCandidateUrls(): string[] {
+  const urls: string[] = [];
+  const baseUri =
+    typeof document !== 'undefined' && document.baseURI
+      ? document.baseURI
+      : typeof location !== 'undefined'
+        ? location.href
+        : '';
 
-    if (!mod || !mod.default) return null;
-    const LibRaw = mod.default;
-    raw = new LibRaw();
-    await raw.open(new Uint8Array(buffer), {
-      useCameraWb: true,
-      useCameraMatrix: 1,
-      outputColor: 1,
-      outputBps: 8,
-      noAutoBright: true,
-      halfSize: false,
-    });
-    const img = await raw.imageData();
-    if (!img || !img.width || !img.height || !img.data || img.data.length === 0) return null;
+  const isIsolated =
+    typeof self !== 'undefined' &&
+    self.crossOriginIsolated === true &&
+    typeof SharedArrayBuffer === 'function';
 
-    // Scale directly into adaptive cap (4K mobile web, 6K-12K native) while copying
-    const maxEdge = getMaxEdgePx();
-    const srcW = img.width as number;
-    const srcH = img.height as number;
-    const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
-    const outW = Math.max(1, Math.round(srcW * scale));
-    const outH = Math.max(1, Math.round(srcH * scale));
-
-    const canvas = document.createElement('canvas');
-    canvas.width = outW;
-    canvas.height = outH;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return null;
-    const rgba = ctx.createImageData(outW, outH);
-    const src = img.data;
-    const dst = rgba.data;
-    const channels = src.length >= srcW * srcH * 4 ? 4 : 3;
-
-    for (let oy = 0; oy < outH; oy++) {
-      const sy = Math.min(srcH - 1, Math.floor(oy / scale));
-      const sRow = sy * srcW;
-      const dRow = oy * outW;
-      for (let ox = 0; ox < outW; ox++) {
-        const sx = Math.min(srcW - 1, Math.floor(ox / scale));
-        const si = (sRow + sx) * channels;
-        const di = (dRow + ox) * 4;
-        dst[di] = src[si];
-        dst[di + 1] = src[si + 1];
-        dst[di + 2] = src[si + 2];
-        dst[di + 3] = 255;
-      }
-    }
-    ctx.putImageData(rgba, 0, 0);
-    return canvas;
-  } catch {
-    return null;
-  } finally {
+  // 1. Threaded libraw-wasm (1.6.0+) — newer cameras (A6700, A7C II, A7R V, ZV-E10 II, etc.)
+  //    Requires crossOriginIsolated (COOP/COEP) for SharedArrayBuffer + pthread Worker.
+  if (isIsolated && baseUri) {
     try {
-      await raw?.close?.();
+      urls.push(new URL('libraw-wasm-mt/index.js', baseUri).href);
     } catch {
-      // Ignore cleanup errors
+      // Ignore malformed baseURI
     }
   }
+
+  // 2. Single-threaded offline libraw-wasm (1.0.5) — zero headers, works in APK/EXE/web iframe.
+  //    Resolve against document.baseURI so Vite's dist/assets/ output does not 404 on ./libraw-wasm/.
+  if (baseUri) {
+    try {
+      urls.push(new URL('libraw-wasm/index.js', baseUri).href);
+    } catch {
+      // Ignore malformed baseURI
+    }
+  } else {
+    urls.push('./libraw-wasm/index.js');
+  }
+
+  // 3. Online CDN fallback pinned to single-threaded 1.0.5 (no cross-origin Worker SecurityError).
+  if (typeof navigator === 'undefined' || navigator.onLine !== false) {
+    urls.push('https://cdn.jsdelivr.net/npm/libraw-wasm@1.0.5/dist/index.js');
+  }
+
+  return urls;
+}
+
+function loadLibRawModule(url: string): Promise<LibRawModule | null> {
+  const cached = libRawModuleCache.get(url);
+  if (cached) return cached;
+
+  const isRemote = /^https?:/i.test(url) && (typeof location === 'undefined' || !url.startsWith(location.origin));
+  const loader = (async (): Promise<LibRawModule | null> => {
+    try {
+      const mod = isRemote
+        ? await Promise.race([
+            import(/* @vite-ignore */ url) as Promise<LibRawModule>,
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 20000)),
+          ])
+        : await (import(/* @vite-ignore */ url) as Promise<LibRawModule>);
+      if (mod && typeof mod.default === 'function') {
+        return mod;
+      }
+      console.warn('[FilmSim RAW] LibRaw module loaded without default constructor:', url);
+      return null;
+    } catch (err) {
+      console.warn('[FilmSim RAW] Failed to load LibRaw module:', url, err);
+      return null;
+    }
+  })();
+
+  // Cache successes permanently; allow retrying transient remote failures later.
+  libRawModuleCache.set(url, loader);
+  loader.then((res) => {
+    if (!res && isRemote) {
+      libRawModuleCache.delete(url);
+    }
+  });
+  return loader;
+}
+
+async function disposeLibRawInstance(raw: LibRawInstance | null): Promise<void> {
+  if (!raw) return;
+  try {
+    if (typeof raw.dispose === 'function') {
+      await raw.dispose();
+      return;
+    }
+    if (typeof raw.close === 'function') {
+      await raw.close();
+      return;
+    }
+    if (raw._libraw && typeof raw._libraw.delete === 'function') {
+      if (typeof raw._libraw.isDeleted !== 'function' || !raw._libraw.isDeleted()) {
+        raw._libraw.delete();
+      }
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+}
+
+function rasterizeLibRawImage(img: LibRawDecodedImage): HTMLCanvasElement | null {
+  if (!img || !img.width || !img.height || !img.data || img.data.length === 0) {
+    return null;
+  }
+
+  // Scale directly into adaptive cap (4K mobile web, 6K-12K native) while copying
+  const maxEdge = getMaxEdgePx();
+  const srcW = img.width;
+  const srcH = img.height;
+  const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
+  const outW = Math.max(1, Math.round(srcW * scale));
+  const outH = Math.max(1, Math.round(srcH * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = outW;
+  canvas.height = outH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const rgba = ctx.createImageData(outW, outH);
+  const src = img.data;
+  const dst = rgba.data;
+  const channels = img.colors === 4 || src.length >= srcW * srcH * 4 ? 4 : 3;
+
+  for (let oy = 0; oy < outH; oy++) {
+    const sy = Math.min(srcH - 1, Math.floor(oy / scale));
+    const sRow = sy * srcW;
+    const dRow = oy * outW;
+    for (let ox = 0; ox < outW; ox++) {
+      const sx = Math.min(srcW - 1, Math.floor(ox / scale));
+      const si = (sRow + sx) * channels;
+      const di = (dRow + ox) * 4;
+      dst[di] = src[si];
+      dst[di + 1] = src[si + 1];
+      dst[di + 2] = src[si + 2];
+      dst[di + 3] = 255;
+    }
+  }
+  ctx.putImageData(rgba, 0, 0);
+  return canvas;
+}
+
+async function tryLibRawDecode(buffer: ArrayBuffer): Promise<HTMLCanvasElement | null> {
+  const candidates = getLibRawCandidateUrls();
+  const modes: Array<{ halfSize: boolean }> = [{ halfSize: false }, { halfSize: true }];
+
+  for (const url of candidates) {
+    const mod = await loadLibRawModule(url);
+    if (!mod || typeof mod.default !== 'function') continue;
+    const LibRaw = mod.default;
+
+    for (const mode of modes) {
+      let raw: LibRawInstance | null = null;
+      try {
+        raw = new LibRaw();
+        // Always copy buffer so Worker transfers (libraw-wasm 1.6+) cannot detach caller's ArrayBuffer.
+        await raw.open(new Uint8Array(buffer.slice(0)), {
+          useCameraWb: true,
+          outputColor: 1,
+          outputBps: 8,
+          noAutoBright: true,
+          halfSize: mode.halfSize,
+        });
+        const img = await raw.imageData();
+        const canvas = img ? rasterizeLibRawImage(img) : null;
+        if (canvas) {
+          return canvas;
+        }
+        console.warn('[FilmSim RAW] Empty LibRaw output:', { url, halfSize: mode.halfSize });
+      } catch (err) {
+        console.warn('[FilmSim RAW] LibRaw decode attempt failed:', { url, halfSize: mode.halfSize }, err);
+      } finally {
+        await disposeLibRawInstance(raw);
+      }
+    }
+  }
+
+  return null;
 }
 
 export interface FullResUpgradeResult {

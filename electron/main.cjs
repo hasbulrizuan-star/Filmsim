@@ -144,6 +144,9 @@ function registerProtocolHandler() {
         headers: {
           'Content-Type': contentType,
           'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=31536000, immutable',
+          // Enable crossOriginIsolated so threaded libraw-wasm-mt (1.6.0+) can use SharedArrayBuffer
+          'Cross-Origin-Opener-Policy': 'same-origin',
+          'Cross-Origin-Embedder-Policy': 'credentialless',
         },
       });
     } catch {

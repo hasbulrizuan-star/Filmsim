@@ -29,15 +29,17 @@ jobs:
         shell: bash
         run: npm install --no-audit --no-fund --legacy-peer-deps
 
-      - name: Bundle offline libraw-wasm (best effort)
+      - name: Ensure offline single-threaded libraw-wasm (1.0.5)
         shell: bash
         run: |
-          npm install --no-save --no-audit --no-fund --legacy-peer-deps libraw-wasm || true
-          mkdir -p public/libraw-wasm
-          if [ -d node_modules/libraw-wasm/dist ]; then
-            cp -r node_modules/libraw-wasm/dist/* public/libraw-wasm/
-          elif [ -f node_modules/libraw-wasm/index.js ] || [ -f node_modules/libraw-wasm/index.mjs ]; then
-            cp -r node_modules/libraw-wasm/* public/libraw-wasm/
+          if [ ! -f public/libraw-wasm/index.js ] || [ ! -f public/libraw-wasm/libraw.wasm ]; then
+            npm install --no-save --no-audit --no-fund --legacy-peer-deps libraw-wasm@1.0.5 || true
+            mkdir -p public/libraw-wasm
+            if [ -d node_modules/libraw-wasm/dist ]; then
+              cp -r node_modules/libraw-wasm/dist/* public/libraw-wasm/
+            elif [ -f node_modules/libraw-wasm/index.js ] || [ -f node_modules/libraw-wasm/index.mjs ]; then
+              cp -r node_modules/libraw-wasm/* public/libraw-wasm/
+            fi
           fi
 
       - name: Build web assets
@@ -6102,20 +6104,35 @@ jobs:
         shell: pwsh
         run: npm install --no-audit --no-fund --legacy-peer-deps
 
-      - name: Bundle offline libraw-wasm (best effort)
+      - name: Ensure offline libraw-wasm (1.0.5) and threaded libraw-wasm-mt (latest)
         continue-on-error: true
         shell: pwsh
         run: |
-          npm install --no-save --no-audit --no-fund --legacy-peer-deps libraw-wasm
-          if ($LASTEXITCODE -ne 0) {
-            Write-Host "libraw-wasm optional install skipped"
-            $global:LASTEXITCODE = 0
+          if (-not ((Test-Path "public/libraw-wasm/index.js") -and (Test-Path "public/libraw-wasm/libraw.wasm"))) {
+            npm install --no-save --no-audit --no-fund --legacy-peer-deps libraw-wasm@1.0.5
+            if ($LASTEXITCODE -eq 0) {
+              New-Item -ItemType Directory -Force -Path "public/libraw-wasm" | Out-Null
+              if (Test-Path "node_modules/libraw-wasm/dist") {
+                Copy-Item -Path "node_modules/libraw-wasm/dist/*" -Destination "public/libraw-wasm/" -Recurse -Force
+              } elseif ((Test-Path "node_modules/libraw-wasm/index.js") -or (Test-Path "node_modules/libraw-wasm/index.mjs")) {
+                Copy-Item -Path "node_modules/libraw-wasm/*" -Destination "public/libraw-wasm/" -Recurse -Force
+              }
+            } else {
+              Write-Host "libraw-wasm@1.0.5 optional install skipped"
+              $global:LASTEXITCODE = 0
+            }
           }
-          New-Item -ItemType Directory -Force -Path "public/libraw-wasm" | Out-Null
-          if (Test-Path "node_modules/libraw-wasm/dist") {
-            Copy-Item -Path "node_modules/libraw-wasm/dist/*" -Destination "public/libraw-wasm/" -Recurse -Force
-          } elseif ((Test-Path "node_modules/libraw-wasm/index.js") -or (Test-Path "node_modules/libraw-wasm/index.mjs")) {
-            Copy-Item -Path "node_modules/libraw-wasm/*" -Destination "public/libraw-wasm/" -Recurse -Force
+          npm install --no-save --no-audit --no-fund --legacy-peer-deps libraw-wasm@latest
+          if ($LASTEXITCODE -eq 0) {
+            New-Item -ItemType Directory -Force -Path "public/libraw-wasm-mt" | Out-Null
+            if (Test-Path "node_modules/libraw-wasm/dist") {
+              Copy-Item -Path "node_modules/libraw-wasm/dist/*" -Destination "public/libraw-wasm-mt/" -Recurse -Force
+            } elseif ((Test-Path "node_modules/libraw-wasm/index.js") -or (Test-Path "node_modules/libraw-wasm/index.mjs")) {
+              Copy-Item -Path "node_modules/libraw-wasm/*" -Destination "public/libraw-wasm-mt/" -Recurse -Force
+            }
+          } else {
+            Write-Host "libraw-wasm-mt optional install skipped"
+            $global:LASTEXITCODE = 0
           }
 
       - name: Build web assets
