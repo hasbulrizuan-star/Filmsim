@@ -398,7 +398,6 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
             <span aria-hidden="true" className="text-white/25">·</span>
             <span className="font-mono text-[11px] text-[#a1a1aa] truncate">
               {photo.sceneAnalysis.sceneLabel}
-              {photo.sceneAnalysis.meterEngine === 'llm' ? ' · LLM' : ''}
             </span>
           </div>
           <button

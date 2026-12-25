@@ -72,19 +72,27 @@ jobs:
           perms = [
               '<uses-permission android:name="android.permission.INTERNET" />',
               '<uses-permission android:name="android.permission.CAMERA" />',
-              '<uses-permission android:name="android.permission.RECORD_AUDIO" />',
               '<uses-permission android:name="android.permission.FLASHLIGHT" />',
               '<uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />',
               '<uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />',
               '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />',
+              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
+              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />',
+              '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
               '<uses-feature android:name="android.hardware.camera" android:required="false" />',
               '<uses-feature android:name="android.hardware.camera.flash" android:required="false" />',
               '<uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />',
-              '<uses-feature android:name="android.hardware.microphone" android:required="false" />',
           ]
           missing = [p for p in perms if p not in xml]
           if missing:
               xml = xml.replace("</manifest>", "\n    " + "\n    ".join(missing) + "\n</manifest>")
+
+          if "ProcessingService" not in xml:
+              service_block = """        <service
+            android:name=".ProcessingService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />"""
+              xml = xml.replace("</application>", "\n" + service_block + "\n    </application>")
 
           if "android.intent.action.VIEW" not in xml and "<queries>" not in xml:
               queries_block = """    <queries>
@@ -174,6 +182,8 @@ jobs:
               import android.webkit.PermissionRequest;
               import android.webkit.WebSettings;
               import android.webkit.WebView;
+              import android.widget.Toast;
+              import androidx.activity.OnBackPressedCallback;
               import androidx.annotation.NonNull;
               import androidx.core.app.ActivityCompat;
               import androidx.core.content.ContextCompat;
@@ -206,13 +216,19 @@ jobs:
               import java.util.concurrent.LinkedBlockingQueue;
               import java.util.concurrent.ThreadPoolExecutor;
               import java.util.concurrent.TimeUnit;
+              import java.util.concurrent.atomic.AtomicInteger;
               import org.json.JSONArray;
               import org.json.JSONObject;
 
               public class MainActivity extends BridgeActivity {
                   private static final int PERMISSION_REQUEST_CODE = 4001;
+                  private static final long DOUBLE_BACK_EXIT_MS = 2200L;
                   private float savedScreenBrightness = -1.0f;
                   private boolean lastKnownCameraGranted = false;
+                  private long lastBackPressMs = 0L;
+                  private final AtomicInteger activeNativeProcJobs = new AtomicInteger(0);
+                  private final AtomicInteger activeJsProcJobs = new AtomicInteger(0);
+                  private volatile boolean processingServiceRunning = false;
 
                   // Native Camera2 Live Preview behind transparent WebView
                   private TextureView nativePreviewView;
@@ -298,23 +314,23 @@ jobs:
                   }
 
                   private static int packToneMappedHdrPixel(float rL, float gL, float bL) {
+                      float peak = Math.max(rL, Math.max(gL, bL));
                       float lHdr = 0.2126f * rL + 0.7152f * gL + 0.0722f * bL;
-                      if (lHdr > 0.72f) {
-                          float lMapped = hdrToneMapScalar(lHdr);
-                          float scale = lMapped / lHdr;
+                      if (peak > 0.72f) {
+                          float mappedPeak = hdrToneMapScalar(peak);
+                          float scale = mappedPeak / peak;
                           rL *= scale;
                           gL *= scale;
                           bL *= scale;
-                          if (lHdr > 1.6f) {
-                              float desat = Math.min(0.42f, (lHdr - 1.6f) * 0.22f);
-                              rL += (lMapped - rL) * desat;
-                              gL += (lMapped - gL) * desat;
-                              bL += (lMapped - bL) * desat;
+                          float lScaled = lHdr * scale;
+                          // Roll extreme highlights smoothly toward clean neutral white (no red/pink cast)
+                          if (peak > 1.05f) {
+                              float desat = Math.min(0.85f, (peak - 1.05f) * 0.55f);
+                              rL += (lScaled - rL) * desat;
+                              gL += (lScaled - gL) * desat;
+                              bL += (lScaled - bL) * desat;
                           }
                       }
-                      if (rL > 0.88f) rL = hdrToneMapScalar(rL);
-                      if (gL > 0.88f) gL = hdrToneMapScalar(gL);
-                      if (bL > 0.88f) bL = hdrToneMapScalar(bL);
                       return 0xFF000000 | (linToSrgbByteFast(rL) << 16) | (linToSrgbByteFast(gL) << 8) | linToSrgbByteFast(bL);
                   }
 
@@ -443,10 +459,53 @@ jobs:
                   }
                   private final ArrayDeque<CaptureJob> pendingJobs = new ArrayDeque<>();
 
-                  private void submitProcTask(String reqId, Runnable task) {
+                  private void updateProcessingNotification(final String labelOverride) {
+                      final int total = Math.max(0, activeNativeProcJobs.get()) + Math.max(0, activeJsProcJobs.get());
                       try {
-                          procExec.execute(task);
+                          if (total <= 0) {
+                              if (!processingServiceRunning) return;
+                              processingServiceRunning = false;
+                              Intent stop = new Intent(this, ProcessingService.class);
+                              stop.setAction(ProcessingService.ACTION_STOP);
+                              startService(stop);
+                              return;
+                          }
+                          String label = (labelOverride != null && !labelOverride.trim().isEmpty())
+                              ? labelOverride.trim()
+                              : ("Processing " + total + (total == 1 ? " photo…" : " photos…"));
+                          Intent intent = new Intent(this, ProcessingService.class);
+                          intent.setAction(ProcessingService.ACTION_UPDATE);
+                          intent.putExtra(ProcessingService.EXTRA_COUNT, total);
+                          intent.putExtra(ProcessingService.EXTRA_LABEL, label);
+                          if (!processingServiceRunning) {
+                              processingServiceRunning = true;
+                              ContextCompat.startForegroundService(this, intent);
+                          } else {
+                              startService(intent);
+                          }
+                      } catch (Exception ignored) {
+                          processingServiceRunning = false;
+                      }
+                  }
+
+                  private void submitProcTask(final String reqId, final Runnable task) {
+                      activeNativeProcJobs.incrementAndGet();
+                      updateProcessingNotification("Developing capture in background…");
+                      try {
+                          procExec.execute(new Runnable() {
+                              @Override
+                              public void run() {
+                                  try {
+                                      task.run();
+                                  } finally {
+                                      activeNativeProcJobs.decrementAndGet();
+                                      updateProcessingNotification(null);
+                                  }
+                              }
+                          });
                       } catch (Exception rejected) {
+                          activeNativeProcJobs.decrementAndGet();
+                          updateProcessingNotification(null);
                           if (reqId != null) notifyNativePhotoReady(reqId, false, "Processing queue busy — please wait a moment");
                       }
                   }
@@ -560,6 +619,37 @@ jobs:
                       lastKnownCameraGranted = ContextCompat.checkSelfPermission(
                           this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
                       requestRuntimePermissions();
+
+                      getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+                          @Override
+                          public void handleOnBackPressed() {
+                              final WebView wv = (bridge != null) ? bridge.getWebView() : null;
+                              if (wv == null) {
+                                  confirmDoubleBackExit();
+                                  return;
+                              }
+                              wv.evaluateJavascript(
+                                  "(function(){return Boolean(window.__filmsimHandleBack && window.__filmsimHandleBack());})()",
+                                  new android.webkit.ValueCallback<String>() {
+                                      @Override
+                                      public void onReceiveValue(String value) {
+                                          if ("true".equals(value)) return;
+                                          confirmDoubleBackExit();
+                                      }
+                                  }
+                              );
+                          }
+                      });
+                  }
+
+                  private void confirmDoubleBackExit() {
+                      long now = android.os.SystemClock.elapsedRealtime();
+                      if (now - lastBackPressMs <= DOUBLE_BACK_EXIT_MS) {
+                          finish();
+                      } else {
+                          lastBackPressMs = now;
+                          Toast.makeText(this, "Press back again to exit", Toast.LENGTH_SHORT).show();
+                      }
                   }
 
                   @Override
@@ -633,7 +723,9 @@ jobs:
                   public void onDestroy() {
                       updateGyroRegistration(false);
                       closeCameraAsync();
-                      try { procExec.shutdownNow(); } catch (Exception ignored) {}
+                      if (isFinishing() && activeNativeProcJobs.get() <= 0) {
+                          try { procExec.shutdownNow(); } catch (Exception ignored) {}
+                      }
                       if (camThread != null) {
                           try { camThread.quitSafely(); } catch (Exception ignored) {}
                       }
@@ -731,6 +823,10 @@ jobs:
                           if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_MEDIA_IMAGES)
                                   != PackageManager.PERMISSION_GRANTED) {
                               needed.add(Manifest.permission.READ_MEDIA_IMAGES);
+                          }
+                          if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+                                  != PackageManager.PERMISSION_GRANTED) {
+                              needed.add(Manifest.permission.POST_NOTIFICATIONS);
                           }
                       } else {
                           if (ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE)
@@ -1567,7 +1663,7 @@ jobs:
                       });
                   }
 
-                  /** Gentle dark-region edge-preserving chroma cleanup on a strip in-place (multi-threaded). */
+                  /** Stronger 8-neighbor edge-preserving chroma + shadow luma denoising (multi-threaded). */
                   private void cleanShadowChromaInPlace(final int[] buf, final int w, final int h) {
                       if (w < 3 || h < 3) return;
                       final int[] copy = buf.clone();
@@ -1583,30 +1679,45 @@ jobs:
                                       int c = copy[idx];
                                       int cr0 = (c >> 16) & 255, cg0 = (c >> 8) & 255, cb0 = c & 255;
                                       float yc = 0.299f * cr0 + 0.587f * cg0 + 0.114f * cb0;
-                                      if (yc > 110f) continue;
-                                      float darkFactor = (1f - yc * 0.00909091f) * 0.42f;
+                                      float chromaMix = yc < 175f ? (0.36f + (1f - yc / 175f) * 0.44f) : 0.24f;
+                                      float lumaMix = yc < 130f ? ((1f - yc / 130f) * 0.44f) : 0.14f;
                                       float cbC = cb0 - yc;
                                       float crC = cr0 - yc;
-                                      float cbS = cbC, crS = crC, wt = 1f;
-                                      for (int k = 0; k < 4; k++) {
-                                          int ni = (k == 0) ? (idx - 1) : ((k == 1) ? (idx + 1) : ((k == 2) ? (idx - w) : (idx + w)));
+                                      float yS = yc, wy = 1f;
+                                      float cbS = cbC, crS = crC, wc = 1f;
+                                      for (int k = 0; k < 8; k++) {
+                                          int ni;
+                                          float sp;
+                                          if (k == 0) { ni = idx - 1; sp = 1f; }
+                                          else if (k == 1) { ni = idx + 1; sp = 1f; }
+                                          else if (k == 2) { ni = idx - w; sp = 1f; }
+                                          else if (k == 3) { ni = idx + w; sp = 1f; }
+                                          else if (k == 4) { ni = idx - w - 1; sp = 0.65f; }
+                                          else if (k == 5) { ni = idx - w + 1; sp = 0.65f; }
+                                          else if (k == 6) { ni = idx + w - 1; sp = 0.65f; }
+                                          else { ni = idx + w + 1; sp = 0.65f; }
                                           int nc = copy[ni];
                                           int nr0 = (nc >> 16) & 255, ng0 = (nc >> 8) & 255, nb0 = nc & 255;
                                           float ny = 0.299f * nr0 + 0.587f * ng0 + 0.114f * nb0;
                                           float dy = Math.abs(ny - yc);
-                                          if (dy < 26f) {
-                                              float nw = 1f - dy * 0.03846154f;
+                                          if (dy < 40f) {
+                                              float nw = (1f - dy * 0.025f) * sp;
                                               cbS += (nb0 - ny) * nw;
                                               crS += (nr0 - ny) * nw;
-                                              wt += nw;
+                                              wc += nw;
+                                          }
+                                          if (dy < 20f) {
+                                              float nl = (1f - dy * 0.05f) * sp;
+                                              yS += ny * nl;
+                                              wy += nl;
                                           }
                                       }
-                                      float invW = 1f / wt;
-                                      float ncb = cbC + (cbS * invW - cbC) * darkFactor;
-                                      float ncr = crC + (crS * invW - crC) * darkFactor;
-                                      int nr = clampByte(yc + ncr);
-                                      int nb = clampByte(yc + ncb);
-                                      int ng = clampByte((yc - 0.299f * nr - 0.114f * nb) * 1.7035775f);
+                                      float nY = yc + (yS / wy - yc) * lumaMix;
+                                      float ncb = cbC + (cbS / wc - cbC) * chromaMix;
+                                      float ncr = crC + (crS / wc - crC) * chromaMix;
+                                      int nr = clampByte(nY + ncr);
+                                      int nb = clampByte(nY + ncb);
+                                      int ng = clampByte((nY - 0.299f * nr - 0.114f * nb) * 1.7035775f);
                                       buf[idx] = 0xFF000000 | (nr << 16) | (ng << 8) | nb;
                                   }
                               }
@@ -2199,8 +2310,8 @@ jobs:
                       int oriTag = readExifOrientation(frames.get(refIdx));
                       int rotDeg = rotationDegreesFromExif(oriTag);
                       FrameProxy refProxy = proxies.get(refIdx);
-                      final float baseSigma = Math.max(4.5f, (refProxy != null ? refProxy.noiseSigma : 4.0f) * 1.45f);
-                      final boolean needChromaClean = (refProxy == null || refProxy.noiseSigma >= 5.0f || refProxy.mean < 100f);
+                      final float baseSigma = Math.max(6.2f, (refProxy != null ? refProxy.noiseSigma : 4.5f) * 1.85f);
+                      final boolean needChromaClean = true;
                       double maxSharp = Math.max(1e-3, bestSharp);
 
                       BitmapFactory.Options bOpts = new BitmapFactory.Options();
@@ -2216,7 +2327,7 @@ jobs:
 
                       final int fw = w;
                       final int fh = h;
-                      final float sharpenStrength = applyDetail ? 0.82f : 0.52f;
+                      final float sharpenStrength = applyDetail ? 0.68f : 0.38f;
                       FullResStripWriter writer = null;
 
                       if (canDecodeBurstInMemory(fw, fh, n)) {
@@ -2244,7 +2355,7 @@ jobs:
 
                               final int[] merged = new int[fw * fh];
                               final int frameCount = n;
-                              final float sharpBaseSigma = Math.max(3.6f, (refProxy != null ? refProxy.noiseSigma : 3.5f) * 1.12f);
+                              final float sharpBaseSigma = Math.max(5.4f, (refProxy != null ? refProxy.noiseSigma : 4.0f) * 1.65f);
                               runRowParallel(fh, new RowTask() {
                                   @Override
                                   public void run(int y0, int y1) {
@@ -2273,16 +2384,16 @@ jobs:
                                                   float yD = 0.299f * ((cD >> 16) & 255) + 0.587f * ((cD >> 8) & 255) + 0.114f * (cD & 255);
                                                   edgeMag = Math.abs(yR - yL) + Math.abs(yD - yU);
                                               }
-                                              float edgeProtect = 1f / (1f + edgeMag * 0.045f);
+                                              float edgeProtect = 1f / (1f + edgeMag * 0.032f);
                                               float lumNorm = refY * 0.00392157f;
-                                              float kY = sharpBaseSigma * (0.55f + 0.90f * (1f - lumNorm));
-                                              float kC = sharpBaseSigma * (1.80f + 1.40f * (1f - lumNorm));
+                                              float kY = sharpBaseSigma * (0.72f + 1.15f * (1f - lumNorm));
+                                              float kC = sharpBaseSigma * (2.40f + 1.80f * (1f - lumNorm));
 
-                                              float yAcc = refY * 2.2f;
-                                              float cbAcc = refCb * 1.4f;
-                                              float crAcc = refCr * 1.4f;
-                                              float wyAcc = 2.2f;
-                                              float wcAcc = 1.4f;
+                                              float yAcc = refY * 1.45f;
+                                              float cbAcc = refCb * 1.05f;
+                                              float crAcc = refCr * 1.05f;
+                                              float wyAcc = 1.45f;
+                                              float wcAcc = 1.05f;
 
                                               for (int i = 0; i < frameCount; i++) {
                                                   if (i == refI) continue;
@@ -2302,8 +2413,8 @@ jobs:
                                                   float nY = (ym - refY) / kY;
                                                   float nC = (Math.abs(cbm - refCb) + Math.abs(crm - refCr)) / kC;
                                                   float sr = sharpRatios[i];
-                                                  float wY = (nY * nY > 9f) ? 0f : ((sr * edgeProtect) / (1f + nY * nY * 1.35f));
-                                                  float wC = (nC * nC > 12f) ? 0f : ((sr * 1.2f) / (1f + nC * nC));
+                                                  float wY = (nY * nY > 14f) ? 0f : ((sr * edgeProtect * 1.25f) / (1f + nY * nY * 0.95f));
+                                                  float wC = (nC * nC > 18f) ? 0f : ((sr * 1.55f) / (1f + nC * nC * 0.8f));
 
                                                   yAcc += ym * wY;
                                                   wyAcc += wY;
@@ -3195,7 +3306,7 @@ jobs:
                               float[] fLin = normalizeRawFrame(f, extractBlackLevels(cc, r), whiteLevel);
                               for (int i = 0; i < w * h; i++) {
                                   float d = Math.abs(fLin[i] - refLin[i]);
-                                  float wt = d < 0.06f ? 1f : (d < 0.16f ? 0.35f : 0.05f);
+                                  float wt = d < 0.085f ? 1.15f : (d < 0.20f ? 0.52f : 0.06f);
                                   mergedBayer[i] += fLin[i] * wt;
                                   wSum[i] += wt;
                               }
@@ -3250,8 +3361,26 @@ jobs:
                                               bVal = hAvg;
                                           }
                                       }
+                                      float rawMax = Math.max(rVal, Math.max(gVal, bVal));
+                                      float rawMin = Math.min(rVal, Math.min(gVal, bVal));
                                       rVal *= gR;
                                       bVal *= gB;
+                                      // Prevent red/magenta clipped highlights when green saturates before R/B under WB gains
+                                      if (rawMax >= 0.92f) {
+                                          float satPeak = Math.max(rVal, Math.max(gVal, bVal));
+                                          if (gVal >= 0.94f && gVal < satPeak && rawMin > 0.35f) {
+                                              float gT = Math.min(1f, (gVal - 0.94f) / 0.055f);
+                                              float gSm = gT * gT * (3f - 2f * gT);
+                                              gVal += (satPeak - gVal) * gSm;
+                                          }
+                                          if (rawMin >= 0.72f) {
+                                              float nT = Math.min(1f, (rawMin - 0.72f) / 0.26f);
+                                              float nSm = nT * nT * (3f - 2f * nT);
+                                              rVal += (satPeak - rVal) * nSm;
+                                              gVal += (satPeak - gVal) * nSm;
+                                              bVal += (satPeak - bVal) * nSm;
+                                          }
+                                      }
                                       float lr = Math.max(0f, m0 * rVal + m1 * gVal + m2 * bVal);
                                       float lg = Math.max(0f, m3 * rVal + m4 * gVal + m5 * bVal);
                                       float lb = Math.max(0f, m6 * rVal + m7 * gVal + m8 * bVal);
@@ -3261,6 +3390,9 @@ jobs:
                           }
                       });
 
+                      if ("raw_denoise".equals(mode)) {
+                          cleanShadowChromaInPlace(pixels, w, h);
+                      }
                       Bitmap bmp = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888);
                       Matrix mat = new Matrix();
                       if (orientationDeg != 0) mat.postRotate(orientationDeg);
@@ -5273,7 +5405,7 @@ jobs:
                                                   // In-RAM RAW_SENSOR -> JPEG & fast RAM linear bracketing pipeline (skips OEM JPEG compression/sharpening)
                                                   if (wantRawInRam && "jpg".equals(reqFormat) && curSessionHasRaw && activeRawReader != null && curRawSize != null) {
                                                       final CameraCharacteristics rawCcNow = curTargetChars != null ? curTargetChars : curOpenChars;
-                                                      final int rawBurstCount = (wantHdr || wantDenoise || wantAntiBlur) ? Math.min(3, burstCount) : 1;
+                                                      final int rawBurstCount = wantDenoise ? Math.min(5, burstCount) : ((wantHdr || wantAntiBlur) ? Math.min(3, burstCount) : 1);
                                                       if (isRawInRamSupported(rawCcNow) && hasRamBudgetForRaw(curRawSize, rawBurstCount)) {
                                                           final String rMode = wantHdr ? "raw_hdr" : (wantDenoise ? "raw_denoise" : (wantAntiBlur ? "raw_antiblur" : "raw_jpg"));
                                                           final int rawOriNow = computeJpegOrientation(curTargetChars);
@@ -5441,6 +5573,12 @@ jobs:
                       @JavascriptInterface
                       public void setScreenFlashBrightness(boolean active) {
                           setWindowBrightness(active);
+                      }
+
+                      @JavascriptInterface
+                      public void setBackgroundProcessing(int activeCount, String label) {
+                          activeJsProcJobs.set(Math.max(0, activeCount));
+                          updateProcessingNotification(label);
                       }
 
                       @JavascriptInterface
@@ -5691,6 +5829,123 @@ jobs:
           """)
           with open(main_activity_path, "w", encoding="utf-8") as f:
               f.write(java_code)
+
+          service_path = "android/app/src/main/java/com/filmsimpocket/app/ProcessingService.java"
+          service_code = textwrap.dedent("""\
+              package com.filmsimpocket.app;
+
+              import android.app.Notification;
+              import android.app.NotificationChannel;
+              import android.app.NotificationManager;
+              import android.app.PendingIntent;
+              import android.app.Service;
+              import android.content.Intent;
+              import android.content.pm.ServiceInfo;
+              import android.os.Build;
+              import android.os.IBinder;
+
+              public class ProcessingService extends Service {
+                  public static final String CHANNEL_ID = "filmsim_processing";
+                  public static final int NOTIF_ID = 4201;
+                  public static final String ACTION_UPDATE = "com.filmsimpocket.app.ACTION_PROC_UPDATE";
+                  public static final String ACTION_STOP = "com.filmsimpocket.app.ACTION_PROC_STOP";
+                  public static final String EXTRA_COUNT = "count";
+                  public static final String EXTRA_LABEL = "label";
+
+                  private NotificationManager nm;
+
+                  @Override
+                  public void onCreate() {
+                      super.onCreate();
+                      nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                      ensureChannel();
+                  }
+
+                  private void ensureChannel() {
+                      if (Build.VERSION.SDK_INT >= 26 && nm != null) {
+                          NotificationChannel ch = new NotificationChannel(
+                              CHANNEL_ID,
+                              "Photo Processing",
+                              NotificationManager.IMPORTANCE_LOW
+                          );
+                          ch.setDescription("Keeps FilmSim Pocket alive while developing photos in the background.");
+                          ch.setShowBadge(false);
+                          ch.enableVibration(false);
+                          ch.setSound(null, null);
+                          nm.createNotificationChannel(ch);
+                      }
+                  }
+
+                  private Notification buildNotification(int count, String label) {
+                      Intent openApp = new Intent(this, MainActivity.class);
+                      openApp.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                      int pFlags = Build.VERSION.SDK_INT >= 23
+                          ? (PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)
+                          : PendingIntent.FLAG_UPDATE_CURRENT;
+                      PendingIntent pi = PendingIntent.getActivity(this, 0, openApp, pFlags);
+
+                      String title = count > 1
+                          ? ("Processing " + count + " photos")
+                          : "Processing photo";
+                      String text = (label != null && !label.isEmpty())
+                          ? label
+                          : "Developing in background…";
+
+                      Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                          ? new Notification.Builder(this, CHANNEL_ID)
+                          : new Notification.Builder(this);
+                      b.setContentTitle(title)
+                          .setContentText(text)
+                          .setSmallIcon(android.R.drawable.ic_menu_camera)
+                          .setOngoing(true)
+                          .setOnlyAlertOnce(true)
+                          .setProgress(0, 0, true)
+                          .setContentIntent(pi);
+                      if (Build.VERSION.SDK_INT >= 31) {
+                          b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+                      }
+                      return b.build();
+                  }
+
+                  @Override
+                  public int onStartCommand(Intent intent, int flags, int startId) {
+                      String action = intent != null ? intent.getAction() : ACTION_UPDATE;
+                      if (ACTION_STOP.equals(action)) {
+                          try {
+                              if (Build.VERSION.SDK_INT >= 24) {
+                                  stopForeground(STOP_FOREGROUND_REMOVE);
+                              } else {
+                                  stopForeground(true);
+                              }
+                          } catch (Exception ignored) {}
+                          stopSelf();
+                          return START_NOT_STICKY;
+                      }
+                      int count = intent != null ? Math.max(1, intent.getIntExtra(EXTRA_COUNT, 1)) : 1;
+                      String label = intent != null ? intent.getStringExtra(EXTRA_LABEL) : "";
+                      Notification notif = buildNotification(count, label);
+                      try {
+                          if (Build.VERSION.SDK_INT >= 29) {
+                              startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                          } else {
+                              startForeground(NOTIF_ID, notif);
+                          }
+                      } catch (Exception ignored) {
+                          if (nm != null) {
+                              try { nm.notify(NOTIF_ID, notif); } catch (Exception ignored2) {}
+                          }
+                      }
+                      return START_NOT_STICKY;
+                  }
+
+                  @Override
+                  public IBinder onBind(Intent intent) {
+                      return null;
+                  }
+              }
+          """)
+          with open(service_path, "w", encoding="utf-8") as f:
+              f.write(service_code)
           PY
 
       - name: Build Debug APK

@@ -328,21 +328,22 @@ export function blendDenoiseFrames(frames: HTMLCanvasElement[]): HTMLCanvasEleme
   const accWY = new Float32Array(nPx);
   const accWC = new Float32Array(nPx);
 
-  // Seed with strong anchor bias (2.2) so the sharpest frame locks fine edges in place
+  // Balanced anchor bias (1.45 luma / 1.05 chroma) lets secondary frames cancel ~2x more noise
+  // while edge protection keeps sharp detail crisp
   for (let p = 0, o = 0; p < nPx; p++, o += 4) {
     const r = refData[o];
     const g = refData[o + 1];
     const b = refData[o + 2];
     const y = 0.299 * r + 0.587 * g + 0.114 * b;
-    accY[p] = y * 2.2;
-    accCb[p] = (b - y) * 1.4;
-    accCr[p] = (r - y) * 1.4;
-    accWY[p] = 2.2;
-    accWC[p] = 1.4;
+    accY[p] = y * 1.45;
+    accCb[p] = (b - y) * 1.05;
+    accCr[p] = (r - y) * 1.05;
+    accWY[p] = 1.45;
+    accWC[p] = 1.05;
   }
 
-  // Tighter luma sigma preserves crisp texture while wider chroma sigma kills color noise cleanly
-  const baseSigma = Math.max(3.6, refProxy.noiseSigma * 1.12);
+  // Stronger noise-adaptive luma sigma and wide chroma sigma kill both grain & color speckle cleanly
+  const baseSigma = Math.max(5.5, refProxy.noiseSigma * 1.65);
   const maxSharp = Math.max(1e-3, bestSharp);
 
   for (let f = 0; f < frames.length; f++) {
@@ -365,7 +366,7 @@ export function blendDenoiseFrames(frames: HTMLCanvasElement[]): HTMLCanvasEleme
       refProxy.mean,
       proxies[f].mean,
     );
-    const sharpRatio = Math.max(0.25, Math.min(1.0, Math.pow(proxies[f].sharpness / maxSharp, 1.35)));
+    const sharpRatio = Math.max(0.32, Math.min(1.0, Math.pow(proxies[f].sharpness / maxSharp, 1.15)));
     const wStride = w * 4;
 
     for (let y = 0; y < h; y++) {
@@ -391,7 +392,7 @@ export function blendDenoiseFrames(frames: HTMLCanvasElement[]): HTMLCanvasEleme
         const baseCb = refData[ro + 2] - baseY;
         const baseCr = refData[ro] - baseY;
 
-        // Edge-aware luma weight: keep anchor edges razor sharp, merge flat noisy shadows strongly
+        // Edge-aware luma weight: keep strong edges crisp, merge flat/noisy regions aggressively
         let edgeMag = 0;
         if (x > 0 && x < w - 1 && y > 0 && y < h - 1) {
           const yL = 0.299 * refData[ro - 4] + 0.587 * refData[ro - 3] + 0.114 * refData[ro - 2];
@@ -400,20 +401,19 @@ export function blendDenoiseFrames(frames: HTMLCanvasElement[]): HTMLCanvasEleme
           const yD = 0.299 * refData[ro + wStride] + 0.587 * refData[ro + wStride + 1] + 0.114 * refData[ro + wStride + 2];
           edgeMag = Math.abs(yR - yL) + Math.abs(yD - yU);
         }
-        const edgeProtect = 1 / (1 + edgeMag * 0.045);
+        const edgeProtect = 1 / (1 + edgeMag * 0.032);
 
         const lumNorm = baseY * 0.00392157;
-        const kY = baseSigma * (0.55 + 0.9 * (1 - lumNorm));
-        const kC = baseSigma * (1.8 + 1.4 * (1 - lumNorm));
+        const kY = baseSigma * (0.72 + 1.15 * (1 - lumNorm));
+        const kC = baseSigma * (2.4 + 1.8 * (1 - lumNorm));
 
         const dY = yM - baseY;
         const dC = Math.abs(cbM - baseCb) + Math.abs(crM - baseCr);
 
         const normY = dY / kY;
         const normC = dC / kC;
-        // Reject ghosting/misaligned luma hard so edges NEVER smear
-        const wY = normY * normY > 9 ? 0 : (sharpRatio * edgeProtect) / (1 + normY * normY * 1.35);
-        const wC = normC * normC > 12 ? 0 : (sharpRatio * 1.2) / (1 + normC * normC);
+        const wY = normY * normY > 14 ? 0 : (sharpRatio * edgeProtect * 1.25) / (1 + normY * normY * 0.95);
+        const wC = normC * normC > 18 ? 0 : (sharpRatio * 1.55) / (1 + normC * normC * 0.8);
 
         accY[p] += yM * wY;
         accWY[p] += wY;
@@ -438,38 +438,57 @@ export function blendDenoiseFrames(frames: HTMLCanvasElement[]): HTMLCanvasEleme
     outData[o + 3] = 255;
   }
 
-  // Gentle edge-aware chroma cleanup in noisy / low-light shots only (skips bright daylight for speed)
-  if (refProxy.noiseSigma >= 5.0 || refProxy.mean < 100) {
+  // Always run edge-preserving spatial chroma + shadow luma cleanup for visibly cleaner output
+  {
     const copy = new Uint8ClampedArray(outData);
     const w4 = w * 4;
+    const lumaThr = Math.max(12, Math.min(28, refProxy.noiseSigma * 2.4));
+    const chromaThr = Math.max(24, Math.min(46, refProxy.noiseSigma * 4.2));
     for (let y = 1; y < h - 1; y++) {
       const row = y * w;
       for (let x = 1; x < w - 1; x++) {
         const o = (row + x) * 4;
         const yc = 0.299 * copy[o] + 0.587 * copy[o + 1] + 0.114 * copy[o + 2];
-        if (yc > 110) continue;
-        const darkFactor = (1 - yc / 110) * 0.42;
+        const darkFactor = yc < 165 ? 0.35 + (1 - yc / 165) * 0.42 : 0.24;
+        const lumaMix = yc < 120 ? (1 - yc / 120) * 0.42 : 0.14;
         const cbC = copy[o + 2] - yc;
         const crC = copy[o] - yc;
+        let yS = yc;
+        let wy = 1;
         let cbS = cbC;
         let crS = crC;
-        let wt = 1;
-        for (let k = 0; k < 4; k++) {
-          const no = k === 0 ? o - 4 : k === 1 ? o + 4 : k === 2 ? o - w4 : o + w4;
+        let wc = 1;
+        for (let k = 0; k < 8; k++) {
+          const no =
+            k === 0 ? o - 4
+            : k === 1 ? o + 4
+            : k === 2 ? o - w4
+            : k === 3 ? o + w4
+            : k === 4 ? o - w4 - 4
+            : k === 5 ? o - w4 + 4
+            : k === 6 ? o + w4 - 4
+            : o + w4 + 4;
+          const sp = k < 4 ? 1.0 : 0.65;
           const ny = 0.299 * copy[no] + 0.587 * copy[no + 1] + 0.114 * copy[no + 2];
           const dy = Math.abs(ny - yc);
-          if (dy < 26) {
-            const nw = 1 - dy / 26;
+          if (dy < chromaThr) {
+            const nw = (1 - dy / chromaThr) * sp;
             cbS += (copy[no + 2] - ny) * nw;
             crS += (copy[no] - ny) * nw;
-            wt += nw;
+            wc += nw;
+          }
+          if (dy < lumaThr) {
+            const nl = (1 - dy / lumaThr) * sp;
+            yS += ny * nl;
+            wy += nl;
           }
         }
-        const ncb = cbC + (cbS / wt - cbC) * darkFactor;
-        const ncr = crC + (crS / wt - crC) * darkFactor;
-        const nr = yc + ncr;
-        const nb = yc + ncb;
-        const ng = (yc - 0.299 * nr - 0.114 * nb) * 1.7035775;
+        const nY = yc + (yS / wy - yc) * lumaMix;
+        const ncb = cbC + (cbS / wc - cbC) * darkFactor;
+        const ncr = crC + (crS / wc - crC) * darkFactor;
+        const nr = nY + ncr;
+        const nb = nY + ncb;
+        const ng = (nY - 0.299 * nr - 0.114 * nb) * 1.7035775;
         outData[o] = nr < 0 ? 0 : nr > 255 ? 255 : (nr + 0.5) | 0;
         outData[o + 1] = ng < 0 ? 0 : ng > 255 ? 255 : (ng + 0.5) | 0;
         outData[o + 2] = nb < 0 ? 0 : nb > 255 ? 255 : (nb + 0.5) | 0;
@@ -478,8 +497,8 @@ export function blendDenoiseFrames(frames: HTMLCanvasElement[]): HTMLCanvasEleme
   }
 
   outCtx.putImageData(refImg, 0, 0);
-  // Crisp GCam Sabre-inspired dual-radius luma micro-detail recovery
-  applyPreCaptureDetailStrength(out, 0.55);
+  // Subtle micro-detail recovery so strong denoise stays crisp, not waxy
+  applyPreCaptureDetailStrength(out, 0.38);
   return out;
 }
 

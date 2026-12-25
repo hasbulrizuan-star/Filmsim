@@ -185,6 +185,7 @@ export interface AndroidCameraBridge {
   readCaptureChunk?: (requestId: string, offset: number, length: number) => string;
   getCaptureSize?: (requestId: string) => number;
   deleteCaptureFile?: (requestId: string) => void;
+  setBackgroundProcessing?: (activeCount: number, label: string) => void;
 }
 
 declare global {
@@ -198,6 +199,7 @@ declare global {
     __filmsimPermissionsUpdated?: (cameraGranted: boolean) => void;
     __filmsimNativeCameraState?: (state: NativeCameraStateEvent) => void;
     __filmsimHardwareShutter?: () => void;
+    __filmsimHandleBack?: () => boolean;
   }
 }
 
@@ -438,6 +440,14 @@ export function resetNativeFocus(): void {
 export function setNativeHardwareShutterEnabled(enabled: boolean): void {
   try {
     window.AndroidFilmSim?.setNativeHardwareShutterEnabled?.(Boolean(enabled));
+  } catch {
+    // Ignore on older bridges / web browsers
+  }
+}
+
+export function setNativeBackgroundProcessing(activeCount: number, label = ''): void {
+  try {
+    window.AndroidFilmSim?.setBackgroundProcessing?.(Math.max(0, Math.floor(activeCount)), label);
   } catch {
     // Ignore on older bridges / web browsers
   }

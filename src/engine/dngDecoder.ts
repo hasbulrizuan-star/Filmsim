@@ -736,14 +736,30 @@ function decodeCfaBayerIfd(
         }
       }
 
-      // Highlight magenta protection ONLY when all raw channels hit saturation
-      const allSaturated = r >= 0.992 && g >= 0.992 && b >= 0.992;
+      // Highlight reconstruction / magenta-red cast prevention:
+      // Under typical sensor WB gains (R ~2.0, G ~1.0, B ~1.6), green clips FIRST while R/B keep rising,
+      // which creates hidden red/magenta spikes above 1.0 that turn bright red when Highlights are pulled down.
       let wr = r * wb[0];
       let wg = g * wb[1];
       let wbB = b * wb[2];
-      if (allSaturated) {
+      const maxRaw = Math.max(r, g, b);
+      const minRaw = Math.min(r, g, b);
+      if (maxRaw >= 0.92) {
         const satPeak = Math.max(wr, wg, wbB);
-        wr = wg = wbB = satPeak;
+        // 1. When green clips first on bright neutral areas, lift green smoothly to prevent magenta/red cast.
+        if (g >= 0.94 && wg < satPeak && minRaw > 0.35) {
+          const gT = Math.min(1, (g - 0.94) / 0.055);
+          const gSmooth = gT * gT * (3 - 2 * gT);
+          wg += (satPeak - wg) * gSmooth;
+        }
+        // 2. As all channels approach saturation, roll smoothly toward clean neutral white.
+        if (minRaw >= 0.72) {
+          const nT = Math.min(1, (minRaw - 0.72) / 0.26);
+          const nSmooth = nT * nT * (3 - 2 * nT);
+          wr += (satPeak - wr) * nSmooth;
+          wg += (satPeak - wg) * nSmooth;
+          wbB += (satPeak - wbB) * nSmooth;
+        }
       }
 
       const srRaw = m[0] * wr + m[1] * wg + m[2] * wbB;

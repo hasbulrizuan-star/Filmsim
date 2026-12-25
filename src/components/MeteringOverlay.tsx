@@ -5,8 +5,6 @@ interface MeteringOverlayProps {
   visible: boolean;
   canvasRef: React.RefObject<HTMLCanvasElement | null>;
   analysis: SceneAnalysis;
-  busy?: boolean;
-  llmEnabled?: boolean;
 }
 
 interface Rect {
@@ -20,8 +18,6 @@ export const MeteringOverlay: React.FC<MeteringOverlayProps> = ({
   visible,
   canvasRef,
   analysis,
-  busy = false,
-  llmEnabled = false,
 }) => {
   const [rect, setRect] = useState<Rect | null>(null);
 
@@ -81,24 +77,8 @@ export const MeteringOverlay: React.FC<MeteringOverlayProps> = ({
     >
       {/* Clean top-left status badge */}
       <div className="absolute top-2 left-2 px-2 py-1 rounded-md bg-black/75 border border-white/15 font-mono text-[10px] leading-none text-zinc-100 flex items-center gap-1.5 backdrop-blur-sm">
-        <span
-          className={`w-1.5 h-1.5 rounded-full ${
-            busy
-              ? 'bg-amber-400 animate-pulse'
-              : analysis.meterEngine === 'llm'
-                ? 'bg-emerald-400'
-                : 'bg-zinc-400'
-          }`}
-        />
-        <span>
-          {busy
-            ? 'LLM detecting subjects…'
-            : analysis.meterEngine === 'llm'
-              ? `LLM · ${analysis.sceneLabel}${subjects.length > 0 ? ` (${subjects.length})` : ''}`
-              : llmEnabled
-                ? `Metered · ${analysis.sceneLabel}`
-                : 'Photometric · Enable AI vision LLM for boxes'}
-        </span>
+        <span className="w-1.5 h-1.5 rounded-full bg-zinc-400" />
+        <span>{`Metered · ${analysis.sceneLabel}`}</span>
       </div>
 
       {/* Verified light sources (only drawn when confirmed by a vision LLM) */}

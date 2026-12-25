@@ -85,14 +85,11 @@ import {
   CAMERA_ASPECT_RATIO_OPTIONS,
   CameraAspectRatio,
   CameraCaptureMode,
-  LlmSettings,
   loadCameraSettings,
   saveCameraSettings,
 } from '../engine/settings';
-import { LlmAppAction, recommendCameraExposureWithLlm } from '../engine/llmEngine';
 import { FilmProfileId, PhotoItem, UserPreset } from '../engine/types';
 import { HorizontalScroller } from './HorizontalScroller';
-import { LlmAssistantDrawer, LlmModelsSettingsBody } from './LlmAssistantPanel';
 
 interface CameraViewfinderProps {
   active: boolean;
@@ -114,8 +111,8 @@ interface CameraViewfinderProps {
   onOpenGallery: () => void;
   onOpenEditor: () => void;
   onLoadSamples: () => void;
-  llmSettings: LlmSettings;
-  onChangeLlmSettings: (next: LlmSettings) => void;
+  bgPendingCount: number;
+  onNativePendingChange: (count: number) => void;
   onToast: (text: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
 }
 
@@ -132,7 +129,7 @@ interface LensOption {
 
 type GridMode = 'off' | 'thirds' | 'golden';
 type TimerMode = 0 | 3 | 10;
-type OptionsTab = 'quick' | 'exposure' | 'compute' | 'film' | 'ai';
+type OptionsTab = 'quick' | 'exposure' | 'compute' | 'film';
 
 interface ConflictDetail {
   setting: string;
@@ -600,8 +597,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   onOpenGallery,
   onOpenEditor,
   onLoadSamples,
-  llmSettings,
-  onChangeLlmSettings,
+  bgPendingCount,
+  onNativePendingChange,
   onToast,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -658,27 +655,16 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   const [countdown, setCountdown] = useState<number | null>(null);
   const [focusRing, setFocusRing] = useState<{ x: number; y: number; key: number } | null>(null);
   const [evSliderOpen, setEvSliderOpen] = useState(false);
-  const [llmDrawerOpen, setLlmDrawerOpen] = useState(false);
-  const [llmDrawerTab, setLlmDrawerTab] = useState<'chat' | 'models'>('chat');
-  const [canUndoCamLlm, setCanUndoCamLlm] = useState(false);
-  const lastCamSnapRef = useRef<{
-    flashMode: FlashMode;
-    gridMode: GridMode;
-    timerMode: TimerMode;
-    captureFormat: CaptureFormat;
-    aspectRatio: CameraAspectRatio;
-    captureMode: CameraCaptureMode;
-    manualSettings: ManualCameraSettings;
-    compOptions: CompPhotoOptions;
-    mirrorFrontCamera: boolean;
-    portraitMode: boolean;
-    maxResMode: boolean;
-    selectedProfileId: FilmProfileId;
-  } | null>(null);
+  const [bgDonePulseKey, setBgDonePulseKey] = useState(0);
+  const prevBgPendingRef = useRef(0);
+  useEffect(() => {
+    if (prevBgPendingRef.current > 0 && bgPendingCount === 0) {
+      setBgDonePulseKey((k) => k + 1);
+    }
+    prevBgPendingRef.current = bgPendingCount;
+  }, [bgPendingCount]);
   const focusDismissTimerRef = useRef<number | null>(null);
   const [activeDeviceId, setActiveDeviceId] = useState<string>('');
-
-  const [llmEvBusy, setLlmEvBusy] = useState(false);
 
   // Manual controls, Computational Photo (ALL OFF by default), RAW format, High-MP unbinned, Gallery
   const [manualSettings, setManualSettings] = useState<ManualCameraSettings>(
@@ -2056,60 +2042,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     return c;
   }, []);
 
-  const measureExposureWithLlm = useCallback(
-    async (opts?: { silent?: boolean }): Promise<number | null> => {
-      if (isManualAe) return null;
-      if (useNativeLive) {
-        if (!opts?.silent) {
-          onToast(
-            'Live LLM auto-exposure runs on web/desktop streams. Native Camera2 frame metering needs an APK update.',
-            'info',
-          );
-        }
-        return null;
-      }
-      const frame = grabPreviewCanvasForMeter();
-      if (!frame) return null;
-      const evMin = capabilities?.evMin ?? -2;
-      const evMax = capabilities?.evMax ?? 2;
-      const evStep = capabilities?.evStep && capabilities.evStep > 0 ? capabilities.evStep : 0.25;
-      setLlmEvBusy(true);
-      try {
-        const result = await Promise.race([
-          recommendCameraExposureWithLlm(frame, llmSettings, evMin, evMax),
-          new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 1800)),
-        ]);
-        if (!result) return null;
-        const snapped = Math.round(result.evComp / evStep) * evStep;
-        const nextEv = Math.max(evMin, Math.min(evMax, Number(snapped.toFixed(2))));
-        setManualSettings((prev) =>
-          prev.mode === 'manual' && (prev.iso !== null || prev.exposureTimeNs !== null)
-            ? prev
-            : { ...prev, mode: 'auto', evComp: nextEv },
-        );
-        const label = `EV ${nextEv > 0 ? '+' : ''}${nextEv.toFixed(1)}`;
-        showHudPulse(`${label} · AI`);
-        if (!opts?.silent) {
-          onToast(`${result.providerLabel}: ${label} (${result.reason})`, 'success');
-        }
-        return nextEv;
-      } finally {
-        frame.width = 0;
-        frame.height = 0;
-        setLlmEvBusy(false);
-      }
-    },
-    [
-      isManualAe,
-      useNativeLive,
-      grabPreviewCanvasForMeter,
-      capabilities,
-      llmSettings,
-      onToast,
-      showHudPulse,
-    ],
-  );
-
   const flushPendingZoom = useCallback(() => {
     vfZoomRafRef.current = null;
     const requested = vfPendingZoomRef.current;
@@ -2237,140 +2169,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     [capabilities, manualSettings.mode, manualSettings.iso, manualSettings.exposureTimeNs, showHudPulse],
   );
 
-  const handleCameraLlmActions = useCallback(
-    (actions: LlmAppAction[]) => {
-      if (actions.length === 0) return;
-      lastCamSnapRef.current = {
-        flashMode,
-        gridMode,
-        timerMode,
-        captureFormat,
-        aspectRatio,
-        captureMode,
-        manualSettings,
-        compOptions,
-        mirrorFrontCamera,
-        portraitMode,
-        maxResMode,
-        selectedProfileId,
-      };
-      setCanUndoCamLlm(true);
-
-      const evMin = capabilities?.evMin ?? -2;
-      const evMax = capabilities?.evMax ?? 2;
-
-      for (const act of actions) {
-        switch (act.kind) {
-          case 'set_ev': {
-            const base = act.relative ? manualSettings.evComp + act.value : act.value;
-            const nextEv = Math.max(evMin, Math.min(evMax, Number(base.toFixed(2))));
-            setManualSettings((prev) => ({
-              ...prev,
-              mode: 'auto',
-              iso: null,
-              exposureTimeNs: null,
-              evComp: nextEv,
-            }));
-            break;
-          }
-          case 'set_aspect':
-            setAspectRatio(act.value);
-            break;
-          case 'set_format':
-            setCaptureFormat(act.value);
-            break;
-          case 'set_flash':
-            setFlashMode(act.value);
-            break;
-          case 'set_grid':
-            setGridMode(act.value);
-            break;
-          case 'set_timer':
-            setTimerMode(act.value);
-            break;
-          case 'set_mirror':
-            setMirrorFrontCamera(act.value);
-            break;
-          case 'set_portrait':
-            setPortraitMode(act.value);
-            break;
-          case 'set_max_res':
-            setMaxResMode(act.value);
-            break;
-          case 'set_capture_mode':
-            onChangeCaptureMode(act.value);
-            break;
-          case 'set_manual':
-            setManualSettings((prev) => ({ ...prev, ...act.patch }));
-            break;
-          case 'set_comp':
-            setCompOptions((prev) => ({ ...prev, ...act.patch }));
-            break;
-          case 'set_profile':
-            onSelectProfile(act.value);
-            break;
-          case 'reset_camera':
-            setFlashMode('off');
-            setGridMode('thirds');
-            setTimerMode(0);
-            setAspectRatio('full');
-            setCaptureFormat('jpg');
-            setPortraitMode(false);
-            setManualSettings({ ...DEFAULT_MANUAL_SETTINGS });
-            setCompOptions({ ...DEFAULT_COMP_OPTIONS });
-            onSelectProfile('natural');
-            break;
-          case 'open_editor':
-            setLlmDrawerOpen(false);
-            onOpenEditor();
-            break;
-          default:
-            break;
-        }
-      }
-      showHudPulse('AI updated camera');
-    },
-    [
-      flashMode,
-      gridMode,
-      timerMode,
-      captureFormat,
-      aspectRatio,
-      captureMode,
-      manualSettings,
-      compOptions,
-      mirrorFrontCamera,
-      portraitMode,
-      maxResMode,
-      selectedProfileId,
-      capabilities,
-      onChangeCaptureMode,
-      onSelectProfile,
-      onOpenEditor,
-      showHudPulse,
-    ],
-  );
-
-  const handleUndoCameraLlm = useCallback(() => {
-    const snap = lastCamSnapRef.current;
-    if (!snap) return;
-    setFlashMode(snap.flashMode);
-    setGridMode(snap.gridMode);
-    setTimerMode(snap.timerMode);
-    setCaptureFormat(snap.captureFormat);
-    setAspectRatio(snap.aspectRatio);
-    onChangeCaptureMode(snap.captureMode);
-    setManualSettings(snap.manualSettings);
-    setCompOptions(snap.compOptions);
-    setMirrorFrontCamera(snap.mirrorFrontCamera);
-    setPortraitMode(snap.portraitMode);
-    setMaxResMode(snap.maxResMode);
-    onSelectProfile(snap.selectedProfileId);
-    lastCamSnapRef.current = null;
-    setCanUndoCamLlm(false);
-    showHudPulse('Undid AI change');
-  }, [onChangeCaptureMode, onSelectProfile, showHudPulse]);
-
   const handleTapFocus = async (clientX: number, clientY: number) => {
     const targetEl = vfFrameRef.current || vfContainerRef.current;
     if (!ready || error || pendingOverride || !targetEl) return;
@@ -2475,6 +2273,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       const dispatchNativeShot = (usedScreenFlash: boolean) => {
         triggerShutterFeedback();
         inFlightCapturesRef.current += 1;
+        onNativePendingChange(inFlightCapturesRef.current);
         void (async () => {
           try {
             const file = await captureNativeLiveStill(
@@ -2483,9 +2282,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
               snapshotFormat,
               snapshotManual,
               snapshotComp,
-              (statusLabel) => {
-                if (statusLabel) showHudPulse(statusLabel);
-              },
+              undefined,
               snapshotMirror,
               snapshotAspect,
               snapshotMaxRes,
@@ -2518,6 +2315,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             }
           } finally {
             inFlightCapturesRef.current = Math.max(0, inFlightCapturesRef.current - 1);
+            onNativePendingChange(inFlightCapturesRef.current);
             if (usedScreenFlash) {
               window.setTimeout(() => {
                 setScreenFlashBurst(false);
@@ -2646,6 +2444,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
 
       triggerShutterFeedback();
       inFlightCapturesRef.current += 1;
+      onNativePendingChange(inFlightCapturesRef.current);
 
       const finishFlash = async () => {
         if (usedScreenFlash) {
@@ -2670,15 +2469,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
 
       void (async () => {
         try {
-          let effectiveEv = snapshotManual.evComp;
-          let aiAdjustedEv = false;
-          if (llmSettings.enabled && llmSettings.cameraAutoExposure && !isManualAe) {
-            const metered = await measureExposureWithLlm({ silent: true });
-            if (metered !== null) {
-              effectiveEv = metered;
-              aiAdjustedEv = true;
-            }
-          }
+          const effectiveEv = snapshotManual.evComp;
 
           if (canTryImageCapture && track) {
             try {
@@ -2697,8 +2488,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 const needsCrop = snapshotAspect !== 'full';
                 const needsDetail = snapshotComp.detail;
                 const needsPortrait = snapshotPortrait;
-                const needsEvShift = aiAdjustedEv && Math.abs(effectiveEv) >= 0.05;
-                if (needsMirror || needsCrop || needsDetail || needsPortrait || needsEvShift) {
+                if (needsMirror || needsCrop || needsDetail || needsPortrait) {
                   const bmp = await createImageBitmap(photoBlob);
                   const pc = computeAspectCrop(bmp.width, bmp.height, 1);
                   const outC = document.createElement('canvas');
@@ -2706,10 +2496,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                   outC.height = pc.ch;
                   const octx = outC.getContext('2d');
                   if (octx) {
-                    if (needsEvShift) {
-                      const factor = Math.pow(2, effectiveEv * 0.6);
-                      octx.filter = `brightness(${factor.toFixed(3)})`;
-                    }
                     if (needsMirror) {
                       octx.translate(pc.cw, 0);
                       octx.scale(-1, 1);
@@ -2822,6 +2608,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           await finishFlash();
         } finally {
           inFlightCapturesRef.current = Math.max(0, inFlightCapturesRef.current - 1);
+          onNativePendingChange(inFlightCapturesRef.current);
         }
       })();
     };
@@ -2862,11 +2649,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     stopStream,
     startCamera,
     onCapture,
+    onNativePendingChange,
     triggerShutterFeedback,
-    llmSettings.enabled,
-    llmSettings.cameraAutoExposure,
-    isManualAe,
-    measureExposureWithLlm,
   ]);
 
   const handleShutterPress = useCallback(() => {
@@ -2916,6 +2700,30 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       }
     };
   }, [active]);
+
+  // Let Android Back close overlays inside the camera before double-back exits the app
+  useEffect(() => {
+    if (!active) return;
+    const prev = window.__filmsimHandleBack;
+    window.__filmsimHandleBack = () => {
+      if (pendingOverride) {
+        setPendingOverride(null);
+        return true;
+      }
+      if (optionsOpen) {
+        setOptionsOpen(false);
+        return true;
+      }
+      if (evSliderOpen) {
+        setEvSliderOpen(false);
+        return true;
+      }
+      return prev ? prev() : false;
+    };
+    return () => {
+      window.__filmsimHandleBack = prev;
+    };
+  }, [active, pendingOverride, optionsOpen, evSliderOpen]);
 
   const handleFallbackFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files;
@@ -2984,9 +2792,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       items.push({ label: finalAutoEdit ? 'Final · Auto' : 'Final', accent: true });
     }
     if (manualSettings.mode === 'manual') items.push({ label: 'Manual', accent: true });
-    else if (llmSettings.enabled && llmSettings.cameraAutoExposure) {
-      items.push({ label: 'AI EV', accent: true });
-    }
     if (countCompEnabled(compOptions) > 0) items.push({ label: 'HDR' });
     if (flashMode === 'on') items.push({ label: 'Flash' });
     else if (flashMode === 'auto') items.push({ label: 'Flash A' });
@@ -3002,8 +2807,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     captureMode,
     finalAutoEdit,
     manualSettings.mode,
-    llmSettings.enabled,
-    llmSettings.cameraAutoExposure,
     compOptions,
     flashMode,
   ]);
@@ -3022,8 +2825,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     manualSettings.mode === 'manual' ||
     compEnabledCount > 0 ||
     captureMode === 'final' ||
-    selectedProfileId !== 'natural' ||
-    llmSettings.enabled;
+    selectedProfileId !== 'natural';
 
   // Exact 1:1 WYSIWYG viewfinder frame size inside vfContainerRef
   const vfFrameRect = useMemo(() => {
@@ -3248,7 +3050,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                       shortLabel: compEnabledCount > 0 ? `HDR·${compEnabledCount}` : 'HDR',
                     },
                     { id: 'film', label: 'Film', shortLabel: 'Film' },
-                    { id: 'ai', label: llmSettings.enabled ? 'AI · On' : 'AI', shortLabel: llmSettings.enabled ? 'AI·On' : 'AI' },
                   ];
                   const activeTabIdx = Math.max(
                     0,
@@ -3256,13 +3057,13 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                   );
                   return (
                     <div
-                      className="relative grid grid-cols-5 p-1 rounded-xl bg-white/[0.06] flex-1 min-w-0"
+                      className="relative grid grid-cols-4 p-1 rounded-xl bg-white/[0.06] flex-1 min-w-0"
                       role="tablist"
                       aria-label="Camera option sections"
                     >
                       <span
                         aria-hidden="true"
-                        className="vf-spring-slide pointer-events-none absolute top-1 bottom-1 left-1 w-[calc(20%-1.6px)] rounded-lg bg-white shadow-sm"
+                        className="vf-spring-slide pointer-events-none absolute top-1 bottom-1 left-1 w-[calc(25%-2px)] rounded-lg bg-white shadow-sm"
                         style={{ transform: `translate3d(${activeTabIdx * 100}%, 0, 0)` }}
                       />
                       {tabs.map((tab) => {
@@ -3421,7 +3222,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                             <div className="min-w-0">
                               <p className="text-xs font-medium text-[#f4f4f5] leading-tight">
                                 Auto balance
-                                {llmSettings.enabled && llmSettings.autoEditEnabled ? ' · LLM' : ''}
                               </p>
                               <p className="text-[10px] text-[#8a8a93] leading-snug truncate">
                                 Clean bright skin &amp; strong highlight recovery
@@ -3877,8 +3677,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                       </div>
                     </div>
 
-                    {/* Quick Summary Row: jump directly to Exposure / Compute / Film / AI */}
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-3 border-t border-white/[0.08]">
+                    {/* Quick Summary Row: jump directly to Exposure / Compute / Film */}
+                    <div className="grid grid-cols-3 gap-2 pt-3 border-t border-white/[0.08]">
                       <button
                         type="button"
                         onClick={() => setOptionsTab('exposure')}
@@ -3907,20 +3707,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                         <span className="block text-[10px] text-[#8a8a93]">Film look</span>
                         <span className="block text-xs font-medium text-[#f4f4f5] truncate">
                           {activeFilmProfile?.shortName || 'None'}
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setOptionsTab('ai')}
-                        className="min-h-[44px] px-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] text-left transition-colors"
-                      >
-                        <span className="block text-[10px] text-[#8a8a93]">AI / LLM</span>
-                        <span
-                          className={`block text-xs font-medium truncate ${
-                            llmSettings.enabled ? 'text-[#f6b73c]' : 'text-[#a1a1aa]'
-                          }`}
-                        >
-                          {llmSettings.enabled ? 'On' : 'Off'}
                         </span>
                       </button>
                     </div>
@@ -4121,68 +3907,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                           <p className="text-[11px] text-[#f6b73c]/90">
                             Manual ISO or shutter turns off EV compensation and rear strobe flash.
                           </p>
-                        )}
-                      </div>
-
-                      {/* LLM Camera Auto-Exposure */}
-                      <div className="rounded-2xl bg-white/[0.04] border border-white/[0.08] p-3 space-y-2">
-                        <div className="flex items-center justify-between gap-2.5">
-                          <div className="min-w-0">
-                            <p className="text-xs font-medium text-[#f4f4f5] leading-tight">
-                              LLM auto-exposure
-                            </p>
-                            <p className="text-[10px] text-[#8a8a93] leading-snug mt-0.5">
-                              {!llmSettings.enabled
-                                ? 'Enable AI first in the AI tab.'
-                                : useNativeLive
-                                  ? 'Runs on web/desktop live stream (Camera2 metering needs APK update).'
-                                  : 'Measures preview and sets EV before shutter.'}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            role="switch"
-                            aria-checked={llmSettings.enabled && llmSettings.cameraAutoExposure}
-                            aria-label="Toggle LLM camera auto-exposure"
-                            onClick={() => {
-                              if (!llmSettings.enabled) {
-                                setOptionsTab('ai');
-                                return;
-                              }
-                              const next = !llmSettings.cameraAutoExposure;
-                              onChangeLlmSettings({ ...llmSettings, cameraAutoExposure: next });
-                              showHudPulse(next ? 'AI EV on' : 'AI EV off');
-                            }}
-                            className={`relative shrink-0 w-10 h-6 rounded-full transition-colors ${
-                              llmSettings.enabled && llmSettings.cameraAutoExposure
-                                ? 'bg-[#e85d2a]'
-                                : 'bg-white/20'
-                            }`}
-                          >
-                            <span
-                              className={`block w-4.5 h-4.5 rounded-full bg-white shadow transition-transform ${
-                                llmSettings.enabled && llmSettings.cameraAutoExposure
-                                  ? 'translate-x-[19px]'
-                                  : 'translate-x-[3px]'
-                              }`}
-                            />
-                          </button>
-                        </div>
-
-                        {llmSettings.enabled && !isManualAe && (
-                          <button
-                            type="button"
-                            onClick={() => void measureExposureWithLlm()}
-                            disabled={llmEvBusy || !ready}
-                            className="w-full min-h-[34px] px-3 rounded-xl bg-white/[0.08] hover:bg-white/[0.14] text-xs font-medium text-[#f4f4f5] flex items-center justify-center gap-1.5 disabled:opacity-45 transition-colors"
-                          >
-                            {llmEvBusy ? (
-                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#f6b73c]" />
-                            ) : (
-                              <Sparkles className="w-3.5 h-3.5 text-[#f6b73c]" />
-                            )}
-                            <span>{llmEvBusy ? 'Measuring exposure…' : 'Set EV with LLM now'}</span>
-                          </button>
                         )}
                       </div>
 
@@ -4413,22 +4137,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                         Rebuild the Android APK to preview filters directly on the native camera feed.
                       </p>
                     )}
-                  </div>
-                )}
-
-                {/* TAB 5: AI / Local LLM Models (OFF by default) */}
-                {optionsTab === 'ai' && (
-                  <div className="max-h-[58dvh] overflow-y-auto touch-pan-y overscroll-contain pr-0.5">
-                    <LlmModelsSettingsBody
-                      settings={llmSettings}
-                      onChangeSettings={onChangeLlmSettings}
-                      onOpenChat={() => {
-                        setOptionsOpen(false);
-                        setLlmDrawerTab('chat');
-                        setLlmDrawerOpen(true);
-                      }}
-                      onToast={onToast}
-                    />
                   </div>
                 )}
                 </div>
@@ -4705,6 +4413,17 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
               />
             )}
 
+            {/* Sleek 2px luminous background-processing hairline (zero viewfinder clutter) */}
+            <div
+              aria-hidden="true"
+              className={`pointer-events-none absolute top-0 inset-x-0 h-[2.5px] z-30 overflow-hidden transition-opacity duration-300 ${
+                bgPendingCount > 0 ? 'opacity-100' : 'opacity-0'
+              }`}
+            >
+              <div className="absolute inset-0 bg-white/10" />
+              <div className="vf-bg-shimmer absolute inset-y-0 left-0 w-[42%] rounded-full bg-gradient-to-r from-transparent via-[#f6b73c] to-[#e85d2a] shadow-[0_0_10px_rgba(232,93,42,0.85)]" />
+            </div>
+
             {/* Stacked top notices inside viewfinder — prevents ultrawide hint and HUD pulse from overlapping */}
             {ready && (isUltrawideHint || (hudPulse && !optionsOpen)) && (
               <div className="pointer-events-none absolute top-3 inset-x-3 z-20 flex flex-col items-center gap-1.5">
@@ -4793,23 +4512,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                     </div>
                   )}
 
-                  {/* Quick single-line row: EV control pill + optional AI button (only when enabled) + zoom indicator */}
+                  {/* Quick single-line row: EV control pill + zoom indicator */}
                   <div className="flex items-center justify-center gap-2 flex-wrap max-w-full">
-                    {llmSettings.enabled && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setEvSliderOpen(false);
-                          setLlmDrawerTab('chat');
-                          setLlmDrawerOpen(true);
-                        }}
-                        aria-label="Open AI assistant"
-                        className="vf-press pointer-events-auto h-8 px-2.5 rounded-full bg-black/60 hover:bg-black/75 backdrop-blur-md border border-[#f6b73c]/40 text-[#f6b73c] text-[11px] font-medium flex items-center gap-1 whitespace-nowrap"
-                      >
-                        <Sparkles className="w-3 h-3 shrink-0" />
-                        <span>AI</span>
-                      </button>
-                    )}
                     <div className="pointer-events-auto inline-flex items-center gap-0.5 px-1 py-0.5 rounded-full bg-black/60 backdrop-blur-md border border-white/15">
                       <button
                         type="button"
@@ -5006,7 +4710,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
 
       {/* Bottom Shutter Dock */}
       <footer className="relative z-30 shrink-0 h-[104px] sm:h-28 pb-safe bg-[#09090b] border-t border-white/[0.08] px-5 sm:px-7 flex items-center justify-between gap-2">
-        {/* Left: Latest captured photo thumbnail — always clearly opens the Editor */}
+        {/* Left: Latest captured photo thumbnail with sleek orbital background-progress ring */}
         {latestPhoto ? (
           <button
             type="button"
@@ -5014,19 +4718,68 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             aria-label={`Edit latest photo (${photos.length} in queue)`}
             className="vf-press flex flex-col items-center gap-1 shrink-0"
           >
-            <div className="relative w-14 h-14 rounded-xl overflow-hidden border border-white/25 hover:border-[#e85d2a]">
-              <img
-                src={latestPhoto.thumbUrl}
-                alt={latestPhoto.name}
-                className="w-full h-full object-cover"
-                draggable={false}
-              />
-              <span className="absolute top-1 left-1 w-4 h-4 rounded bg-black/75 flex items-center justify-center text-[#f6b73c]">
-                <SlidersHorizontal className="w-2.5 h-2.5" />
-              </span>
-              {photos.length > 1 && (
-                <span className="absolute bottom-0.5 right-0.5 bg-black/80 px-1 rounded text-[10px] font-mono text-white tabular-nums">
-                  {photos.length}
+            <div className="relative w-14 h-14 flex items-center justify-center">
+              {bgPendingCount > 0 && (
+                <svg
+                  aria-hidden="true"
+                  className="vf-ring-spin pointer-events-none absolute -inset-[4px] w-[64px] h-[64px]"
+                  viewBox="0 0 64 64"
+                >
+                  <circle
+                    cx="32"
+                    cy="32"
+                    r="29"
+                    fill="none"
+                    stroke="rgba(255,255,255,0.12)"
+                    strokeWidth="2.2"
+                  />
+                  <circle
+                    cx="32"
+                    cy="32"
+                    r="29"
+                    fill="none"
+                    stroke="url(#vf-proc-grad)"
+                    strokeWidth="2.4"
+                    strokeLinecap="round"
+                    strokeDasharray="62 125"
+                  />
+                  <defs>
+                    <linearGradient id="vf-proc-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+                      <stop offset="0%" stopColor="#e85d2a" />
+                      <stop offset="100%" stopColor="#f6b73c" />
+                    </linearGradient>
+                  </defs>
+                </svg>
+              )}
+              {bgDonePulseKey > 0 && bgPendingCount === 0 && (
+                <span
+                  key={bgDonePulseKey}
+                  aria-hidden="true"
+                  className="vf-done-pulse pointer-events-none absolute -inset-[3px] rounded-2xl border-2 border-emerald-400/80"
+                />
+              )}
+              <div className="relative w-14 h-14 rounded-xl overflow-hidden border border-white/25 hover:border-[#e85d2a]">
+                <img
+                  src={latestPhoto.thumbUrl}
+                  alt={latestPhoto.name}
+                  className="w-full h-full object-cover"
+                  draggable={false}
+                />
+                <span className="absolute top-1 left-1 w-4 h-4 rounded bg-black/75 flex items-center justify-center text-[#f6b73c]">
+                  <SlidersHorizontal className="w-2.5 h-2.5" />
+                </span>
+                {photos.length > 1 && bgPendingCount === 0 && (
+                  <span className="absolute bottom-0.5 right-0.5 bg-black/80 px-1 rounded text-[10px] font-mono text-white tabular-nums">
+                    {photos.length}
+                  </span>
+                )}
+              </div>
+              {bgPendingCount > 0 && (
+                <span
+                  aria-label={`${bgPendingCount} photo${bgPendingCount > 1 ? 's' : ''} processing in background`}
+                  className="pointer-events-none absolute -top-1.5 -right-1.5 min-w-[20px] h-[20px] px-1 rounded-full bg-[#e85d2a] text-white text-[10px] font-mono font-semibold tabular-nums flex items-center justify-center shadow-[0_2px_8px_rgba(232,93,42,0.6)]"
+                >
+                  {bgPendingCount}
                 </span>
               )}
             </div>
@@ -5039,8 +4792,41 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             aria-label="Import photo to edit"
             className="vf-press flex flex-col items-center gap-1 shrink-0"
           >
-            <div className="w-14 h-14 rounded-xl bg-[#18181b] hover:bg-[#242429] border border-white/15 flex items-center justify-center text-[#f4f4f5]">
-              <ImagePlus className="w-5 h-5" />
+            <div className="relative w-14 h-14 flex items-center justify-center">
+              {bgPendingCount > 0 && (
+                <svg
+                  aria-hidden="true"
+                  className="vf-ring-spin pointer-events-none absolute -inset-[4px] w-[64px] h-[64px]"
+                  viewBox="0 0 64 64"
+                >
+                  <circle
+                    cx="32"
+                    cy="32"
+                    r="29"
+                    fill="none"
+                    stroke="rgba(255,255,255,0.12)"
+                    strokeWidth="2.2"
+                  />
+                  <circle
+                    cx="32"
+                    cy="32"
+                    r="29"
+                    fill="none"
+                    stroke="#f6b73c"
+                    strokeWidth="2.4"
+                    strokeLinecap="round"
+                    strokeDasharray="62 125"
+                  />
+                </svg>
+              )}
+              <div className="w-14 h-14 rounded-xl bg-[#18181b] hover:bg-[#242429] border border-white/15 flex items-center justify-center text-[#f4f4f5]">
+                <ImagePlus className="w-5 h-5" />
+              </div>
+              {bgPendingCount > 0 && (
+                <span className="pointer-events-none absolute -top-1.5 -right-1.5 min-w-[20px] h-[20px] px-1 rounded-full bg-[#e85d2a] text-white text-[10px] font-mono font-semibold tabular-nums flex items-center justify-center shadow-[0_2px_8px_rgba(232,93,42,0.6)]">
+                  {bgPendingCount}
+                </span>
+              )}
             </div>
             <span className="text-[10px] font-medium text-[#a1a1aa] leading-none">Import</span>
           </button>
@@ -5092,29 +4878,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           />
         </button>
       </footer>
-
-      <LlmAssistantDrawer
-        open={llmDrawerOpen}
-        initialTab={llmDrawerTab}
-        settings={llmSettings}
-        onChangeSettings={onChangeLlmSettings}
-        context={{
-          mode: 'camera',
-          profileId: selectedProfileId,
-          evComp: manualSettings.evComp,
-          aspectRatio,
-          captureFormat,
-          flashMode,
-          gridMode,
-          timerMode,
-          isManualAe,
-        }}
-        onExecuteActions={handleCameraLlmActions}
-        canUndoLast={canUndoCamLlm}
-        onUndoLast={handleUndoCameraLlm}
-        onClose={() => setLlmDrawerOpen(false)}
-        onToast={onToast}
-      />
     </div>
   );
 };

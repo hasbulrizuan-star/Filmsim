@@ -224,6 +224,12 @@ vec3 applyToneZones(vec3 lin, float highlights, float shadows) {
       float roll = 1.0 / (1.0 + (peak - 0.48) * rec * 1.15);
       c = mix(c, c * roll, hiMask * 0.75);
     }
+    // Gently neutralize clipped/unbalanced HDR channel spikes (prevents red/magenta clouds & glare)
+    float lPost = luma709(c);
+    float peakPost = max(c.r, max(c.g, c.b));
+    float chroma = peakPost - min(c.r, min(c.g, c.b));
+    float desat = smoothstep(0.75, 1.45, max(peak, peakPost * 1.15)) * smoothstep(0.18, 0.75, lPost) * smoothstep(0.08, 0.55, chroma) * clamp(rec, 0.0, 1.0) * 0.62;
+    c = mix(c, vec3(lPost), desat);
   } else if (highlights > 0.0) {
     c *= exp2(clamp(hiMask * highlights * 1.35, 0.0, 2.0));
   }
@@ -1981,8 +1987,23 @@ export function renderFallback2D(
 
       if (hi < 0) {
         const rec = -hi;
+        const prePeak = Math.max(r, g, b);
         const hiMul = Math.pow(2, -hiMask * rec * 1.65);
         r *= hiMul; g *= hiMul; b *= hiMul;
+        const postPeak = Math.max(r, g, b);
+        const postMin = Math.min(r, g, b);
+        const lPost = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        const desat =
+          smoothstep(0.75, 1.45, Math.max(prePeak, postPeak * 1.15)) *
+          smoothstep(0.18, 0.75, lPost) *
+          smoothstep(0.08, 0.55, postPeak - postMin) *
+          Math.min(1, rec) *
+          0.62;
+        if (desat > 0.001) {
+          r += (lPost - r) * desat;
+          g += (lPost - g) * desat;
+          b += (lPost - b) * desat;
+        }
       } else if (hi > 0) {
         const hiMul = Math.pow(2, hiMask * hi * 1.35);
         r *= hiMul; g *= hiMul; b *= hiMul;
