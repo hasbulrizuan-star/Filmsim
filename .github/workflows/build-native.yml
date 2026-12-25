@@ -36,7 +36,7 @@ jobs:
           mkdir -p public/libraw-wasm
           if [ -d node_modules/libraw-wasm/dist ]; then
             cp -r node_modules/libraw-wasm/dist/* public/libraw-wasm/
-          elif [ -f node_modules/libraw-wasm/index.mjs ]; then
+          elif [ -f node_modules/libraw-wasm/index.js ] || [ -f node_modules/libraw-wasm/index.mjs ]; then
             cp -r node_modules/libraw-wasm/* public/libraw-wasm/
           fi
 
@@ -6114,7 +6114,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "public/libraw-wasm" | Out-Null
           if (Test-Path "node_modules/libraw-wasm/dist") {
             Copy-Item -Path "node_modules/libraw-wasm/dist/*" -Destination "public/libraw-wasm/" -Recurse -Force
-          } elseif (Test-Path "node_modules/libraw-wasm/index.mjs") {
+          } elseif ((Test-Path "node_modules/libraw-wasm/index.js") -or (Test-Path "node_modules/libraw-wasm/index.mjs")) {
             Copy-Item -Path "node_modules/libraw-wasm/*" -Destination "public/libraw-wasm/" -Recurse -Force
           }
 

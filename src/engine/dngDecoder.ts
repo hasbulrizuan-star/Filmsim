@@ -266,6 +266,35 @@ function parseIfd(view: DataView, offset: number, little: boolean, visited: Set<
         }
         break;
       }
+      case 0x7310: {
+        // Sony ARW BlackLevel (unencrypted SubIFD on many models)
+        if (ifd.blackLevel.length === 1 && ifd.blackLevel[0] === 0) {
+          const v = readUIntArray(view, entry, type, Math.min(num, 4), little);
+          if (v.length > 0 && v.some((x) => x > 0)) {
+            ifd.blackLevel = v;
+            if (v.length === 4) {
+              ifd.blackRepeatW = 2;
+              ifd.blackRepeatH = 2;
+            }
+          }
+        }
+        break;
+      }
+      case 0x7313: {
+        // Sony ARW WB_RGGBLevels (int16/uint16 array -> convert to DNG-style asShotNeutral)
+        if (!ifd.asShotNeutral) {
+          const v = readUIntArray(view, entry, type, Math.min(num, 4), little);
+          if (v.length >= 3 && v[0] > 0 && v[1] > 0) {
+            const gAvg = v.length >= 4 && v[2] > 0 ? (v[1] + v[2]) * 0.5 : v[1];
+            const bVal = v.length >= 4 ? v[3] : v[2];
+            if (bVal > 0 && gAvg > 0) {
+              // asShotNeutral is inverse of WB multipliers (R, G, B)
+              ifd.asShotNeutral = [gAvg / v[0], 1, gAvg / bVal];
+            }
+          }
+        }
+        break;
+      }
       case 0xc68d: {
         const v = readUIntArray(view, entry, type, Math.min(num, 4), little);
         if (v.length === 4) ifd.activeArea = [v[0], v[1], v[2], v[3]];
@@ -483,7 +512,7 @@ function readPackedSample(
 }
 
 function makePixelReader(ifd: TiffIfd, bytes: Uint8Array, view: DataView) {
-  const bps = ifd.bitsPerSample[0] || 16;
+  const rawBps = ifd.bitsPerSample[0] || 16;
   const spp = ifd.samplesPerPixel || 1;
   const hasTiles = ifd.tileWidth > 0 && ifd.tileLength > 0 && ifd.tileOffsets.length > 0;
   const hasStrips = ifd.stripOffsets.length > 0;
@@ -492,6 +521,26 @@ function makePixelReader(ifd: TiffIfd, bytes: Uint8Array, view: DataView) {
 
   const tilesAcross = hasTiles ? Math.ceil(ifd.width / ifd.tileWidth) : 0;
   const rowsPerStrip = ifd.rowsPerStrip > 0 ? ifd.rowsPerStrip : ifd.height;
+
+  // Sony uncompressed 14-bit ARW (and several other cameras) declare BitsPerSample=14
+  // while storing samples as unpacked 16-bit integers. Detect this from actual chunk byte size.
+  let bps = rawBps;
+  if (rawBps > 8 && rawBps < 16) {
+    if (hasTiles) {
+      const sampleCount = ifd.tileWidth * ifd.tileLength * spp;
+      const cLen = ifd.tileByteCounts[0] || 0;
+      if (sampleCount > 0 && cLen >= sampleCount * 2) {
+        bps = 16;
+      }
+    } else {
+      const rowsInFirst = Math.min(rowsPerStrip, ifd.height);
+      const sampleCount = ifd.width * rowsInFirst * spp;
+      const cLen = ifd.stripByteCounts[0] || 0;
+      if (sampleCount > 0 && cLen >= sampleCount * 2) {
+        bps = 16;
+      }
+    }
+  }
 
   const readSample = (x: number, y: number, ch = 0): number => {
     const cx = x < 0 ? 0 : x >= ifd.width ? ifd.width - 1 : x;
@@ -924,6 +973,8 @@ function describeCompression(code: number): string {
       return 'JPEG / lossless JPEG';
     case 8:
       return 'Deflate';
+    case 32767:
+      return 'Sony ARW2 compressed';
     case 34892:
       return 'lossy JPEG';
     case 52546:

@@ -201,32 +201,123 @@ interface JpegCandidate {
 }
 
 function peekJpegPixels(bytes: Uint8Array, start: number, maxLen: number): number {
-  const end = Math.min(bytes.length, start + maxLen, start + 131072);
+  const end = Math.min(bytes.length, start + maxLen, start + 524288);
   let i = start + 2;
-  while (i + 9 < end) {
+  while (i + 1 < end) {
     if (bytes[i] !== 0xff) {
       i++;
       continue;
     }
+    // Skip JPEG fill bytes (0xFF 0xFF ...)
+    while (i + 1 < end && bytes[i + 1] === 0xff) {
+      i++;
+    }
+    if (i + 1 >= end) break;
     const marker = bytes[i + 1];
-    // SOF3 (0xC3) is Lossless JPEG used inside RAWs — browsers cannot decode it
+    // Start of Scan reached: stop header inspection so entropy bytes cannot trigger false SOF3
+    if (marker === 0xda || marker === 0xd9) {
+      break;
+    }
+    if (marker === 0x00 || marker === 0x01 || marker === 0xd8 || (marker >= 0xd0 && marker <= 0xd7)) {
+      i += 2;
+      continue;
+    }
+    // SOF3/SOF7/SOF11/SOF15 are Lossless JPEG streams used inside RAWs — browsers cannot decode them
     if (marker === 0xc3 || marker === 0xc7 || marker === 0xcb || marker === 0xcf) {
       return -1;
     }
     if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (i + 9 > end) break;
       const h = (bytes[i + 5] << 8) | bytes[i + 6];
       const w = (bytes[i + 7] << 8) | bytes[i + 8];
-      return w * h;
+      return w > 0 && h > 0 ? w * h : 0;
     }
-    if (marker === 0xd8 || marker === 0xd9 || (marker >= 0xd0 && marker <= 0xd7)) {
-      i += 2;
-      continue;
-    }
+    if (i + 4 > end) break;
     const segLen = (bytes[i + 2] << 8) | bytes[i + 3];
     if (segLen < 2) break;
     i += 2 + segLen;
   }
   return 0;
+}
+
+/**
+ * Walks JPEG segments cleanly by length (skipping nested APP1 thumbnails safely)
+ * and locates the real EOI (0xFF 0xD9) after Start of Scan (0xFF 0xDA).
+ */
+function findJpegEnd(bytes: Uint8Array, start: number): number {
+  const len = bytes.length;
+  if (!isJpegAt(bytes, start)) return -1;
+  let i = start + 2;
+  let sawSof = false;
+  let sawSos = false;
+
+  while (i + 1 < len) {
+    if (bytes[i] !== 0xff) return -1;
+    while (i + 1 < len && bytes[i + 1] === 0xff) i++;
+    if (i + 1 >= len) return -1;
+    const marker = bytes[i + 1];
+
+    if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+      i += 2;
+      continue;
+    }
+    if (marker === 0xd9) {
+      return sawSof ? i + 2 : -1;
+    }
+    if (marker === 0xc3 || marker === 0xc7 || marker === 0xcb || marker === 0xcf) {
+      return -1;
+    }
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      if (i + 9 > len) return -1;
+      const h = (bytes[i + 5] << 8) | bytes[i + 6];
+      const w = (bytes[i + 7] << 8) | bytes[i + 8];
+      if (w === 0 || h === 0) return -1;
+      sawSof = true;
+    }
+    if (marker === 0xda) {
+      if (!sawSof || i + 4 > len) return -1;
+      const sosLen = (bytes[i + 2] << 8) | bytes[i + 3];
+      if (sosLen < 2 || i + 2 + sosLen >= len) return -1;
+      i += 2 + sosLen;
+      sawSos = true;
+      break;
+    }
+    if (i + 4 > len) return -1;
+    const segLen = (bytes[i + 2] << 8) | bytes[i + 3];
+    if (segLen < 2 || i + 2 + segLen > len) return -1;
+    i += 2 + segLen;
+  }
+
+  if (!sawSos) return -1;
+
+  // Entropy-coded scan: skip byte-stuffed 0xFF 0x00 and restart markers 0xFF 0xD0..D7
+  while (i + 1 < len) {
+    if (bytes[i] !== 0xff) {
+      i++;
+      continue;
+    }
+    let j = i + 1;
+    while (j < len && bytes[j] === 0xff) j++;
+    if (j >= len) break;
+    const m = bytes[j];
+    if (m === 0x00 || (m >= 0xd0 && m <= 0xd7)) {
+      i = j + 1;
+      continue;
+    }
+    if (m === 0xd9) {
+      return j + 1;
+    }
+    if (m === 0xda) {
+      // Progressive JPEG additional scan header
+      if (j + 3 > len) break;
+      const segLen = (bytes[j + 1] << 8) | bytes[j + 2];
+      if (segLen < 2) break;
+      i = j + 1 + segLen;
+      continue;
+    }
+    i = j + 1;
+  }
+  return -1;
 }
 
 function isJpegAt(bytes: Uint8Array, offset: number): boolean {
@@ -239,19 +330,27 @@ function isJpegAt(bytes: Uint8Array, offset: number): boolean {
   );
 }
 
-export function extractBestEmbeddedJpeg(buffer: ArrayBuffer): Blob | null {
+export function extractEmbeddedJpegCandidates(buffer: ArrayBuffer): Blob[] {
   const bytes = new Uint8Array(buffer);
   const view = new DataView(buffer);
   const candidates: JpegCandidate[] = [];
+  const seenOffsets = new Set<number>();
 
   const addCandidate = (offset: number, length: number) => {
-    if (length < 4096) return;
-    if (offset < 0 || offset + length > bytes.length) return;
+    if (offset < 0 || offset >= bytes.length || seenOffsets.has(offset)) return;
     if (!isJpegAt(bytes, offset)) return;
-    const pixels = peekJpegPixels(bytes, offset, length);
+    let effectiveLen = length;
+    if (effectiveLen <= 0 || offset + effectiveLen > bytes.length) {
+      const endPos = findJpegEnd(bytes, offset);
+      if (endPos <= offset) return;
+      effectiveLen = endPos - offset;
+    }
+    if (effectiveLen < 4096 || offset + effectiveLen > bytes.length) return;
+    const pixels = peekJpegPixels(bytes, offset, effectiveLen);
     // Reject Lossless JPEG streams that browser decoders cannot render
     if (pixels < 0) return;
-    candidates.push({ offset, length, pixels });
+    seenOffsets.add(offset);
+    candidates.push({ offset, length: effectiveLen, pixels });
   };
 
   if (
@@ -322,7 +421,7 @@ export function extractBestEmbeddedJpeg(buffer: ArrayBuffer): Blob | null {
       }
     }
 
-    if (jpgOffset >= 0 && jpgLength > 0) {
+    if (jpgOffset >= 0) {
       addCandidate(tiffStart + jpgOffset, jpgLength);
     }
     if ((compression === 6 || compression === 7 || compression === 34892) && stripOffset >= 0 && stripBytes > 0) {
@@ -354,49 +453,29 @@ export function extractBestEmbeddedJpeg(buffer: ArrayBuffer): Blob | null {
     }
   }
 
-  if (candidates.length === 0 || candidates.every((c) => c.pixels < 3000 * 2000)) {
-    const maxScan = Math.min(bytes.length, 120 * 1024 * 1024);
+  // Fallback full-file segment-aware scan if IFDs had no JPEG or only a small thumbnail
+  if (candidates.length === 0 || candidates.every((c) => c.pixels < 1600 * 1000)) {
     let i = 0;
-    while (i + 4 < maxScan) {
+    const len = bytes.length;
+    while (i + 4 < len) {
       if (bytes[i] === 0xff && bytes[i + 1] === 0xd8 && bytes[i + 2] === 0xff) {
-        const marker4 = bytes[i + 3];
+        let mOff = i + 3;
+        while (mOff < len && bytes[mOff] === 0xff) mOff++;
+        const marker4 = mOff < len ? bytes[mOff] : 0;
         if (
-          marker4 === 0xe0 ||
-          marker4 === 0xe1 ||
-          marker4 === 0xe2 ||
+          (marker4 >= 0xe0 && marker4 <= 0xef) ||
           marker4 === 0xdb ||
           marker4 === 0xc4 ||
-          marker4 === 0xee ||
+          marker4 === 0xdd ||
           marker4 === 0xfe ||
           marker4 === 0xc0 ||
           marker4 === 0xc1 ||
           marker4 === 0xc2
         ) {
-          let j = i + 4;
-          let foundEnd = -1;
-          let depth = 0;
-          while (j + 1 < maxScan) {
-            if (bytes[j] === 0xff) {
-              const m = bytes[j + 1];
-              if (m === 0xd8 && j + 2 < maxScan && bytes[j + 2] === 0xff) {
-                depth++;
-                j += 2;
-                continue;
-              }
-              if (m === 0xd9) {
-                if (depth === 0) {
-                  foundEnd = j + 2;
-                  break;
-                }
-                depth--;
-              }
-            }
-            j++;
-          }
-          if (foundEnd > i) {
-            const len = foundEnd - i;
-            addCandidate(i, len);
-            i = foundEnd;
+          const endPos = findJpegEnd(bytes, i);
+          if (endPos > i + 4096) {
+            addCandidate(i, endPos - i);
+            i = endPos;
             continue;
           }
         }
@@ -405,17 +484,23 @@ export function extractBestEmbeddedJpeg(buffer: ArrayBuffer): Blob | null {
     }
   }
 
-  if (candidates.length === 0) return null;
+  if (candidates.length === 0) return [];
 
   candidates.sort((a, b) => {
     if (b.pixels !== a.pixels) return b.pixels - a.pixels;
     return b.length - a.length;
   });
 
-  const best = candidates[0];
-  return new Blob([bytes.subarray(best.offset, best.offset + best.length)], {
-    type: 'image/jpeg',
-  });
+  return candidates.map(
+    (c) =>
+      new Blob([bytes.subarray(c.offset, c.offset + c.length)], {
+        type: 'image/jpeg',
+      }),
+  );
+}
+
+export function extractBestEmbeddedJpeg(buffer: ArrayBuffer): Blob | null {
+  return extractEmbeddedJpegCandidates(buffer)[0] ?? null;
 }
 
 function drawOriented(
@@ -667,37 +752,59 @@ export async function decodeRawLinearFullRes(file: File): Promise<LinearHdrBuffe
 }
 
 async function tryLibRawDecode(buffer: ArrayBuffer): Promise<HTMLCanvasElement | null> {
+  type LibRawInstance = {
+    open: (data: Uint8Array, opts: Record<string, unknown>) => Promise<void>;
+    imageData: () => Promise<{ width?: number; height?: number; data?: Uint8Array | Uint8ClampedArray } | null>;
+    close?: () => Promise<void> | void;
+  };
+  type LibRawModule = { default?: new () => LibRawInstance };
+
+  let raw: LibRawInstance | null = null;
   try {
-    let mod: { default?: new () => { open: (data: Uint8Array, opts: Record<string, unknown>) => Promise<void>; imageData: () => Promise<{ width?: number; height?: number; data?: Uint8Array } | null> } } | null = null;
+    let mod: LibRawModule | null = null;
 
     // 1. Prefer locally bundled offline WASM (inside native APK / EXE when copied to public/libraw-wasm/)
-    try {
-      const localUrl = './libraw-wasm/index.mjs';
-      mod = await import(/* @vite-ignore */ localUrl);
-    } catch {
-      mod = null;
+    // libraw-wasm ships dist/index.js (not index.mjs); check both for compatibility.
+    for (const localUrl of ['./libraw-wasm/index.js', './libraw-wasm/index.mjs']) {
+      try {
+        mod = await import(/* @vite-ignore */ localUrl);
+        if (mod?.default) break;
+      } catch {
+        mod = null;
+      }
     }
 
     // 2. Fallback to online CDN on web when internet is available
     if (!mod?.default && (typeof navigator === 'undefined' || navigator.onLine !== false)) {
-      const cdnUrl = 'https://cdn.jsdelivr.net/npm/libraw-wasm/dist/index.mjs';
-      mod = await Promise.race([
-        import(/* @vite-ignore */ cdnUrl),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 20000)),
-      ]);
+      for (const cdnUrl of [
+        'https://cdn.jsdelivr.net/npm/libraw-wasm/dist/index.js',
+        'https://cdn.jsdelivr.net/npm/libraw-wasm@latest/dist/index.js',
+      ]) {
+        try {
+          mod = await Promise.race([
+            import(/* @vite-ignore */ cdnUrl),
+            new Promise<null>((resolve) => setTimeout(() => resolve(null), 20000)),
+          ]);
+          if (mod?.default) break;
+        } catch {
+          mod = null;
+        }
+      }
     }
 
     if (!mod || !mod.default) return null;
     const LibRaw = mod.default;
-    const raw = new LibRaw();
+    raw = new LibRaw();
     await raw.open(new Uint8Array(buffer), {
       useCameraWb: true,
+      useCameraMatrix: 1,
+      outputColor: 1,
       outputBps: 8,
       noAutoBright: true,
       halfSize: false,
     });
     const img = await raw.imageData();
-    if (!img || !img.width || !img.height || !img.data) return null;
+    if (!img || !img.width || !img.height || !img.data || img.data.length === 0) return null;
 
     // Scale directly into adaptive cap (4K mobile web, 6K-12K native) while copying
     const maxEdge = getMaxEdgePx();
@@ -713,7 +820,7 @@ async function tryLibRawDecode(buffer: ArrayBuffer): Promise<HTMLCanvasElement |
     const ctx = canvas.getContext('2d');
     if (!ctx) return null;
     const rgba = ctx.createImageData(outW, outH);
-    const src = img.data as Uint8Array;
+    const src = img.data;
     const dst = rgba.data;
     const channels = src.length >= srcW * srcH * 4 ? 4 : 3;
 
@@ -735,6 +842,12 @@ async function tryLibRawDecode(buffer: ArrayBuffer): Promise<HTMLCanvasElement |
     return canvas;
   } catch {
     return null;
+  } finally {
+    try {
+      await raw?.close?.();
+    } catch {
+      // Ignore cleanup errors
+    }
   }
 }
 
@@ -920,16 +1033,18 @@ export async function decodeImageFile(file: File): Promise<DecodedPhotoResult> {
       }
     }
 
-    // 3. Fast embedded JPEG preview extraction (instant offline for CR2/CR3/NEF/ARW/RAF/RW2/ORF/compressed DNG)
+    // 3. Fast embedded JPEG preview extraction (instant offline for ARW/CR2/CR3/NEF/RAF/RW2/ORF/compressed DNG)
+    // Try candidates largest-first so a malformed thumbnail cannot prevent a valid preview from loading.
     if (!decoded) {
-      const embedded = extractBestEmbeddedJpeg(buffer);
-      if (embedded) {
+      const embeddedCandidates = extractEmbeddedJpegCandidates(buffer);
+      for (const embedded of embeddedCandidates) {
         try {
           decoded = await decodeBlobToSource(embedded);
           exportBlob = embedded;
           rawSource = 'embedded';
+          break;
         } catch {
-          // Candidate JPEG couldn't be decoded; fall through to LibRaw
+          // Try next embedded JPEG candidate
         }
       }
     }
