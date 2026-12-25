@@ -1632,14 +1632,33 @@ export class FilmSimEngine {
   }
 }
 
+export interface BatchExportRenderer {
+  engine: FilmSimEngine;
+  canvas: HTMLCanvasElement;
+  dispose: () => void;
+}
+
+export function createBatchExportRenderer(): BatchExportRenderer {
+  const canvas = document.createElement('canvas');
+  const engine = new FilmSimEngine(canvas);
+  return {
+    engine,
+    canvas,
+    dispose: () => {
+      engine.dispose(true);
+    },
+  };
+}
+
 export async function renderPhotoToBlob(
   source: HTMLCanvasElement,
   params: RenderParams,
   mimeType: 'image/jpeg' | 'image/png' = 'image/jpeg',
   quality = 0.94,
+  shared?: BatchExportRenderer,
 ): Promise<Blob> {
-  const offscreen = document.createElement('canvas');
-  const engine = new FilmSimEngine(offscreen);
+  const offscreen = shared ? shared.canvas : document.createElement('canvas');
+  const engine = shared ? shared.engine : new FilmSimEngine(offscreen);
   try {
     const ok = engine.render(source, { ...params, compareOriginal: false, showClipping: false });
     if (ok) {
@@ -1658,7 +1677,9 @@ export async function renderPhotoToBlob(
     if (!blob) throw new Error('Failed to encode exported image.');
     return blob;
   } finally {
-    engine.dispose(true);
+    if (!shared) {
+      engine.dispose(true);
+    }
   }
 }
 

@@ -552,6 +552,7 @@ export interface ExportProgress {
   currentName: string;
   stage: 'rendering' | 'zipping' | 'saving' | 'done';
   percent?: number;
+  etaSeconds?: number;
   cancelled: boolean;
 }
 

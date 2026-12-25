@@ -872,16 +872,19 @@ async function disposeLibRawInstance(raw: LibRawInstance | null): Promise<void> 
   }
 }
 
-function rasterizeLibRawImage(img: LibRawDecodedImage): HTMLCanvasElement | null {
+function rasterizeLibRawImage(
+  img: LibRawDecodedImage,
+  targetMaxEdge?: number,
+): HTMLCanvasElement | null {
   if (!img || !img.width || !img.height || !img.data || img.data.length === 0) {
     return null;
   }
 
-  // Scale directly into adaptive cap (4K mobile web, 6K-12K native) while copying
-  const maxEdge = getMaxEdgePx();
+  // Scale directly into target edge cap (or adaptive cap: 4K mobile web, 6K-12K native) while copying
+  const cap = targetMaxEdge && targetMaxEdge > 0 ? Math.min(targetMaxEdge, getMaxEdgePx()) : getMaxEdgePx();
   const srcW = img.width;
   const srcH = img.height;
-  const scale = Math.min(1, maxEdge / Math.max(srcW, srcH));
+  const scale = Math.min(1, cap / Math.max(srcW, srcH));
   const outW = Math.max(1, Math.round(srcW * scale));
   const outH = Math.max(1, Math.round(srcH * scale));
 
@@ -896,27 +899,59 @@ function rasterizeLibRawImage(img: LibRawDecodedImage): HTMLCanvasElement | null
   const dst = rgba.data;
   const channels = img.colors === 4 || src.length >= srcW * srcH * 4 ? 4 : 3;
 
+  // Fast path: 1:1 RGBA copy
+  if (scale === 1 && channels === 4) {
+    const pixelCount = outW * outH;
+    for (let i = 0; i < pixelCount; i++) {
+      const idx = i * 4;
+      dst[idx] = src[idx];
+      dst[idx + 1] = src[idx + 1];
+      dst[idx + 2] = src[idx + 2];
+      dst[idx + 3] = 255;
+    }
+    ctx.putImageData(rgba, 0, 0);
+    return canvas;
+  }
+
+  // Precompute horizontal source offsets once — removes Math.floor/Math.min/division from inner loop
+  const scaleInv = 1 / scale;
+  const sxOffsets = new Uint32Array(outW);
+  const maxSx = srcW - 1;
+  for (let ox = 0; ox < outW; ox++) {
+    const sx = (ox * scaleInv) | 0;
+    sxOffsets[ox] = (sx < maxSx ? sx : maxSx) * channels;
+  }
+
+  const maxSy = srcH - 1;
+  const srcRowStride = srcW * channels;
+  let di = 0;
   for (let oy = 0; oy < outH; oy++) {
-    const sy = Math.min(srcH - 1, Math.floor(oy / scale));
-    const sRow = sy * srcW;
-    const dRow = oy * outW;
+    const sy = (oy * scaleInv) | 0;
+    const sRowOff = (sy < maxSy ? sy : maxSy) * srcRowStride;
     for (let ox = 0; ox < outW; ox++) {
-      const sx = Math.min(srcW - 1, Math.floor(ox / scale));
-      const si = (sRow + sx) * channels;
-      const di = (dRow + ox) * 4;
+      const si = sRowOff + sxOffsets[ox];
       dst[di] = src[si];
       dst[di + 1] = src[si + 1];
       dst[di + 2] = src[si + 2];
       dst[di + 3] = 255;
+      di += 4;
     }
   }
   ctx.putImageData(rgba, 0, 0);
   return canvas;
 }
 
-async function tryLibRawDecode(buffer: ArrayBuffer): Promise<HTMLCanvasElement | null> {
+async function tryLibRawDecode(
+  buffer: ArrayBuffer,
+  targetMaxEdge?: number,
+  preferHalfSize = false,
+): Promise<HTMLCanvasElement | null> {
   const candidates = getLibRawCandidateUrls();
-  const modes: Array<{ halfSize: boolean }> = [{ halfSize: false }, { halfSize: true }];
+  // When exporting <=2048px, halfSize 2x2 superpixel demosaic yields ~3000px+ on modern cameras
+  // while running ~3-4x faster and using ~4x less RAM.
+  const modes: Array<{ halfSize: boolean }> = preferHalfSize
+    ? [{ halfSize: true }, { halfSize: false }]
+    : [{ halfSize: false }, { halfSize: true }];
 
   for (const url of candidates) {
     const mod = await loadLibRawModule(url);
@@ -936,7 +971,7 @@ async function tryLibRawDecode(buffer: ArrayBuffer): Promise<HTMLCanvasElement |
           halfSize: mode.halfSize,
         });
         const img = await raw.imageData();
-        const canvas = img ? rasterizeLibRawImage(img) : null;
+        const canvas = img ? rasterizeLibRawImage(img, targetMaxEdge) : null;
         if (canvas) {
           return canvas;
         }
@@ -950,6 +985,20 @@ async function tryLibRawDecode(buffer: ArrayBuffer): Promise<HTMLCanvasElement |
   }
 
   return null;
+}
+
+/**
+ * Fast direct RAW decode for batch export: returns an already-resized HTMLCanvasElement
+ * with no intermediate JPEG encode/decode round-trip and no preview/thumbnail rebuild.
+ * Uses fast half-size demosaic automatically when targetMaxEdge <= 2048px.
+ */
+export async function decodeRawCanvasForExport(
+  file: File,
+  targetMaxEdge?: number,
+): Promise<HTMLCanvasElement | null> {
+  const buffer = await file.arrayBuffer();
+  const preferHalfSize = targetMaxEdge !== undefined && targetMaxEdge <= 2048;
+  return tryLibRawDecode(buffer, targetMaxEdge, preferHalfSize);
 }
 
 export interface FullResUpgradeResult {

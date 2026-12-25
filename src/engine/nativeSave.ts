@@ -24,7 +24,7 @@ export interface SaveBlobResult {
   error?: string;
 }
 
-const CHUNK_BYTES = 384 * 1024; // Multiple of 3 so base64 chunks concatenate cleanly
+const CHUNK_BYTES = 1536 * 1024; // 1.5MB (multiple of 3 so base64 chunks concatenate cleanly)
 
 function bytesToBase64(bytes: Uint8Array): string {
   let binary = '';
@@ -152,9 +152,9 @@ export async function saveBlobWithProgress(
         if (onProgress) {
           onProgress(Math.min(99, Math.round((end / total) * 100)));
         }
-        // Yield briefly so Android WebView paints the progress update
-        if (total > CHUNK_BYTES) {
-          await new Promise((r) => setTimeout(r, 8));
+        // Yield briefly on multi-chunk writes so Android WebView paints the progress update
+        if (end < total) {
+          await new Promise((r) => setTimeout(r, 0));
         }
       }
 

@@ -47,14 +47,17 @@ export const ExportModal: React.FC<ExportModalProps> = ({ progress, onCancel }) 
 
         <div className="w-full h-1.5 rounded-full bg-white/[0.08] overflow-hidden">
           <div
-            className="h-full bg-[#e85d2a] transition-[width] duration-150 ease-out"
-            style={{ width: `${pct}%` }}
+            className="h-full w-full bg-[#e85d2a] origin-left transition-transform duration-150 ease-out"
+            style={{ transform: `scaleX(${pct / 100})` }}
           />
         </div>
 
         <div className="flex items-center justify-between pt-1">
           <span className="font-mono text-xs text-[#8a8a93] tabular-nums">
             {stageLabel}
+            {typeof progress.etaSeconds === 'number' && progress.etaSeconds > 0
+              ? ` · ~${progress.etaSeconds}s left`
+              : ''}
           </span>
           <button
             type="button"

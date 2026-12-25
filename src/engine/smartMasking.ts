@@ -158,6 +158,22 @@ export function copyCachedMaskRaster(
   }
 }
 
+export function copyCachedMaskRasterAcrossPhotos(
+  srcPhotoId: string,
+  srcMaskId: string,
+  dstPhotoId: string,
+  dstMaskId: string,
+): void {
+  const existing = rasterCache.get(cacheKey(srcPhotoId, srcMaskId));
+  if (existing) {
+    rasterCache.set(cacheKey(dstPhotoId, dstMaskId), {
+      w: existing.w,
+      h: existing.h,
+      data: new Uint8Array(existing.data),
+    });
+  }
+}
+
 export function deleteCachedMaskRaster(photoId: string, maskId: string): void {
   rasterCache.delete(cacheKey(photoId, maskId));
 }

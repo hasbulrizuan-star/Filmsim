@@ -1409,6 +1409,7 @@ export const OpticsPanel: React.FC<OpticsPanelProps> = ({
    ============================================================================ */
 interface ExportPanelProps {
   photoCount: number;
+  selectedCount?: number;
   exportOptions: ExportOptions;
   hasCopiedRecipe: boolean;
   onChangeOptions: (next: ExportOptions) => void;
@@ -1417,7 +1418,7 @@ interface ExportPanelProps {
   onExportBatch: () => void;
   onCopyRecipe: () => void;
   onPasteRecipe: () => void;
-  onApplyToAll: () => void;
+  onOpenBatch?: () => void;
   onResetAll: () => void;
   busy: boolean;
 }
@@ -1431,6 +1432,7 @@ const RESIZE_OPTIONS: Array<{ id: ExportResizeOption; label: string }> = [
 
 export const ExportPanel: React.FC<ExportPanelProps> = ({
   photoCount,
+  selectedCount = 0,
   exportOptions,
   hasCopiedRecipe,
   onChangeOptions,
@@ -1439,7 +1441,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
   onExportBatch,
   onCopyRecipe,
   onPasteRecipe,
-  onApplyToAll,
+  onOpenBatch,
   onResetAll,
   busy,
 }) => (
@@ -1503,7 +1505,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
       <button
         type="button"
         onClick={onCopyRecipe}
-        className="min-h-[38px] rounded-xl bg-[#1c1c1f] border border-white/10 text-xs font-medium text-[#d4d4d8] hover:text-white flex items-center justify-center gap-1"
+        className="min-h-[40px] rounded-xl bg-[#1c1c1f] border border-white/10 text-xs font-medium text-[#d4d4d8] hover:text-white flex items-center justify-center gap-1"
       >
         <Copy className="w-3.5 h-3.5" />
         Copy
@@ -1512,7 +1514,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
         type="button"
         onClick={onPasteRecipe}
         disabled={!hasCopiedRecipe}
-        className="min-h-[38px] rounded-xl bg-[#1c1c1f] border border-white/10 text-xs font-medium text-[#d4d4d8] hover:text-white flex items-center justify-center gap-1 disabled:opacity-35"
+        className="min-h-[40px] rounded-xl bg-[#1c1c1f] border border-white/10 text-xs font-medium text-[#d4d4d8] hover:text-white flex items-center justify-center gap-1 disabled:opacity-35"
       >
         <ClipboardPaste className="w-3.5 h-3.5" />
         Paste
@@ -1520,7 +1522,7 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
       <button
         type="button"
         onClick={onResetAll}
-        className="min-h-[38px] rounded-xl bg-[#1c1c1f] border border-white/10 text-xs font-medium text-[#d4d4d8] hover:text-white flex items-center justify-center gap-1"
+        className="min-h-[40px] rounded-xl bg-[#1c1c1f] border border-white/10 text-xs font-medium text-[#d4d4d8] hover:text-white flex items-center justify-center gap-1"
       >
         <RotateCcw className="w-3.5 h-3.5" />
         Reset
@@ -1549,21 +1551,23 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
     </div>
 
     {photoCount > 1 && (
-      <div className="space-y-2">
-        <button
-          type="button"
-          onClick={onApplyToAll}
-          disabled={busy}
-          className="w-full min-h-[38px] px-3 rounded-xl bg-transparent hover:bg-white/[0.05] border border-white/10 text-xs font-medium text-[#d4d4d8] flex items-center justify-center gap-1.5 disabled:opacity-40"
-        >
-          <Copy className="w-3.5 h-3.5" />
-          Apply edits to all ({photoCount})
-        </button>
+      <div className="space-y-2 pt-1 border-t border-white/[0.06]">
+        {onOpenBatch && (
+          <button
+            type="button"
+            onClick={onOpenBatch}
+            disabled={busy}
+            className="w-full min-h-[42px] px-3 rounded-xl bg-transparent hover:bg-white/[0.05] border border-white/10 text-xs font-medium text-[#f4f4f5] flex items-center justify-center gap-1.5 disabled:opacity-40 whitespace-nowrap tabular-nums"
+          >
+            <Images className="w-3.5 h-3.5 text-[#e85d2a]" />
+            Open batch studio ({selectedCount > 0 ? `${selectedCount} selected` : photoCount})
+          </button>
+        )}
         <button
           type="button"
           onClick={onExportBatch}
           disabled={busy}
-          className="w-full min-h-[44px] px-4 rounded-xl bg-[#1c1c1f] hover:bg-[#252529] border border-[#e85d2a]/60 text-[#f4f4f5] text-sm font-medium flex items-center justify-center gap-2 disabled:opacity-45 whitespace-nowrap"
+          className="w-full min-h-[44px] px-4 rounded-xl bg-[#1c1c1f] hover:bg-[#252529] border border-[#e85d2a]/60 text-[#f4f4f5] text-sm font-medium flex items-center justify-center gap-2 disabled:opacity-45 whitespace-nowrap tabular-nums"
         >
           <Images className="w-4 h-4 text-[#e85d2a]" />
           Export all ({photoCount})

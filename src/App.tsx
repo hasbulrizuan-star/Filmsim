@@ -4,6 +4,8 @@ import {
   AlertTriangle,
   Aperture,
   Camera,
+  ChevronLeft,
+  ChevronRight,
   Crop as CropIcon,
   Download,
   Droplets,
@@ -27,6 +29,7 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { ActivityOverlay, ActivityProgress } from './components/ActivityOverlay';
+import { BatchSheet, BatchSheetTab } from './components/BatchSheet';
 import { CameraViewfinder } from './components/CameraViewfinder';
 import { CropOverlay } from './components/CropOverlay';
 import { ExportModal } from './components/ExportModal';
@@ -84,6 +87,7 @@ import {
 import {
   computeSmartMask,
   copyCachedMaskRaster,
+  copyCachedMaskRasterAcrossPhotos,
   createMaskItem,
   deleteCachedMaskRaster,
   hydrateBrushDataUrl,
@@ -101,8 +105,14 @@ import {
   saveCameraSettings,
 } from './engine/settings';
 import {
+  applyRecipeWithSyncOptions,
+  BatchSyncOptions,
+  DEFAULT_BATCH_SYNC,
+} from './engine/batchSync';
+import {
   ACCEPTED_FILE_TYPES,
   decodeImageFile,
+  decodeRawCanvasForExport,
   decodeRawLinearFullRes,
   FullResUpgradeResult,
   isAndroidBrowser,
@@ -110,6 +120,8 @@ import {
   upgradeRawToFullRes,
 } from './engine/rawAndExif';
 import {
+  BatchExportRenderer,
+  createBatchExportRenderer,
   FilmSimEngine,
   renderFallback2D,
   renderPhotoToBlob,
@@ -333,6 +345,10 @@ export function App() {
     [userGradingPresets],
   );
   const [copiedRecipe, setCopiedRecipe] = useState<Omit<Recipe, 'crop'> | null>(null);
+  const [batchSheetOpen, setBatchSheetOpen] = useState(false);
+  const [batchSheetTab, setBatchSheetTab] = useState<BatchSheetTab>('select');
+  const [selectedBatchIds, setSelectedBatchIds] = useState<Set<string>>(() => new Set());
+  const [batchSyncOptions, setBatchSyncOptions] = useState<BatchSyncOptions>(DEFAULT_BATCH_SYNC);
 
   // Camera 2-Mode settings (Queue to Editor vs Final auto-process in background)
   const initialCamModeSettings = useMemo(() => loadCameraSettings(), []);
@@ -2207,26 +2223,225 @@ export function App() {
     pushToast('Reset all edits.', 'info', 1600);
   }, [updateActiveRecipe, pushToast]);
 
-  const handleApplyToAll = useCallback(() => {
-    if (!activePhoto || photos.length <= 1) return;
-    const sourceRecipe = cloneRecipe(activePhoto.recipe);
-    setPhotos((prev) =>
-      prev.map((item) => {
-        const nextRecipe = cloneRecipe(sourceRecipe);
-        nextRecipe.crop = item.id === activePhoto.id ? nextRecipe.crop : { ...item.recipe.crop };
-        const sliced = item.history.slice(0, item.historyIndex + 1);
-        const history = [...sliced, cloneRecipe(nextRecipe)].slice(-MAX_HISTORY);
-        return {
-          ...item,
-          recipe: nextRecipe,
-          history,
-          historyIndex: history.length - 1,
-          status: item.status === 'done' ? 'queued' : item.status,
-        };
-      }),
-    );
-    pushToast(`Applied edits to all ${photos.length} photos.`, 'success');
-  }, [activePhoto, photos.length, pushToast]);
+  const handleRemoveBatchIds = useCallback(
+    (targetIds: string[]) => {
+      if (targetIds.length === 0) return;
+      const removeSet = new Set(targetIds);
+      setPhotos((prev) => {
+        for (const p of prev) {
+          if (removeSet.has(p.id)) {
+            p.previewCanvas.width = 0;
+            p.previewCanvas.height = 0;
+            p.linearPreview = undefined;
+          }
+        }
+        const next = prev.filter((p) => !removeSet.has(p.id));
+        if (activeId && removeSet.has(activeId)) {
+          setActiveId(next[0]?.id ?? null);
+        }
+        if (next.length === 0) {
+          setAppMode('camera');
+          setBatchSheetOpen(false);
+        }
+        return next;
+      });
+      setSelectedBatchIds((prev) => {
+        const next = new Set(prev);
+        for (const id of targetIds) next.delete(id);
+        return next;
+      });
+      if (croppedLinearRef.current) {
+        const activeCropId = croppedLinearRef.current.key.split('|')[0];
+        if (removeSet.has(activeCropId)) croppedLinearRef.current = null;
+      }
+      engineRef.current?.releaseFrameMemory();
+      pushToast(`Removed ${targetIds.length} ${targetIds.length === 1 ? 'photo' : 'photos'}.`, 'info', 1800);
+    },
+    [activeId, pushToast],
+  );
+
+  const handleApplySourceToIds = useCallback(
+    (targetIds: string[], sourceKind: 'active' | 'copied', opts: BatchSyncOptions) => {
+      if (targetIds.length === 0) return;
+      const sourceObj = sourceKind === 'copied' ? copiedRecipe : activePhoto?.recipe ?? null;
+      if (!sourceObj) return;
+      const sourcePhotoId = sourceKind === 'active' ? activePhoto?.id ?? null : null;
+      const targetSet = new Set(targetIds);
+      const sourceMasks = opts.masks ? sourceObj.masks ?? [] : [];
+
+      setPhotos((prev) =>
+        prev.map((item) => {
+          if (!targetSet.has(item.id)) return item;
+          if (sourceKind === 'active' && item.id === activePhoto?.id) return item;
+          const nextRecipe = applyRecipeWithSyncOptions(item.recipe, sourceObj, opts);
+          if (opts.masks) {
+            nextRecipe.masks = sourceMasks.map((m, idx) => {
+              const newId = `mask_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+              if (sourcePhotoId) {
+                copyCachedMaskRasterAcrossPhotos(sourcePhotoId, m.id, item.id, newId);
+              }
+              return {
+                ...m,
+                id: newId,
+                adjustments: { ...m.adjustments },
+                linear: m.linear ? { ...m.linear } : undefined,
+                radial: m.radial ? { ...m.radial } : undefined,
+                lumaRange: m.lumaRange ? { ...m.lumaRange } : undefined,
+                colorRange: m.colorRange ? { ...m.colorRange } : undefined,
+              };
+            });
+          }
+          const sliced = item.history.slice(0, item.historyIndex + 1);
+          const history = [...sliced, cloneRecipe(nextRecipe)].slice(-MAX_HISTORY);
+          return {
+            ...item,
+            recipe: nextRecipe,
+            history,
+            historyIndex: history.length - 1,
+            status: item.status === 'done' ? 'queued' : item.status,
+          };
+        }),
+      );
+      if (opts.masks) {
+        setMaskTexVersion((v) => v + 1);
+      }
+      pushToast(`Applied edits to ${targetIds.length} ${targetIds.length === 1 ? 'photo' : 'photos'}.`, 'success', 2000);
+    },
+    [activePhoto, copiedRecipe, pushToast],
+  );
+
+  const handleApplyProfileToIds = useCallback(
+    (targetIds: string[], profileId: FilmProfileId) => {
+      const profile = PROFILE_MAP[profileId];
+      if (!profile || targetIds.length === 0) return;
+      const targetSet = new Set(targetIds);
+      setPhotos((prev) =>
+        prev.map((item) => {
+          if (!targetSet.has(item.id)) return item;
+          const nextRecipe = cloneRecipe(item.recipe);
+          nextRecipe.profileId = profileId;
+          nextRecipe.lutId = null;
+          nextRecipe.adjustments.grain = profile.defaultGrain;
+          nextRecipe.adjustments.halation = profile.defaultHalation;
+          nextRecipe.adjustments.isBlackAndWhite = profile.isMono;
+          if (profile.isMono) {
+            nextRecipe.adjustments.saturation = Math.min(nextRecipe.adjustments.saturation, 0);
+          }
+          const sliced = item.history.slice(0, item.historyIndex + 1);
+          const history = [...sliced, cloneRecipe(nextRecipe)].slice(-MAX_HISTORY);
+          return {
+            ...item,
+            recipe: nextRecipe,
+            history,
+            historyIndex: history.length - 1,
+            status: item.status === 'done' ? 'queued' : item.status,
+          };
+        }),
+      );
+      pushToast(`Applied ${profile.shortName} to ${targetIds.length} ${targetIds.length === 1 ? 'photo' : 'photos'}.`, 'success', 1800);
+    },
+    [pushToast],
+  );
+
+  const handleApplyUserPresetToIds = useCallback(
+    (targetIds: string[], preset: UserPreset) => {
+      if (targetIds.length === 0) return;
+      const targetSet = new Set(targetIds);
+      setPhotos((prev) =>
+        prev.map((item) => {
+          if (!targetSet.has(item.id)) return item;
+          const nextRecipe = applyRecipeWithSyncOptions(item.recipe, preset.recipe, {
+            profile: true,
+            light: true,
+            color: true,
+            effects: true,
+            detail: true,
+            optics: true,
+            crop: false,
+            masks: false,
+          });
+          const sliced = item.history.slice(0, item.historyIndex + 1);
+          const history = [...sliced, cloneRecipe(nextRecipe)].slice(-MAX_HISTORY);
+          return {
+            ...item,
+            recipe: nextRecipe,
+            autoBaseEnabled:
+              typeof preset.autoBaseEnabled === 'boolean'
+                ? preset.autoBaseEnabled
+                : item.autoBaseEnabled,
+            history,
+            historyIndex: history.length - 1,
+            status: item.status === 'done' ? 'queued' : item.status,
+          };
+        }),
+      );
+      pushToast(`Applied "${preset.name}" to ${targetIds.length} ${targetIds.length === 1 ? 'photo' : 'photos'}.`, 'success', 2000);
+    },
+    [pushToast],
+  );
+
+  const handleAutoBalanceIds = useCallback(
+    (targetIds: string[]) => {
+      if (targetIds.length === 0) return;
+      const targetSet = new Set(targetIds);
+      setPhotos((prev) =>
+        prev.map((item) => {
+          if (!targetSet.has(item.id)) return item;
+          const result = computeAutoEdit(
+            item.previewCanvas,
+            item.autoBase,
+            item.autoBaseEnabled,
+            item.sceneAnalysis,
+          );
+          const nextRecipe = cloneRecipe(item.recipe);
+          nextRecipe.adjustments = { ...nextRecipe.adjustments, ...result.patch };
+          const sliced = item.history.slice(0, item.historyIndex + 1);
+          const history = [...sliced, cloneRecipe(nextRecipe)].slice(-MAX_HISTORY);
+          return {
+            ...item,
+            recipe: nextRecipe,
+            autoEdited: true,
+            history,
+            historyIndex: history.length - 1,
+            status: 'auto-adjusted',
+          };
+        }),
+      );
+      pushToast(`Auto balanced ${targetIds.length} ${targetIds.length === 1 ? 'photo' : 'photos'}.`, 'success', 2200);
+    },
+    [pushToast],
+  );
+
+  const handleResetIds = useCallback(
+    (targetIds: string[]) => {
+      if (targetIds.length === 0) return;
+      const targetSet = new Set(targetIds);
+      setPhotos((prev) =>
+        prev.map((item) => {
+          if (!targetSet.has(item.id)) return item;
+          const nextRecipe: Recipe = {
+            profileId: 'natural',
+            lutId: null,
+            lutStrength: 100,
+            adjustments: createDefaultAdjustments(),
+            crop: { ...DEFAULT_CROP },
+          };
+          const sliced = item.history.slice(0, item.historyIndex + 1);
+          const history = [...sliced, cloneRecipe(nextRecipe)].slice(-MAX_HISTORY);
+          return {
+            ...item,
+            recipe: nextRecipe,
+            autoEdited: false,
+            history,
+            historyIndex: history.length - 1,
+            status: 'queued',
+          };
+        }),
+      );
+      pushToast(`Reset ${targetIds.length} ${targetIds.length === 1 ? 'photo' : 'photos'}.`, 'info', 1800);
+    },
+    [pushToast],
+  );
 
   const handleRemovePhoto = useCallback(
     (id: string) => {
@@ -2246,7 +2461,14 @@ export function App() {
         }
         if (next.length === 0) {
           setAppMode('camera');
+          setBatchSheetOpen(false);
         }
+        return next;
+      });
+      setSelectedBatchIds((prev) => {
+        if (!prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.delete(id);
         return next;
       });
       engineRef.current?.releaseFrameMemory();
@@ -2264,6 +2486,8 @@ export function App() {
     engineRef.current?.releaseFrameMemory();
     setPhotos([]);
     setActiveId(null);
+    setSelectedBatchIds(new Set());
+    setBatchSheetOpen(false);
     setCompareHeld(false);
     setCompareLocked(false);
     setWbPickMode(false);
@@ -2409,27 +2633,39 @@ export function App() {
   const renderSinglePhotoBlob = async (
     item: PhotoItem,
     onStage?: (stageLabel: string) => void,
+    sharedRenderer?: BatchExportRenderer,
+    skipPreviewUpgrade = false,
   ): Promise<Blob> => {
     const lut = item.recipe.lutId ? luts.find((l) => l.id === item.recipe.lutId) ?? null : null;
-    let effectiveExportBlob = item.exportBlob;
-    let effectiveAutoBase = item.autoBase;
+    const maxEdge =
+      exportOptions.resize === 'original' ? undefined : Number(exportOptions.resize);
+    const crop = item.recipe.crop ?? DEFAULT_CROP;
+    const exportMasks = (item.recipe.masks ?? []).filter((m) => m.enabled).slice(0, 8);
+
+    let directRawCanvas: HTMLCanvasElement | null = null;
+    const effectiveExportBlob = item.exportBlob;
+    const effectiveAutoBase = item.autoBase;
 
     if (item.isRaw && item.rawSource === 'embedded') {
-      onStage?.('Upgrading full RAW sensor data…');
-      await new Promise((r) => setTimeout(r, 16));
-      let upgradedOk = false;
+      onStage?.('Decoding RAW…');
+      await new Promise<void>((r) => requestAnimationFrame(() => r()));
       try {
-        const upgraded = await upgradeRawToFullRes(item.file);
-        if (upgraded) {
-          effectiveExportBlob = upgraded.exportBlob;
-          effectiveAutoBase = upgraded.autoBase;
-          applyFullRawUpgrade(item.id, upgraded);
-          upgradedOk = true;
-        }
+        // Fast direct export path: decode directly to targetMaxEdge canvas with ZERO intermediate JPEG encode/decode
+        directRawCanvas = await decodeRawCanvasForExport(item.file, maxEdge);
       } catch {
-        // Keep embedded preview blob
+        directRawCanvas = null;
       }
-      if (!upgradedOk) {
+      if (!directRawCanvas && !skipPreviewUpgrade) {
+        try {
+          const upgraded = await upgradeRawToFullRes(item.file);
+          if (upgraded) {
+            applyFullRawUpgrade(item.id, upgraded);
+          }
+        } catch {
+          // Keep embedded preview blob
+        }
+      }
+      if (!directRawCanvas) {
         pushToast(
           `Could not decode full compressed RAW for ${item.name} — exported embedded preview (${item.width}×${item.height}).`,
           'warning',
@@ -2437,16 +2673,11 @@ export function App() {
       }
     }
 
-    onStage?.('Rendering full resolution…');
-    await new Promise((r) => setTimeout(r, 16));
-    const maxEdge =
-      exportOptions.resize === 'original' ? undefined : Number(exportOptions.resize);
-    const crop = item.recipe.crop ?? DEFAULT_CROP;
-    const exportMasks = (item.recipe.masks ?? []).filter((m) => m.enabled).slice(0, 8);
+    onStage?.('Rendering…');
 
     // For true decoded RAW/DNG files, decode the actual original file at full native resolution
     // directly into linear floating-point RGBA (never via an 8-bit JPEG intermediate!).
-    if (item.isRaw && item.rawSource === 'decoded') {
+    if (!directRawCanvas && item.isRaw && item.rawSource === 'decoded') {
       const decodedFullLinear = await decodeRawLinearFullRes(item.file);
       const fullLinear = decodedFullLinear ?? item.linearPreview;
       if (!decodedFullLinear && item.linearPreview) {
@@ -2494,6 +2725,7 @@ export function App() {
             },
             exportOptions.format,
             exportOptions.quality / 100,
+            sharedRenderer,
           );
         } finally {
           if (maskBase !== item.previewCanvas) {
@@ -2504,7 +2736,8 @@ export function App() {
       }
     }
 
-    const fullCanvas = await loadFullResolutionCanvas(item.file, effectiveExportBlob);
+    const fullCanvas =
+      directRawCanvas ?? (await loadFullResolutionCanvas(item.file, effectiveExportBlob));
     const transformed = buildCroppedCanvas(fullCanvas, crop, maxEdge);
     try {
       const exportPacked =
@@ -2530,6 +2763,7 @@ export function App() {
         },
         exportOptions.format,
         exportOptions.quality / 100,
+        sharedRenderer,
       );
     } finally {
       if (transformed !== fullCanvas) {
@@ -2621,14 +2855,17 @@ export function App() {
     }
   };
 
-  const handleExportBatch = async () => {
-    if (photos.length === 0 || exportProgress.active) return;
+  const handleExportBatch = async (targetIds?: string[]) => {
+    const idSet = targetIds && targetIds.length > 0 ? new Set(targetIds) : null;
+    const queue = idSet ? photos.filter((p) => idSet.has(p.id)) : [...photos];
+    if (queue.length === 0 || exportProgress.active) return;
+
     let desktopDir: string | null = null;
     if (hasDesktopNativeSave()) {
       desktopDir = await chooseDesktopSaveDir();
       if (!desktopDir) return;
     }
-    const queue = [...photos];
+
     cancelBatchRef.current = false;
     setExportProgress({
       active: true,
@@ -2637,88 +2874,116 @@ export function App() {
       currentName: queue[0].name,
       stage: 'rendering',
       percent: 0,
+      etaSeconds: undefined,
       cancelled: false,
     });
 
     const usedNames = new Set<string>();
+    const doneIds = new Set<string>();
+    const errorMap = new Map<string, string>();
     let succeeded = 0;
     let savedFolder: string | undefined;
+    const batchStartedAt = performance.now();
 
-    for (let i = 0; i < queue.length; i++) {
-      if (cancelBatchRef.current) break;
-      const item = queue[i];
-      const basePct = (i / queue.length) * 100;
-      const slicePct = 100 / queue.length;
+    // Reuse a SINGLE WebGL context + compiled shaders for the entire batch export
+    const sharedRenderer = createBatchExportRenderer();
+    try {
+      for (let i = 0; i < queue.length; i++) {
+        if (cancelBatchRef.current) break;
+        const item = queue[i];
+        const basePct = (i / queue.length) * 100;
+        const slicePct = 100 / queue.length;
+        const elapsedMs = performance.now() - batchStartedAt;
+        const etaSeconds =
+          i > 0 && elapsedMs > 300
+            ? Math.max(1, Math.round(((elapsedMs / i) * (queue.length - i)) / 1000))
+            : undefined;
 
-      setExportProgress({
-        active: true,
-        current: i + 1,
-        total: queue.length,
-        currentName: item.name,
-        stage: 'rendering',
-        percent: Math.round(basePct),
-        cancelled: false,
-      });
-      setPhotos((prev) => prev.map((p) => (p.id === item.id ? { ...p, status: 'processing' } : p)));
-      await new Promise((r) => setTimeout(r, 20));
-      if (cancelBatchRef.current) break;
-
-      try {
-        const blob = await renderSinglePhotoBlob(item, (stageLabel) => {
-          setExportProgress((p) => ({
-            ...p,
-            stage: 'rendering',
-            currentName: `${item.name} · ${stageLabel}`,
-          }));
+        setExportProgress({
+          active: true,
+          current: i + 1,
+          total: queue.length,
+          currentName: item.name,
+          stage: 'rendering',
+          percent: Math.round(basePct),
+          etaSeconds,
+          cancelled: false,
         });
-        let name = buildExportFilename(item.name, item.recipe.profileId, exportOptions.format);
-        let counter = 2;
-        while (usedNames.has(name)) {
-          const dot = name.lastIndexOf('.');
-          name = `${name.slice(0, dot)}_${counter}${name.slice(dot)}`;
-          counter++;
-        }
-        usedNames.add(name);
+        await new Promise<void>((r) => requestAnimationFrame(() => r()));
+        if (cancelBatchRef.current) break;
 
-        const saveRes = desktopDir
-          ? await saveBlobToDesktopDir(desktopDir, blob, name, (pct) => {
+        try {
+          const blob = await renderSinglePhotoBlob(
+            item,
+            (stageLabel) => {
               setExportProgress((p) => ({
                 ...p,
-                stage: 'saving',
-                currentName: name,
-                percent: Math.round(basePct + slicePct * (0.5 + (pct / 100) * 0.5)),
+                stage: 'rendering',
+                currentName: `${item.name} · ${stageLabel}`,
               }));
-            })
-          : await saveBlobWithProgress(blob, name, (pct) => {
-              setExportProgress((p) => ({
-                ...p,
-                stage: 'saving',
-                currentName: name,
-                percent: Math.round(basePct + slicePct * (0.5 + (pct / 100) * 0.5)),
-              }));
-            });
-        if (!saveRes.saved) {
-          if (saveRes.cancelled) {
-            cancelBatchRef.current = true;
-            break;
+            },
+            sharedRenderer,
+            true,
+          );
+          let name = buildExportFilename(item.name, item.recipe.profileId, exportOptions.format);
+          let counter = 2;
+          while (usedNames.has(name)) {
+            const dot = name.lastIndexOf('.');
+            name = `${name.slice(0, dot)}_${counter}${name.slice(dot)}`;
+            counter++;
           }
-          throw new Error(saveRes.error || 'Could not save image.');
+          usedNames.add(name);
+
+          let lastReportedSavePct = -1;
+          const onSavePct = (pct: number) => {
+            if (pct === 100 || pct - lastReportedSavePct >= 15) {
+              lastReportedSavePct = pct;
+              setExportProgress((p) => ({
+                ...p,
+                stage: 'saving',
+                currentName: name,
+                percent: Math.round(basePct + slicePct * (0.5 + (pct / 100) * 0.5)),
+              }));
+            }
+          };
+
+          const saveRes = desktopDir
+            ? await saveBlobToDesktopDir(desktopDir, blob, name, onSavePct)
+            : await saveBlobWithProgress(blob, name, onSavePct);
+          if (!saveRes.saved) {
+            if (saveRes.cancelled) {
+              cancelBatchRef.current = true;
+              break;
+            }
+            throw new Error(saveRes.error || 'Could not save image.');
+          }
+          if (saveRes.folder) savedFolder = saveRes.folder;
+          succeeded++;
+          doneIds.add(item.id);
+          if (!hasAndroidNativeSave() && !desktopDir && i < queue.length - 1) {
+            await new Promise((r) => setTimeout(r, 60));
+          }
+        } catch (err) {
+          errorMap.set(item.id, err instanceof Error ? err.message : 'Export error');
         }
-        if (saveRes.folder) savedFolder = saveRes.folder;
-        succeeded++;
-        setPhotos((prev) => prev.map((p) => (p.id === item.id ? { ...p, status: 'done' } : p)));
-        if (!hasAndroidNativeSave() && !desktopDir && i < queue.length - 1) {
-          await new Promise((r) => setTimeout(r, 120));
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : 'Export error';
-        setPhotos((prev) =>
-          prev.map((p) => (p.id === item.id ? { ...p, status: 'error', errorMessage: msg } : p)),
-        );
       }
+    } finally {
+      sharedRenderer.dispose();
     }
 
-    setExportProgress((p) => ({ ...p, active: false, cancelled: cancelBatchRef.current }));
+    // Batch-update photo statuses ONCE at the end instead of triggering 34 full App re-renders mid-export
+    if (doneIds.size > 0 || errorMap.size > 0) {
+      setPhotos((prev) =>
+        prev.map((p) => {
+          if (doneIds.has(p.id)) return { ...p, status: 'done', errorMessage: undefined };
+          const errMsg = errorMap.get(p.id);
+          if (errMsg) return { ...p, status: 'error', errorMessage: errMsg };
+          return p;
+        }),
+      );
+    }
+
+    setExportProgress((p) => ({ ...p, active: false, cancelled: cancelBatchRef.current, etaSeconds: undefined }));
     if (cancelBatchRef.current) {
       pushToast(`Cancelled (${succeeded} saved).`, 'warning');
       return;
@@ -2912,15 +3177,19 @@ export function App() {
         return (
           <ExportPanel
             photoCount={photos.length}
+            selectedCount={selectedBatchIds.size}
             exportOptions={exportOptions}
             hasCopiedRecipe={Boolean(copiedRecipe)}
             onChangeOptions={setExportOptions}
             onSaveSingle={handleSaveSingle}
             onShareSingle={handleShareSingle}
-            onExportBatch={handleExportBatch}
+            onExportBatch={() => handleExportBatch()}
             onCopyRecipe={handleCopyRecipe}
             onPasteRecipe={handlePasteRecipe}
-            onApplyToAll={handleApplyToAll}
+            onOpenBatch={() => {
+              setBatchSheetTab('select');
+              setBatchSheetOpen(true);
+            }}
             onResetAll={handleReset}
             busy={isSavingSingle || exportProgress.active}
           />
@@ -3142,9 +3411,49 @@ export function App() {
             >
               {isFullscreen && (
                 <div className="shrink-0 pt-safe px-3 sm:px-5 h-12 bg-[#09090b]/90 backdrop-blur-md border-b border-white/[0.08] flex items-center justify-between gap-2">
-                  <span className="font-mono text-[11px] text-[#f4f4f5] truncate">
-                    {activePhoto.name} · {activeProfile.name}
-                  </span>
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    {photos.length > 1 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const idx = photos.findIndex((p) => p.id === activePhoto.id);
+                            if (idx > 0) {
+                              setActiveId(photos[idx - 1].id);
+                              setCompareLocked(false);
+                              setWbPickMode(false);
+                              setZoomView({ scale: 1, x: 0, y: 0 });
+                            }
+                          }}
+                          disabled={photos.findIndex((p) => p.id === activePhoto.id) <= 0}
+                          aria-label="Previous photo"
+                          className="min-h-[34px] min-w-[34px] rounded-lg border border-white/10 bg-[#141416] text-white flex items-center justify-center disabled:opacity-30 shrink-0"
+                        >
+                          <ChevronLeft className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const idx = photos.findIndex((p) => p.id === activePhoto.id);
+                            if (idx >= 0 && idx < photos.length - 1) {
+                              setActiveId(photos[idx + 1].id);
+                              setCompareLocked(false);
+                              setWbPickMode(false);
+                              setZoomView({ scale: 1, x: 0, y: 0 });
+                            }
+                          }}
+                          disabled={photos.findIndex((p) => p.id === activePhoto.id) >= photos.length - 1}
+                          aria-label="Next photo"
+                          className="min-h-[34px] min-w-[34px] rounded-lg border border-white/10 bg-[#141416] text-white flex items-center justify-center disabled:opacity-30 shrink-0"
+                        >
+                          <ChevronRight className="w-4 h-4" />
+                        </button>
+                      </>
+                    )}
+                    <span className="font-mono text-[11px] text-[#f4f4f5] truncate">
+                      {activePhoto.name} · {activeProfile.name}
+                    </span>
+                  </div>
                   <div className="flex items-center gap-1.5 shrink-0">
                     <button
                       type="button"
@@ -3565,6 +3874,7 @@ export function App() {
               <Filmstrip
                 photos={photos}
                 activeId={activePhoto.id}
+                selectedIds={selectedBatchIds}
                 onSelect={(id) => {
                   setActiveId(id);
                   setCompareLocked(false);
@@ -3572,7 +3882,10 @@ export function App() {
                   setZoomView({ scale: 1, x: 0, y: 0 });
                 }}
                 onRemove={handleRemovePhoto}
-                onClearAll={handleClearAll}
+                onOpenBatch={() => {
+                  setBatchSheetTab('select');
+                  setBatchSheetOpen(true);
+                }}
                 onAddMore={handleOpenPhotos}
               />
             )}
@@ -3679,12 +3992,15 @@ export function App() {
               {photos.length > 1 ? (
                 <button
                   type="button"
-                  onClick={handleExportBatch}
+                  onClick={() => {
+                    setBatchSheetTab('export');
+                    setBatchSheetOpen(true);
+                  }}
                   disabled={isSavingSingle || exportProgress.active}
-                  className="flex-1 min-h-[42px] px-4 rounded-xl bg-[#1c1c1f] hover:bg-[#252529] border border-white/10 text-[#f4f4f5] text-sm font-medium flex items-center justify-center gap-2 disabled:opacity-45 whitespace-nowrap"
+                  className="flex-1 min-h-[42px] px-4 rounded-xl bg-[#1c1c1f] hover:bg-[#252529] border border-white/10 text-[#f4f4f5] text-sm font-medium flex items-center justify-center gap-2 disabled:opacity-45 whitespace-nowrap tabular-nums"
                 >
                   <Sliders className="w-4 h-4" />
-                  Export ({photos.length})
+                  Batch ({selectedBatchIds.size > 0 ? `${selectedBatchIds.size}/${photos.length}` : photos.length})
                 </button>
               ) : (
                 <button
@@ -3701,6 +4017,40 @@ export function App() {
           </aside>
         </div>
       )}
+
+      <BatchSheet
+        open={batchSheetOpen && photos.length > 0}
+        tab={batchSheetTab}
+        onChangeTab={setBatchSheetTab}
+        onClose={() => setBatchSheetOpen(false)}
+        photos={photos}
+        activeId={activeId}
+        selectedIds={selectedBatchIds}
+        onChangeSelectedIds={setSelectedBatchIds}
+        onJumpToPhoto={(id) => {
+          setActiveId(id);
+          setCompareLocked(false);
+          setWbPickMode(false);
+          setZoomView({ scale: 1, x: 0, y: 0 });
+        }}
+        syncOptions={batchSyncOptions}
+        onChangeSyncOptions={setBatchSyncOptions}
+        hasCopiedRecipe={Boolean(copiedRecipe)}
+        copiedRecipe={copiedRecipe}
+        onCopyActiveRecipe={handleCopyRecipe}
+        onApplySourceToIds={handleApplySourceToIds}
+        onApplyProfileToIds={handleApplyProfileToIds}
+        onApplyUserPresetToIds={handleApplyUserPresetToIds}
+        onAutoBalanceIds={handleAutoBalanceIds}
+        onResetIds={handleResetIds}
+        onRemoveIds={handleRemoveBatchIds}
+        onClearAll={handleClearAll}
+        userPresets={userPresets}
+        exportOptions={exportOptions}
+        onChangeExportOptions={setExportOptions}
+        onExportIds={(ids) => handleExportBatch(ids)}
+        busy={isSavingSingle || exportProgress.active}
+      />
 
       <ActivityOverlay progress={activity} />
 
