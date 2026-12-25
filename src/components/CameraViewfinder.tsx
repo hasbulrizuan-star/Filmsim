@@ -53,6 +53,7 @@ import {
   GalleryAppOption,
   getInstalledGalleryApps,
   getNativeCameraSensors,
+  getNativeMeteredExposure,
   hasAnyCompEnabled,
   hasNativeCameraBridge,
   hasNativeCameraPermission,
@@ -160,6 +161,15 @@ const SHUTTER_STOPS_NS = [
   250_000_000, // 1/4
   500_000_000, // 1/2
   1_000_000_000, // 1s
+  2_000_000_000, // 2s
+  4_000_000_000, // 4s
+  6_000_000_000, // 6s
+  8_000_000_000, // 8s
+  10_000_000_000, // 10s
+  15_000_000_000, // 15s
+  20_000_000_000, // 20s
+  25_000_000_000, // 25s
+  30_000_000_000, // 30s
 ];
 
 const WB_OPTIONS: Array<{ id: CameraWbMode; label: string }> = [
@@ -186,15 +196,54 @@ const COMP_ITEMS: Array<{
 ];
 
 function formatShutterNs(ns: number): string {
-  if (ns >= 950_000_000) return `${Math.round(ns / 1_000_000_000)}s`;
+  if (ns >= 950_000_000) {
+    const secs = ns / 1_000_000_000;
+    const rounded = Math.round(secs);
+    return Math.abs(secs - rounded) < 0.08 ? `${rounded}s` : `${secs.toFixed(1)}s`;
+  }
   return `1/${Math.max(1, Math.round(1_000_000_000 / ns))}`;
+}
+
+function getUsableExposureStops(caps: CameraCapabilities): {
+  usableIso: number[];
+  usableShutter: number[];
+} {
+  const isoList = ISO_STOPS.filter((v) => v >= caps.isoMin && v <= caps.isoMax);
+  const usableIso = isoList.length > 0 ? isoList : [100, 200, 400, 800, 1600];
+
+  const effectiveMaxExp = Math.min(Math.max(caps.expMaxNs, caps.expMinNs), 30_000_000_000);
+  const shutterList = SHUTTER_STOPS_NS.filter(
+    (ns) => ns >= caps.expMinNs && ns <= effectiveMaxExp,
+  );
+  const usableShutter =
+    shutterList.length > 0
+      ? [...shutterList]
+      : [1_000_000, 4_000_000, 16_666_667, 66_666_667, 250_000_000];
+  // Always expose the sensor's real maximum shutter time (up to 30s)
+  if (effectiveMaxExp > usableShutter[usableShutter.length - 1] * 1.05) {
+    usableShutter.push(effectiveMaxExp);
+  }
+  return { usableIso, usableShutter };
+}
+
+function snapToNearestStop(value: number, stops: number[]): number {
+  let best = stops[0];
+  let bestDist = Math.abs(Math.log(Math.max(1, value)) - Math.log(Math.max(1, best)));
+  for (let i = 1; i < stops.length; i++) {
+    const d = Math.abs(Math.log(Math.max(1, value)) - Math.log(Math.max(1, stops[i])));
+    if (d < bestDist) {
+      bestDist = d;
+      best = stops[i];
+    }
+  }
+  return best;
 }
 
 const DEFAULT_CAPS: CameraCapabilities = {
   isoMin: 50,
   isoMax: 3200,
   expMinNs: 250_000,
-  expMaxNs: 1_000_000_000,
+  expMaxNs: 30_000_000_000,
   minFocusDist: 10,
   evMin: -6,
   evMax: 6,
@@ -1774,15 +1823,68 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
     applyFormatChange(next);
   };
 
-  const updateManual = (patch: Partial<ManualCameraSettings>) => {
-    const nextIso = 'iso' in patch ? patch.iso ?? null : manualSettings.iso;
-    const nextExp =
-      'exposureTimeNs' in patch ? patch.exposureTimeNs ?? null : manualSettings.exposureTimeNs;
-    const willBeManualAe =
-      ('mode' in patch ? patch.mode : manualSettings.mode) === 'manual' &&
-      (nextIso !== null || nextExp !== null);
+  const seedManualExposure = useCallback((): { iso: number; exposureTimeNs: number } => {
+    const caps = capabilities ?? DEFAULT_CAPS;
+    const { usableIso, usableShutter } = getUsableExposureStops(caps);
+    const metered = useNativeLive ? getNativeMeteredExposure() : null;
+    const rawIso = metered?.iso ?? 200;
+    const rawExp = metered?.exposureTimeNs ?? 16_666_667;
+    return {
+      iso: snapToNearestStop(Math.max(caps.isoMin, Math.min(caps.isoMax, rawIso)), usableIso),
+      exposureTimeNs: snapToNearestStop(
+        Math.max(caps.expMinNs, Math.min(Math.min(caps.expMaxNs, 30_000_000_000), rawExp)),
+        usableShutter,
+      ),
+    };
+  }, [capabilities, useNativeLive]);
 
-    // Case 1: Entering Manual ISO/Shutter while EV Comp or rear Flash is active
+  const updateManual = (patch: Partial<ManualCameraSettings>) => {
+    // Switching explicitly to Auto or clearing either ISO or Shutter returns BOTH to Auto AE
+    // (phone Camera2 hardware has no shutter-priority or ISO-priority mode).
+    const clearingAe =
+      patch.mode === 'auto' ||
+      ('iso' in patch && patch.iso === null) ||
+      ('exposureTimeNs' in patch && patch.exposureTimeNs === null);
+
+    if (clearingAe) {
+      setManualSettings((prev) => ({
+        ...prev,
+        ...patch,
+        mode: 'auto',
+        iso: null,
+        exposureTimeNs: null,
+      }));
+      return;
+    }
+
+    const enteringOrUpdatingManual =
+      patch.mode === 'manual' ||
+      ('iso' in patch && typeof patch.iso === 'number') ||
+      ('exposureTimeNs' in patch && typeof patch.exposureTimeNs === 'number');
+
+    // Normalize patch so BOTH ISO and Shutter always carry concrete manual values together
+    let normalizedPatch: Partial<ManualCameraSettings> = patch;
+    if (enteringOrUpdatingManual) {
+      const seeded = seedManualExposure();
+      const coupledIso =
+        'iso' in patch && typeof patch.iso === 'number'
+          ? patch.iso
+          : manualSettings.iso ?? seeded.iso;
+      const coupledExp =
+        'exposureTimeNs' in patch && typeof patch.exposureTimeNs === 'number'
+          ? patch.exposureTimeNs
+          : manualSettings.exposureTimeNs ?? seeded.exposureTimeNs;
+      normalizedPatch = {
+        ...patch,
+        mode: 'manual',
+        iso: coupledIso,
+        exposureTimeNs: coupledExp,
+      };
+    }
+
+    const willBeManualAe = enteringOrUpdatingManual || isManualAe;
+
+    // Case 1: Entering Manual ISO+Shutter while EV Comp or rear Flash is active
     if (!isManualAe && willBeManualAe) {
       const conflicts: ConflictDetail[] = [];
       if (manualSettings.evComp !== 0) {
@@ -1802,12 +1904,12 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       if (conflicts.length > 0) {
         requestOverride({
           title: 'Switch to Manual Exposure?',
-          summary: 'Manual ISO/Shutter overrides auto-exposure controls. Turn off conflicting settings to continue:',
+          summary: 'Manual mode locks both ISO and shutter together. Turn off conflicting auto-exposure settings to continue:',
           conflicts,
           apply: () => {
             setManualSettings((prev) => ({
               ...prev,
-              ...patch,
+              ...normalizedPatch,
               mode: 'manual',
               evComp: 0,
             }));
@@ -1821,7 +1923,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       }
     }
 
-    // Case 2: Adjusting EV Comp to non-zero while Manual ISO/Shutter is active
+    // Case 2: Adjusting EV Comp to non-zero while Manual ISO+Shutter is active
     if ('evComp' in patch && patch.evComp !== 0 && isManualAe) {
       const activeParts = [
         manualSettings.iso !== null ? `ISO ${manualSettings.iso}` : null,
@@ -1836,7 +1938,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           {
             setting: `Manual Exposure (${activeParts})`,
             action: 'Switch back to Auto',
-            reason: 'Locked ISO/Shutter ignores EV compensation.',
+            reason: 'Locked ISO & Shutter ignores EV compensation.',
           },
         ],
         apply: () => {
@@ -1853,18 +1955,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       return;
     }
 
-    // Case 3: Automatically exit manual mode label when both ISO and Shutter are returned to Auto
-    if (
-      ('iso' in patch || 'exposureTimeNs' in patch) &&
-      nextIso === null &&
-      nextExp === null &&
-      !('mode' in patch)
-    ) {
-      setManualSettings((prev) => ({ ...prev, ...patch, mode: 'auto' }));
-      return;
-    }
-
-    setManualSettings((prev) => ({ ...prev, ...patch }));
+    setManualSettings((prev) => ({ ...prev, ...normalizedPatch }));
   };
 
   const resetManual = () => {
@@ -2321,7 +2412,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 setScreenFlashBurst(false);
                 setNativeScreenFlashBrightness(false);
                 screenFlashBusyRef.current = false;
-              }, 110);
+              }, 180);
             }
           }
         })();
@@ -2331,7 +2422,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         screenFlashBusyRef.current = true;
         setNativeScreenFlashBrightness(true);
         setScreenFlashBurst(true);
-        window.setTimeout(() => dispatchNativeShot(true), 210);
+        // Allow screen hardware brightness + front camera AE to ramp up fully before capture
+        window.setTimeout(() => dispatchNativeShot(true), 380);
       } else {
         dispatchNativeShot(false);
       }
@@ -2452,7 +2544,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             setScreenFlashBurst(false);
             setNativeScreenFlashBrightness(false);
             screenFlashBusyRef.current = false;
-          }, 110);
+          }, 180);
         } else if (usedRearTorch && flashMode !== 'torch') {
           await disableTorch();
         }
@@ -2617,7 +2709,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       screenFlashBusyRef.current = true;
       setNativeScreenFlashBrightness(true);
       setScreenFlashBurst(true);
-      window.setTimeout(() => runWebCapture(true, false), 220);
+      window.setTimeout(() => runWebCapture(true, false), 380);
     } else if (facingMode === 'environment' && shouldFireFlash) {
       void (async () => {
         const lit = await enableTorch(selectedNativeSensor?.cameraId);
@@ -3736,27 +3828,21 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 {/* TAB 2: EXPOSURE (Manual ISO, Shutter, EV, Focus, WB) */}
                 {optionsTab === 'exposure' && (() => {
                   const caps = capabilities ?? DEFAULT_CAPS;
-                  const isoList = ISO_STOPS.filter((v) => v >= caps.isoMin && v <= caps.isoMax);
-                  const usableIso = isoList.length > 0 ? isoList : [100, 200, 400, 800, 1600];
-                  const shutterList = SHUTTER_STOPS_NS.filter(
-                    (ns) => ns >= caps.expMinNs && ns <= caps.expMaxNs,
-                  );
-                  const usableShutter =
-                    shutterList.length > 0
-                      ? shutterList
-                      : [1_000_000, 4_000_000, 16_666_667, 66_666_667, 250_000_000];
-                  const isoIdx = manualSettings.iso
-                    ? Math.max(
-                        0,
-                        usableIso.findIndex((v) => v >= (manualSettings.iso ?? 0)),
-                      )
-                    : -1;
-                  const shutterIdx = manualSettings.exposureTimeNs
-                    ? Math.max(
-                        0,
-                        usableShutter.findIndex((v) => v >= (manualSettings.exposureTimeNs ?? 0)),
-                      )
-                    : -1;
+                  const { usableIso, usableShutter } = getUsableExposureStops(caps);
+                  const maxShutterLabel = formatShutterNs(usableShutter[usableShutter.length - 1]);
+                  const seeded = seedManualExposure();
+                  const effectiveIso = isManualAe ? (manualSettings.iso ?? seeded.iso) : null;
+                  const effectiveShutterNs = isManualAe
+                    ? (manualSettings.exposureTimeNs ?? seeded.exposureTimeNs)
+                    : null;
+                  const isoIdx =
+                    effectiveIso !== null
+                      ? usableIso.indexOf(snapToNearestStop(effectiveIso, usableIso))
+                      : usableIso.indexOf(seeded.iso);
+                  const shutterIdx =
+                    effectiveShutterNs !== null
+                      ? usableShutter.indexOf(snapToNearestStop(effectiveShutterNs, usableShutter))
+                      : usableShutter.indexOf(seeded.exposureTimeNs);
                   return (
                     <div className="space-y-3.5 text-xs">
                       <div className="flex items-center justify-between gap-2">
@@ -3764,21 +3850,20 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                           <span
                             aria-hidden="true"
                             className={`vf-spring-slide pointer-events-none absolute top-1 bottom-1 left-1 w-[calc(50%-4px)] rounded-lg transition-colors duration-200 ${
-                              manualSettings.mode === 'manual' ? 'bg-[#e85d2a]' : 'bg-white'
+                              isManualAe ? 'bg-[#e85d2a]' : 'bg-white'
                             }`}
                             style={{
-                              transform:
-                                manualSettings.mode === 'manual'
-                                  ? 'translate3d(100%, 0, 0)'
-                                  : 'translate3d(0%, 0, 0)',
+                              transform: isManualAe
+                                ? 'translate3d(100%, 0, 0)'
+                                : 'translate3d(0%, 0, 0)',
                             }}
                           />
                           <button
                             type="button"
                             onClick={() => updateManual({ mode: 'auto' })}
-                            aria-pressed={manualSettings.mode !== 'manual'}
+                            aria-pressed={!isManualAe}
                             className={`relative z-10 min-h-[32px] px-3 rounded-lg text-xs font-medium transition-colors duration-150 ${
-                              manualSettings.mode !== 'manual'
+                              !isManualAe
                                 ? 'text-[#09090b]'
                                 : 'text-[#a1a1aa] hover:text-white'
                             }`}
@@ -3788,9 +3873,9 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                           <button
                             type="button"
                             onClick={() => updateManual({ mode: 'manual' })}
-                            aria-pressed={manualSettings.mode === 'manual'}
+                            aria-pressed={isManualAe}
                             className={`relative z-10 min-h-[32px] px-3 rounded-lg text-xs font-medium transition-colors duration-150 ${
-                              manualSettings.mode === 'manual'
+                              isManualAe
                                 ? 'text-white'
                                 : 'text-[#a1a1aa] hover:text-white'
                             }`}
@@ -3810,18 +3895,30 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
 
                       {/* ISO */}
                       <div className="space-y-1">
-                        <div className="flex justify-between font-mono text-[11px]">
-                          <span className="text-[#a1a1aa]">ISO</span>
+                        <div className="flex items-center justify-between font-mono text-[11px]">
+                          <span className="flex items-center gap-1.5 text-[#a1a1aa]">
+                            <span>ISO</span>
+                            <span
+                              className={`text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded ${
+                                isManualAe
+                                  ? 'bg-[#e85d2a]/20 text-[#f6b73c]'
+                                  : 'bg-white/[0.07] text-[#a1a1aa]'
+                              }`}
+                            >
+                              {isManualAe ? 'Manual' : 'Auto'}
+                            </span>
+                          </span>
                           <span className="text-white tabular-nums">
-                            {manualSettings.iso ? manualSettings.iso : 'Auto'}
+                            {effectiveIso !== null ? effectiveIso : 'Auto'}
                           </span>
                         </div>
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => updateManual({ iso: null })}
+                            onClick={() => updateManual({ mode: 'auto', iso: null, exposureTimeNs: null })}
+                            title="Switch both ISO and Shutter back to Auto"
                             className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-mono ${
-                              manualSettings.iso === null
+                              !isManualAe
                                 ? 'bg-[#e85d2a] text-white'
                                 : 'bg-white/10 text-[#d4d4d8]'
                             }`}
@@ -3845,20 +3942,32 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
 
                       {/* Shutter Speed */}
                       <div className="space-y-1">
-                        <div className="flex justify-between font-mono text-[11px]">
-                          <span className="text-[#a1a1aa]">Shutter</span>
+                        <div className="flex items-center justify-between font-mono text-[11px]">
+                          <span className="flex items-center gap-1.5 text-[#a1a1aa]">
+                            <span>Shutter</span>
+                            <span
+                              className={`text-[9px] uppercase tracking-wider px-1.5 py-0.5 rounded ${
+                                isManualAe
+                                  ? 'bg-[#e85d2a]/20 text-[#f6b73c]'
+                                  : 'bg-white/[0.07] text-[#a1a1aa]'
+                              }`}
+                            >
+                              {isManualAe ? 'Manual' : 'Auto'}
+                            </span>
+                          </span>
                           <span className="text-white tabular-nums">
-                            {manualSettings.exposureTimeNs
-                              ? formatShutterNs(manualSettings.exposureTimeNs)
-                              : 'Auto'}
+                            {effectiveShutterNs !== null
+                              ? `${formatShutterNs(effectiveShutterNs)}`
+                              : `Auto · Max ${maxShutterLabel}`}
                           </span>
                         </div>
                         <div className="flex items-center gap-2">
                           <button
                             type="button"
-                            onClick={() => updateManual({ exposureTimeNs: null })}
+                            onClick={() => updateManual({ mode: 'auto', iso: null, exposureTimeNs: null })}
+                            title="Switch both ISO and Shutter back to Auto"
                             className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-mono ${
-                              manualSettings.exposureTimeNs === null
+                              !isManualAe
                                 ? 'bg-[#e85d2a] text-white'
                                 : 'bg-white/10 text-[#d4d4d8]'
                             }`}
@@ -3878,6 +3987,11 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                             className="flex-1 accent-[#e85d2a]"
                           />
                         </div>
+                        {isManualAe && effectiveShutterNs !== null && effectiveShutterNs >= 1_000_000_000 && (
+                          <p className="text-[11px] text-[#f6b73c]/90">
+                            Long exposure ({formatShutterNs(effectiveShutterNs)} / max {maxShutterLabel}) — hold steady or use a tripod.
+                          </p>
+                        )}
                       </div>
 
                       {/* EV Compensation */}
@@ -3905,7 +4019,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                         />
                         {isManualAe && (
                           <p className="text-[11px] text-[#f6b73c]/90">
-                            Manual ISO or shutter turns off EV compensation and rear strobe flash.
+                            Manual mode locks both ISO and shutter together (no shutter/ISO priority on phone sensors). EV comp and rear strobe flash are off.
                           </p>
                         )}
                       </div>
@@ -4632,10 +4746,10 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         />
       </div>
 
-      {/* Front Screen Flash Full-Viewport Illumination Overlay */}
+      {/* Front Screen Flash Full-Viewport Warm Skin-Tone Illumination Overlay */}
       {screenFlashBurst && (
         <div
-          className="fixed inset-0 z-50 bg-[#fff8eb] pointer-events-none"
+          className="fixed inset-0 z-50 pointer-events-none bg-[radial-gradient(circle_at_50%_42%,#fff3e0_0%,#ffe4be_54%,#ffd29d_100%)]"
           aria-hidden="true"
         />
       )}

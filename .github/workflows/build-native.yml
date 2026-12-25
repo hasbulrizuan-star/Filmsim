@@ -138,6 +138,7 @@ jobs:
               import android.hardware.SensorEventListener;
               import android.hardware.SensorManager;
               import android.hardware.camera2.CameraCaptureSession;
+              import android.hardware.camera2.CaptureFailure;
               import android.hardware.camera2.CameraCharacteristics;
               import android.hardware.camera2.CameraDevice;
               import android.hardware.camera2.CameraManager;
@@ -224,6 +225,8 @@ jobs:
                   private static final int PERMISSION_REQUEST_CODE = 4001;
                   private static final long DOUBLE_BACK_EXIT_MS = 2200L;
                   private float savedScreenBrightness = -1.0f;
+                  private boolean screenFlashActive = false;
+                  private boolean screenFlashAddedKeepOn = false;
                   private boolean lastKnownCameraGranted = false;
                   private long lastBackPressMs = 0L;
                   private final AtomicInteger activeNativeProcJobs = new AtomicInteger(0);
@@ -251,7 +254,8 @@ jobs:
 
                   private boolean nativeCameraWanted = false;
                   private boolean nativeTorchEnabled = false;
-                  private boolean nativeSceneDark = false;
+                  private volatile boolean nativeSceneDark = false;
+                  private volatile int lastAeState = CaptureResult.CONTROL_AE_STATE_INACTIVE;
                   private boolean curEnableRaw = false;
                   private boolean curSessionHasRaw = false;
                   private boolean curSkipHighRes = false;
@@ -401,13 +405,15 @@ jobs:
                               Integer afState = result.get(CaptureResult.CONTROL_AF_STATE);
                               Integer iso = result.get(CaptureResult.SENSOR_SENSITIVITY);
                               Long expNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME);
+                              if (aeState != null) lastAeState = aeState;
                               if (afState != null) lastAfState = afState;
                               if (iso != null && iso > 0) lastAutoIso = iso;
                               if (expNs != null && expNs > 0L) lastAutoExpNs = expNs;
                               if (aeState != null && aeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED) {
                                   nativeSceneDark = true;
                               } else if (iso != null && expNs != null) {
-                                  nativeSceneDark = (iso >= 800 && expNs >= 16_000_000L) || iso >= 1600;
+                                  // Detect dim indoor scenes reliably for both rear auto-flash and front screen flash
+                                  nativeSceneDark = iso >= 640 || (iso >= 400 && expNs >= 20_000_000L) || expNs >= 45_000_000L;
                               }
                           }
                       };
@@ -853,7 +859,26 @@ jobs:
                           @Override
                           public void run() {
                               WindowManager.LayoutParams lp = getWindow().getAttributes();
-                              lp.screenBrightness = active ? 1.0f : savedScreenBrightness;
+                              if (active) {
+                                  if (!screenFlashActive) {
+                                      savedScreenBrightness = lp.screenBrightness;
+                                      screenFlashActive = true;
+                                  }
+                                  lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_FULL;
+                                  if ((lp.flags & WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) == 0) {
+                                      getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                                      screenFlashAddedKeepOn = true;
+                                  }
+                              } else {
+                                  if (screenFlashActive) {
+                                      lp.screenBrightness = savedScreenBrightness;
+                                      screenFlashActive = false;
+                                  }
+                                  if (screenFlashAddedKeepOn) {
+                                      getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                                      screenFlashAddedKeepOn = false;
+                                  }
+                              }
                               getWindow().setAttributes(lp);
                           }
                       });
@@ -1109,8 +1134,16 @@ jobs:
                                   expVal = Math.round(expVal * expMultiplier);
                               }
                               expVal = Math.max(expRange.getLower(), Math.min(Math.min(expRange.getUpper(), 30_000_000_000L), expVal));
+                              // Keep live preview responsive instead of freezing 10–30s per preview frame
+                              long appliedExp = forStill ? expVal : Math.min(expVal, 100_000_000L);
                               builder.set(CaptureRequest.SENSOR_SENSITIVITY, isoVal);
-                              builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, expVal);
+                              builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, appliedExp);
+                              Long maxFrameDur = cc.get(CameraCharacteristics.SENSOR_INFO_MAX_FRAME_DURATION);
+                              long desiredFrameDur = Math.max(appliedExp, 33_333_333L);
+                              if (maxFrameDur != null && maxFrameDur > 0L) {
+                                  desiredFrameDur = Math.min(maxFrameDur, desiredFrameDur);
+                              }
+                              builder.set(CaptureRequest.SENSOR_FRAME_DURATION, desiredFrameDur);
                               if (forStill) {
                                   builder.set(CaptureRequest.FLASH_MODE,
                                       ("on".equals(flashMode) && "environment".equals(facing))
@@ -5058,7 +5091,17 @@ jobs:
 
                       @JavascriptInterface
                       public boolean isSceneDark() {
-                          return nativeSceneDark;
+                          return nativeSceneDark || lastAeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED;
+                      }
+
+                      @JavascriptInterface
+                      public String getLastMeteredExposure() {
+                          JSONObject o = new JSONObject();
+                          try {
+                              o.put("iso", lastAutoIso > 0 ? lastAutoIso : 100);
+                              o.put("exposureTimeNs", lastAutoExpNs > 0L ? lastAutoExpNs : 16_666_667L);
+                          } catch (Exception ignored) {}
+                          return o.toString();
                       }
 
                       @JavascriptInterface
@@ -5299,6 +5342,84 @@ jobs:
                                       }
                                   }
 
+                                  // Resolve rear auto flash reliably via real AE precapture + scene-dark fallback
+                                  boolean manualModeNow = "manual".equals(sJson.optString("mode", "auto"))
+                                      && (!sJson.isNull("iso") || !sJson.isNull("exposureTimeNs"));
+                                  boolean needAutoPrecapture = false;
+                                  synchronized (camLock) {
+                                      needAutoPrecapture = "auto".equals(flashMode)
+                                          && "environment".equals(curFacing)
+                                          && !manualModeNow
+                                          && !nativeTorchEnabled
+                                          && activeSession != null
+                                          && activePreviewBuilder != null;
+                                  }
+                                  String tempResolvedFlash = flashMode;
+                                  if (needAutoPrecapture) {
+                                      final Object preLock = new Object();
+                                      final boolean[] preDone = new boolean[]{ false };
+                                      synchronized (camLock) {
+                                          if (activeSession != null && activePreviewBuilder != null) {
+                                              try {
+                                                  activePreviewBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH);
+                                                  activePreviewBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_START);
+                                                  activeSession.capture(activePreviewBuilder.build(), new CameraCaptureSession.CaptureCallback() {
+                                                      @Override
+                                                      public void onCaptureCompleted(@NonNull CameraCaptureSession s, @NonNull CaptureRequest r, @NonNull TotalCaptureResult res) {
+                                                          Integer st = res.get(CaptureResult.CONTROL_AE_STATE);
+                                                          if (st != null) {
+                                                              lastAeState = st;
+                                                              if (st == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED) {
+                                                                  nativeSceneDark = true;
+                                                              }
+                                                          }
+                                                          synchronized (preLock) {
+                                                              preDone[0] = true;
+                                                              preLock.notifyAll();
+                                                          }
+                                                      }
+                                                      @Override
+                                                      public void onCaptureFailed(@NonNull CameraCaptureSession s, @NonNull CaptureRequest r, @NonNull CaptureFailure f) {
+                                                          synchronized (preLock) {
+                                                              preDone[0] = true;
+                                                              preLock.notifyAll();
+                                                          }
+                                                      }
+                                                  }, camHandler);
+                                                  activePreviewBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
+                                              } catch (Exception ignored) {
+                                                  synchronized (preLock) {
+                                                      preDone[0] = true;
+                                                      preLock.notifyAll();
+                                                  }
+                                              }
+                                          } else {
+                                              preDone[0] = true;
+                                          }
+                                      }
+                                      long preStart = System.currentTimeMillis();
+                                      while ((System.currentTimeMillis() - preStart) < 380L) {
+                                          int st = lastAeState;
+                                          if (st == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED
+                                              || (preDone[0] && (st == CaptureResult.CONTROL_AE_STATE_CONVERGED
+                                                  || st == CaptureResult.CONTROL_AE_STATE_LOCKED))) {
+                                              break;
+                                          }
+                                          try { Thread.sleep(25L); } catch (InterruptedException ignored) { break; }
+                                      }
+                                      boolean fireFlash = (lastAeState == CaptureResult.CONTROL_AE_STATE_FLASH_REQUIRED) || nativeSceneDark;
+                                      tempResolvedFlash = fireFlash ? "on" : "off";
+                                      synchronized (camLock) {
+                                          if (activeSession != null && activePreviewBuilder != null) {
+                                              try {
+                                                  activePreviewBuilder.set(CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER, CaptureRequest.CONTROL_AE_PRECAPTURE_TRIGGER_IDLE);
+                                                  activePreviewBuilder.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON);
+                                              } catch (Exception ignored) {}
+                                          }
+                                      }
+                                  }
+                                  final String resolvedFlash = tempResolvedFlash;
+
                                   camHandler.post(new Runnable() {
                                       @Override
                                       public void run() {
@@ -5332,7 +5453,7 @@ jobs:
                                                           rawReq.set(CaptureRequest.JPEG_ORIENTATION, rawOriNow);
                                                           rawReq.set(CaptureRequest.JPEG_QUALITY, (byte) 99);
                                                       }
-                                                      applyControlsToBuilder(rawReq, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, flashMode, null, null);
+                                                      applyControlsToBuilder(rawReq, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, resolvedFlash, null, null);
                                                       boolean useMaxResRaw = Build.VERSION.SDK_INT >= 31
                                                           && curWantMaxRes
                                                           && curSessionRawIsMaxRes
@@ -5385,7 +5506,7 @@ jobs:
                                                       hiStill.addTarget(activeImageReader.getSurface());
                                                       hiStill.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(curTargetChars));
                                                       hiStill.set(CaptureRequest.JPEG_QUALITY, (byte) 99);
-                                                      applyControlsToBuilder(hiStill, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, flashMode, null, null);
+                                                      applyControlsToBuilder(hiStill, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, resolvedFlash, null, null);
                                                       if (Build.VERSION.SDK_INT >= 31) {
                                                           hiStill.set(CaptureRequest.SENSOR_PIXEL_MODE, CameraMetadata.SENSOR_PIXEL_MODE_MAXIMUM_RESOLUTION);
                                                       }
@@ -5433,7 +5554,7 @@ jobs:
                                                               notifyCaptureStatus(requestId, "Shooting RAW in RAM…");
                                                               CaptureRequest.Builder rawReq = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
                                                               rawReq.addTarget(activeRawReader.getSurface());
-                                                              applyControlsToBuilder(rawReq, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, flashMode, null, null);
+                                                              applyControlsToBuilder(rawReq, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, resolvedFlash, null, null);
                                                               if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
                                                                   applyZoomOnBuilder(rawReq, curOpenChars, curZoomRatio);
                                                               }
@@ -5453,7 +5574,7 @@ jobs:
                                                                       int evSteps = Math.round((baseEv + stop) / evStep);
                                                                       applyControlsToBuilder(rb, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, "off", evSteps, mult);
                                                                   } else {
-                                                                      applyControlsToBuilder(rb, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, flashMode, null, null);
+                                                                      applyControlsToBuilder(rb, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, resolvedFlash, null, null);
                                                                   }
                                                                   if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
                                                                       applyZoomOnBuilder(rb, curOpenChars, curZoomRatio);
@@ -5521,7 +5642,7 @@ jobs:
                                                           b.addTarget(activeImageReader.getSurface());
                                                           b.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(curTargetChars));
                                                           b.set(CaptureRequest.JPEG_QUALITY, (byte) 100);
-                                                          applyControlsToBuilder(b, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, flashMode, null, null);
+                                                          applyControlsToBuilder(b, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, resolvedFlash, null, null);
                                                           if (wantDenoise) {
                                                               if (intArrayContains(nrModes, CameraMetadata.NOISE_REDUCTION_MODE_FAST)) {
                                                                   b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST);
@@ -5549,7 +5670,7 @@ jobs:
                                                   still.addTarget(activeImageReader.getSurface());
                                                   still.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(curTargetChars));
                                                   still.set(CaptureRequest.JPEG_QUALITY, (byte) 100);
-                                                  applyControlsToBuilder(still, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, flashMode, null, null);
+                                                  applyControlsToBuilder(still, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, resolvedFlash, null, null);
                                                   if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
                                                       applyZoomOnBuilder(still, curOpenChars, curZoomRatio);
                                                   }

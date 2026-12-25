@@ -165,6 +165,7 @@ export interface AndroidCameraBridge {
   openPreferredGallery?: (preferredPkg: string) => boolean;
   focusNativeAt?: (normX: number, normY: number) => void;
   isSceneDark?: () => boolean;
+  getLastMeteredExposure?: () => string;
   applyCameraControls?: (controlsJson: string) => void;
   captureNativeStill?: (flashMode: string, requestId: string) => void;
   captureNativeStillPro?: (
@@ -495,6 +496,23 @@ export function isNativeSceneDark(): boolean {
   }
 }
 
+export function getNativeMeteredExposure(): { iso: number; exposureTimeNs: number } | null {
+  try {
+    const raw = window.AndroidFilmSim?.getLastMeteredExposure?.();
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { iso?: number; exposureTimeNs?: number };
+    const iso = typeof parsed.iso === 'number' && parsed.iso > 0 ? Math.round(parsed.iso) : 0;
+    const exposureTimeNs =
+      typeof parsed.exposureTimeNs === 'number' && parsed.exposureTimeNs > 0
+        ? Math.round(parsed.exposureTimeNs)
+        : 0;
+    if (iso <= 0 || exposureTimeNs <= 0) return null;
+    return { iso, exposureTimeNs };
+  } catch {
+    return null;
+  }
+}
+
 export function setNativeTorch(cameraId: string, enabled: boolean): boolean {
   try {
     return Boolean(window.AndroidFilmSim?.setTorch?.(cameraId, enabled));
@@ -616,7 +634,12 @@ export async function captureNativeLiveStill(
 
   const needsLongTimeout =
     comp.hdr || comp.denoise || comp.antiBlur || format !== 'jpg' || Boolean(maxResMode) || Boolean(rawInRam);
-  const timeoutMs = needsLongTimeout ? 40000 : 18000;
+  const expMs =
+    settings.mode === 'manual' && settings.exposureTimeNs && settings.exposureTimeNs > 0
+      ? Math.ceil(settings.exposureTimeNs / 1_000_000)
+      : 0;
+  const burstMult = comp.hdr || comp.denoise || comp.antiBlur ? Math.max(2, comp.burstCount || 3) : 1;
+  const timeoutMs = Math.max(needsLongTimeout ? 40000 : 18000, expMs * burstMult + 25000);
 
   ensureNativeCaptureDispatchers();
 
