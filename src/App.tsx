@@ -117,6 +117,7 @@ import {
   FullResUpgradeResult,
   isAndroidBrowser,
   loadFullResolutionCanvas,
+  matchCanvasToneToReference,
   upgradeRawToFullRes,
 } from './engine/rawAndExif';
 import {
@@ -2634,7 +2635,6 @@ export function App() {
     item: PhotoItem,
     onStage?: (stageLabel: string) => void,
     sharedRenderer?: BatchExportRenderer,
-    skipPreviewUpgrade = false,
   ): Promise<Blob> => {
     const lut = item.recipe.lutId ? luts.find((l) => l.id === item.recipe.lutId) ?? null : null;
     const maxEdge =
@@ -2646,28 +2646,23 @@ export function App() {
     const effectiveExportBlob = item.exportBlob;
     const effectiveAutoBase = item.autoBase;
 
-    if (item.isRaw && item.rawSource === 'embedded') {
+    // Default (WYSIWYG + instant): export directly from the exact embedded camera JPEG preview
+    // that was shown while editing. Only run slow single-threaded LibRaw decoding on export when
+    // the user explicitly turns on "Full sensor" export.
+    if (exportOptions.decodeFullRawOnExport && item.isRaw && item.rawSource === 'embedded') {
       onStage?.('Decoding RAW…');
       await new Promise<void>((r) => requestAnimationFrame(() => r()));
       try {
-        // Fast direct export path: decode directly to targetMaxEdge canvas with ZERO intermediate JPEG encode/decode
         directRawCanvas = await decodeRawCanvasForExport(item.file, maxEdge);
       } catch {
         directRawCanvas = null;
       }
-      if (!directRawCanvas && !skipPreviewUpgrade) {
-        try {
-          const upgraded = await upgradeRawToFullRes(item.file);
-          if (upgraded) {
-            applyFullRawUpgrade(item.id, upgraded);
-          }
-        } catch {
-          // Keep embedded preview blob
-        }
-      }
-      if (!directRawCanvas) {
+      if (directRawCanvas) {
+        // Match luminance tone curve to the embedded preview so edits don't look dark or flat
+        matchCanvasToneToReference(directRawCanvas, item.previewCanvas);
+      } else {
         pushToast(
-          `Could not decode full compressed RAW for ${item.name} — exported embedded preview (${item.width}×${item.height}).`,
+          `Could not decode full sensor RAW for ${item.name} — exported preview (${item.width}×${item.height}).`,
           'warning',
         );
       }
@@ -2675,12 +2670,13 @@ export function App() {
 
     onStage?.('Rendering…');
 
-    // For true decoded RAW/DNG files, decode the actual original file at full native resolution
+    // For true linear-buffer RAW/DNG files, decode the original file at full native resolution
     // directly into linear floating-point RGBA (never via an 8-bit JPEG intermediate!).
-    if (!directRawCanvas && item.isRaw && item.rawSource === 'decoded') {
+    // Skip for compressed RAWs previously upgraded via the "Full RAW" button (no linearPreview).
+    if (!directRawCanvas && item.isRaw && item.rawSource === 'decoded' && item.linearPreview) {
       const decodedFullLinear = await decodeRawLinearFullRes(item.file);
       const fullLinear = decodedFullLinear ?? item.linearPreview;
-      if (!decodedFullLinear && item.linearPreview) {
+      if (!decodedFullLinear) {
         pushToast(
           `Not enough memory for full RAW decode on ${item.name} — exported preview (${item.linearPreview.width}×${item.linearPreview.height}).`,
           'warning',
@@ -2923,7 +2919,6 @@ export function App() {
               }));
             },
             sharedRenderer,
-            true,
           );
           let name = buildExportFilename(item.name, item.recipe.profileId, exportOptions.format);
           let counter = 2;
@@ -3178,6 +3173,7 @@ export function App() {
           <ExportPanel
             photoCount={photos.length}
             selectedCount={selectedBatchIds.size}
+            hasEmbeddedRaw={photos.some((p) => p.isRaw && p.rawSource === 'embedded')}
             exportOptions={exportOptions}
             hasCopiedRecipe={Boolean(copiedRecipe)}
             onChangeOptions={setExportOptions}

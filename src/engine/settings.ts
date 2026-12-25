@@ -87,6 +87,7 @@ export const DEFAULT_APP_SETTINGS: PersistedAppSettings = {
     format: 'image/jpeg',
     quality: 94,
     resize: 'original',
+    decodeFullRawOnExport: false,
   },
   showHistogram: false,
   showClipping: false,
@@ -226,7 +227,12 @@ export function loadAppSettings(): PersistedAppSettings {
 
     return {
       cameraProfileId,
-      exportOptions: { format, quality, resize },
+      exportOptions: {
+        format,
+        quality,
+        resize,
+        decodeFullRawOnExport: Boolean(ex?.decodeFullRawOnExport),
+      },
       showHistogram: Boolean(p.showHistogram),
       showClipping: Boolean(p.showClipping),
     };

@@ -1234,7 +1234,18 @@ export async function decodeImageFile(file: File): Promise<DecodedPhotoResult> {
   }
 
   try {
-    const effectiveOrientation = decoded.orientationHandled ? 1 : orientation;
+    let effectiveOrientation = 1;
+    if (rawSource === 'embedded' && exportBlob) {
+      const embeddedHead = await exportBlob.slice(0, 131072).arrayBuffer();
+      const embeddedOrientation = readExifOrientation(embeddedHead);
+      effectiveOrientation = resolveEffectiveOrientation(
+        decoded,
+        embeddedOrientation,
+        orientation,
+      );
+    } else {
+      effectiveOrientation = resolveEffectiveOrientation(decoded, orientation, 1);
+    }
     const swapped = effectiveOrientation >= 5 && effectiveOrientation <= 8;
     const originalWidth = dngSourceW > 0 ? dngSourceW : swapped ? decoded.height : decoded.width;
     const originalHeight = dngSourceH > 0 ? dngSourceH : swapped ? decoded.width : decoded.height;
@@ -1293,16 +1304,165 @@ export async function decodeImageFile(file: File): Promise<DecodedPhotoResult> {
   }
 }
 
+function resolveEffectiveOrientation(
+  decoded: { width: number; height: number; orientationHandled: boolean },
+  blobOrientation: number,
+  outerOrientation: number,
+): number {
+  const safeBlob = blobOrientation >= 1 && blobOrientation <= 8 ? blobOrientation : 1;
+  const safeOuter = outerOrientation >= 1 && outerOrientation <= 8 ? outerOrientation : 1;
+  if (!decoded.orientationHandled) {
+    return safeBlob > 1 ? safeBlob : safeOuter;
+  }
+  // createImageBitmap applies EXIF tags found inside `blob` itself.
+  // If `blob` is an embedded RAW JPEG lacking its own Orientation tag, fall back to
+  // the outer RAW container's tag unless pixels are already portrait-oriented.
+  if (safeBlob <= 1 && safeOuter > 1) {
+    if (safeOuter >= 5 && decoded.height > decoded.width) {
+      return 1;
+    }
+    return safeOuter;
+  }
+  return 1;
+}
+
+function sampleLumaPercentiles(canvas: HTMLCanvasElement, fracs: number[]): number[] {
+  const size = 64;
+  const tmp = document.createElement('canvas');
+  tmp.width = size;
+  tmp.height = size;
+  const ctx = tmp.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return fracs.map((f) => Math.round(f * 255));
+  ctx.drawImage(canvas, 0, 0, size, size);
+  const data = ctx.getImageData(0, 0, size, size).data;
+  tmp.width = 0;
+  tmp.height = 0;
+
+  const hist = new Uint32Array(256);
+  const total = size * size;
+  for (let i = 0; i < data.length; i += 4) {
+    const l = Math.min(255, Math.max(0, Math.round(0.2126 * data[i] + 0.7152 * data[i + 1] + 0.0722 * data[i + 2])));
+    hist[l]++;
+  }
+
+  return fracs.map((f) => {
+    const target = Math.max(0, Math.min(total - 1, Math.round(f * (total - 1))));
+    let acc = 0;
+    for (let v = 0; v < 256; v++) {
+      acc += hist[v];
+      if (acc > target) return v;
+    }
+    return 255;
+  });
+}
+
+/**
+ * Matches a flat/linear-ish LibRaw canvas's luminance tone curve to an embedded camera
+ * preview canvas so opt-in full-sensor exports keep the brightness and contrast the user
+ * edited against. Runs in-place using a smooth monotonic 256-entry LUT.
+ */
+export function matchCanvasToneToReference(
+  target: HTMLCanvasElement,
+  reference: HTMLCanvasElement,
+): void {
+  const fracs = [0.05, 0.25, 0.5, 0.75, 0.95];
+  const srcPts = sampleLumaPercentiles(target, fracs);
+  const refPts = sampleLumaPercentiles(reference, fracs);
+
+  // Skip when brightness and contrast already align closely.
+  let maxDiff = 0;
+  for (let i = 0; i < fracs.length; i++) {
+    maxDiff = Math.max(maxDiff, Math.abs(refPts[i] - srcPts[i]));
+  }
+  if (maxDiff < 5) return;
+
+  // Guard against degenerate/flat images.
+  if (srcPts[4] - srcPts[0] < 12 || refPts[4] - refPts[0] < 12) return;
+
+  const xs = [0, ...srcPts, 255];
+  const ys = [0, ...refPts, 255];
+  // Enforce strictly increasing knot positions so slope cannot divide by zero or invert.
+  for (let i = 1; i < xs.length; i++) {
+    if (xs[i] <= xs[i - 1]) xs[i] = Math.min(255, xs[i - 1] + 1);
+    if (ys[i] < ys[i - 1]) ys[i] = ys[i - 1];
+  }
+  xs[xs.length - 1] = 255;
+  ys[ys.length - 1] = 255;
+
+  const lut = new Uint8Array(256);
+  for (let v = 0; v < 256; v++) {
+    let seg = 0;
+    while (seg < xs.length - 2 && v > xs[seg + 1]) seg++;
+    const x0 = xs[seg];
+    const x1 = xs[seg + 1];
+    const y0 = ys[seg];
+    const y1 = ys[seg + 1];
+    const t = x1 > x0 ? Math.max(0, Math.min(1, (v - x0) / (x1 - x0))) : 0;
+    const rawOut = y0 + (y1 - y0) * t;
+    // Gently blend toward identity near shadows/highlights to avoid banding or harsh clipping.
+    const clamped = Math.max(0, Math.min(255, Math.round(rawOut)));
+    lut[v] = clamped;
+  }
+
+  // Light 3-tap smoothing pass to eliminate knot knees.
+  const smooth = new Uint8Array(256);
+  smooth[0] = 0;
+  smooth[255] = 255;
+  for (let v = 1; v < 255; v++) {
+    smooth[v] = Math.round(lut[v - 1] * 0.25 + lut[v] * 0.5 + lut[v + 1] * 0.25);
+  }
+
+  const ctx = target.getContext('2d', { willReadFrequently: true });
+  if (!ctx) return;
+  const img = ctx.getImageData(0, 0, target.width, target.height);
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) {
+    const r = d[i];
+    const g = d[i + 1];
+    const b = d[i + 2];
+    const lum = Math.min(255, Math.max(0, Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b)));
+    const targetLum = smooth[lum];
+    if (lum > 1) {
+      // Blend luminance-preserving scaling (natural hues) with per-channel curve (clean highlight roll-off)
+      const scale = Math.min(3.0, targetLum / lum);
+      const lr = Math.min(255, r * scale);
+      const lg = Math.min(255, g * scale);
+      const lb = Math.min(255, b * scale);
+      d[i] = Math.round(lr * 0.55 + smooth[r] * 0.45);
+      d[i + 1] = Math.round(lg * 0.55 + smooth[g] * 0.45);
+      d[i + 2] = Math.round(lb * 0.55 + smooth[b] * 0.45);
+    } else {
+      d[i] = smooth[r];
+      d[i + 1] = smooth[g];
+      d[i + 2] = smooth[b];
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+}
+
 export async function loadFullResolutionCanvas(
   file: File,
   exportBlob?: Blob,
 ): Promise<HTMLCanvasElement> {
   const blob = exportBlob ?? file;
   const headBuf = await blob.slice(0, 131072).arrayBuffer();
-  const orientation = readExifOrientation(headBuf);
+  const blobOrientation = readExifOrientation(headBuf);
+  let outerOrientation = 1;
+  if (blobOrientation <= 1 && exportBlob && exportBlob !== file) {
+    try {
+      const outerBuf = await file.slice(0, 131072).arrayBuffer();
+      outerOrientation = readExifOrientation(outerBuf);
+    } catch {
+      outerOrientation = 1;
+    }
+  }
   const decoded = await decodeBlobToSource(blob);
   try {
-    const effectiveOrientation = decoded.orientationHandled ? 1 : orientation;
+    const effectiveOrientation = resolveEffectiveOrientation(
+      decoded,
+      blobOrientation,
+      outerOrientation,
+    );
     return drawOriented(
       decoded.source,
       decoded.width,

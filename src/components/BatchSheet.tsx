@@ -783,11 +783,56 @@ export const BatchSheet: React.FC<BatchSheetProps> = ({
                     </button>
                   ))}
                 </div>
-                {exportHasEmbeddedRaw && (exportOptions.resize === '2048' || exportOptions.resize === '1080') && (
-                  <p className="text-[11px] text-[#a1a1aa]">
-                    Fast RAW half-demosaic enabled automatically for {exportTargetIds.length}{' '}
-                    selected {exportTargetIds.length === 1 ? 'frame' : 'frames'}.
-                  </p>
+                {exportHasEmbeddedRaw && (
+                  <div className="pt-2 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-medium text-[#a1a1aa]">RAW export</span>
+                      <span className="text-[11px] text-[#8a8a93]">
+                        {exportOptions.decodeFullRawOnExport ? 'Slow · LibRaw sensor' : 'Fast · exact match'}
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#0b0b0c] border border-white/[0.06]">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeExportOptions({ ...exportOptions, decodeFullRawOnExport: false })
+                        }
+                        className={`min-h-[42px] px-2 rounded-lg text-left transition-colors ${
+                          !exportOptions.decodeFullRawOnExport
+                            ? 'bg-[#1c1c1f] text-white'
+                            : 'text-[#8a8a93]'
+                        }`}
+                      >
+                        <div className="text-xs font-medium leading-tight">Match preview</div>
+                        <div className="text-[10px] text-[#8a8a93] leading-tight mt-0.5">
+                          Instant · same look
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onChangeExportOptions({ ...exportOptions, decodeFullRawOnExport: true })
+                        }
+                        className={`min-h-[42px] px-2 rounded-lg text-left transition-colors ${
+                          exportOptions.decodeFullRawOnExport
+                            ? 'bg-[#1c1c1f] text-white'
+                            : 'text-[#8a8a93]'
+                        }`}
+                      >
+                        <div className="text-xs font-medium leading-tight">Full sensor</div>
+                        <div className="text-[10px] text-[#8a8a93] leading-tight mt-0.5">
+                          Higher res · very slow
+                        </div>
+                      </button>
+                    </div>
+                    {exportOptions.decodeFullRawOnExport &&
+                      (exportOptions.resize === '2048' || exportOptions.resize === '1080') && (
+                        <p className="text-[11px] text-[#a1a1aa]">
+                          Fast half-demosaic enabled automatically for {exportTargetIds.length}{' '}
+                          selected {exportTargetIds.length === 1 ? 'frame' : 'frames'}.
+                        </p>
+                      )}
+                  </div>
                 )}
               </div>
             </div>

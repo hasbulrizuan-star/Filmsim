@@ -506,6 +506,8 @@ export interface ExportOptions {
   format: 'image/jpeg' | 'image/png';
   quality: number; // 60..100
   resize: ExportResizeOption;
+  /** When true, re-decode compressed RAWs (.ARW/.CR2/.NEF/etc.) via LibRaw on export (slow, higher res). */
+  decodeFullRawOnExport?: boolean;
 }
 
 export type PhotoStatus =

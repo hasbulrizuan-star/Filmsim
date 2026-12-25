@@ -1410,6 +1410,7 @@ export const OpticsPanel: React.FC<OpticsPanelProps> = ({
 interface ExportPanelProps {
   photoCount: number;
   selectedCount?: number;
+  hasEmbeddedRaw?: boolean;
   exportOptions: ExportOptions;
   hasCopiedRecipe: boolean;
   onChangeOptions: (next: ExportOptions) => void;
@@ -1433,6 +1434,7 @@ const RESIZE_OPTIONS: Array<{ id: ExportResizeOption; label: string }> = [
 export const ExportPanel: React.FC<ExportPanelProps> = ({
   photoCount,
   selectedCount = 0,
+  hasEmbeddedRaw = false,
   exportOptions,
   hasCopiedRecipe,
   onChangeOptions,
@@ -1500,6 +1502,41 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
         ))}
       </div>
     </div>
+
+    {hasEmbeddedRaw && (
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-xs font-medium text-[#a1a1aa]">RAW export</span>
+          <span className="text-[11px] text-[#8a8a93]">
+            {exportOptions.decodeFullRawOnExport ? 'Slow · LibRaw' : 'Fast · exact match'}
+          </span>
+        </div>
+        <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-[#0b0b0c] border border-white/[0.08]">
+          <button
+            type="button"
+            onClick={() =>
+              onChangeOptions({ ...exportOptions, decodeFullRawOnExport: false })
+            }
+            className={`px-2 py-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+              !exportOptions.decodeFullRawOnExport ? 'bg-[#1c1c1f] text-white' : 'text-[#8a8a93]'
+            }`}
+          >
+            Match preview
+          </button>
+          <button
+            type="button"
+            onClick={() =>
+              onChangeOptions({ ...exportOptions, decodeFullRawOnExport: true })
+            }
+            className={`px-2 py-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+              exportOptions.decodeFullRawOnExport ? 'bg-[#1c1c1f] text-white' : 'text-[#8a8a93]'
+            }`}
+          >
+            Full sensor
+          </button>
+        </div>
+      </div>
+    )}
 
     <div className="grid grid-cols-3 gap-1.5">
       <button
