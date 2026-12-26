@@ -81,6 +81,7 @@ jobs:
               '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
               '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />',
               '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
+              '<uses-permission android:name="android.permission.WAKE_LOCK" />',
               '<uses-feature android:name="android.hardware.camera" android:required="false" />',
               '<uses-feature android:name="android.hardware.camera.flash" android:required="false" />',
               '<uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />',
@@ -468,6 +469,10 @@ jobs:
                   private final ArrayDeque<CaptureJob> pendingJobs = new ArrayDeque<>();
 
                   private void updateProcessingNotification(final String labelOverride) {
+                      updateProcessingNotification(labelOverride, -1);
+                  }
+
+                  private void updateProcessingNotification(final String labelOverride, final int progressPct) {
                       final int total = Math.max(0, activeNativeProcJobs.get()) + Math.max(0, activeJsProcJobs.get());
                       try {
                           if (total <= 0) {
@@ -485,6 +490,8 @@ jobs:
                           intent.setAction(ProcessingService.ACTION_UPDATE);
                           intent.putExtra(ProcessingService.EXTRA_COUNT, total);
                           intent.putExtra(ProcessingService.EXTRA_LABEL, label);
+                          intent.putExtra(ProcessingService.EXTRA_PROGRESS, progressPct);
+                          intent.putExtra(ProcessingService.EXTRA_MAX, 100);
                           if (!processingServiceRunning) {
                               processingServiceRunning = true;
                               ContextCompat.startForegroundService(this, intent);
@@ -5701,7 +5708,14 @@ jobs:
                       @JavascriptInterface
                       public void setBackgroundProcessing(int activeCount, String label) {
                           activeJsProcJobs.set(Math.max(0, activeCount));
-                          updateProcessingNotification(label);
+                          updateProcessingNotification(label, -1);
+                      }
+
+                      @JavascriptInterface
+                      public void setBackgroundProcessingProgress(int activeCount, String label, int progressPct) {
+                          activeJsProcJobs.set(Math.max(0, activeCount));
+                          int pct = Math.max(-1, Math.min(100, progressPct));
+                          updateProcessingNotification(label, pct);
                       }
 
                       @JavascriptInterface
@@ -5966,6 +5980,7 @@ jobs:
               import android.content.pm.ServiceInfo;
               import android.os.Build;
               import android.os.IBinder;
+              import android.os.PowerManager;
 
               public class ProcessingService extends Service {
                   public static final String CHANNEL_ID = "filmsim_processing";
@@ -5974,14 +5989,41 @@ jobs:
                   public static final String ACTION_STOP = "com.filmsimpocket.app.ACTION_PROC_STOP";
                   public static final String EXTRA_COUNT = "count";
                   public static final String EXTRA_LABEL = "label";
+                  public static final String EXTRA_PROGRESS = "progress";
+                  public static final String EXTRA_MAX = "max";
+                  private static final long WAKE_LOCK_TIMEOUT_MS = 30L * 60L * 1000L;
 
                   private NotificationManager nm;
+                  private PowerManager.WakeLock wakeLock;
 
                   @Override
                   public void onCreate() {
                       super.onCreate();
                       nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
                       ensureChannel();
+                  }
+
+                  private void acquireWakeLock() {
+                      try {
+                          if (wakeLock == null) {
+                              PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                              if (pm != null) {
+                                  wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FilmSimPocket:Processing");
+                                  wakeLock.setReferenceCounted(false);
+                              }
+                          }
+                          if (wakeLock != null && !wakeLock.isHeld()) {
+                              wakeLock.acquire(WAKE_LOCK_TIMEOUT_MS);
+                          }
+                      } catch (Exception ignored) {}
+                  }
+
+                  private void releaseWakeLock() {
+                      try {
+                          if (wakeLock != null && wakeLock.isHeld()) {
+                              wakeLock.release();
+                          }
+                      } catch (Exception ignored) {}
                   }
 
                   private void ensureChannel() {
@@ -5991,7 +6033,7 @@ jobs:
                               "Photo Processing",
                               NotificationManager.IMPORTANCE_LOW
                           );
-                          ch.setDescription("Keeps FilmSim Pocket alive while developing photos in the background.");
+                          ch.setDescription("Keeps FilmSim Pocket alive while developing and exporting photos in the background.");
                           ch.setShowBadge(false);
                           ch.enableVibration(false);
                           ch.setSound(null, null);
@@ -5999,7 +6041,7 @@ jobs:
                       }
                   }
 
-                  private Notification buildNotification(int count, String label) {
+                  private Notification buildNotification(int count, String label, int progress, int max) {
                       Intent openApp = new Intent(this, MainActivity.class);
                       openApp.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
                       int pFlags = Build.VERSION.SDK_INT >= 23
@@ -6017,12 +6059,13 @@ jobs:
                       Notification.Builder b = Build.VERSION.SDK_INT >= 26
                           ? new Notification.Builder(this, CHANNEL_ID)
                           : new Notification.Builder(this);
+                      boolean determinate = progress >= 0 && max > 0;
                       b.setContentTitle(title)
                           .setContentText(text)
                           .setSmallIcon(android.R.drawable.ic_menu_camera)
                           .setOngoing(true)
                           .setOnlyAlertOnce(true)
-                          .setProgress(0, 0, true)
+                          .setProgress(determinate ? max : 0, determinate ? Math.min(max, progress) : 0, !determinate)
                           .setContentIntent(pi);
                       if (Build.VERSION.SDK_INT >= 31) {
                           b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
@@ -6034,6 +6077,7 @@ jobs:
                   public int onStartCommand(Intent intent, int flags, int startId) {
                       String action = intent != null ? intent.getAction() : ACTION_UPDATE;
                       if (ACTION_STOP.equals(action)) {
+                          releaseWakeLock();
                           try {
                               if (Build.VERSION.SDK_INT >= 24) {
                                   stopForeground(STOP_FOREGROUND_REMOVE);
@@ -6044,9 +6088,12 @@ jobs:
                           stopSelf();
                           return START_NOT_STICKY;
                       }
+                      acquireWakeLock();
                       int count = intent != null ? Math.max(1, intent.getIntExtra(EXTRA_COUNT, 1)) : 1;
                       String label = intent != null ? intent.getStringExtra(EXTRA_LABEL) : "";
-                      Notification notif = buildNotification(count, label);
+                      int progress = intent != null ? intent.getIntExtra(EXTRA_PROGRESS, -1) : -1;
+                      int max = intent != null ? Math.max(1, intent.getIntExtra(EXTRA_MAX, 100)) : 100;
+                      Notification notif = buildNotification(count, label, progress, max);
                       try {
                           if (Build.VERSION.SDK_INT >= 29) {
                               startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
@@ -6059,6 +6106,12 @@ jobs:
                           }
                       }
                       return START_NOT_STICKY;
+                  }
+
+                  @Override
+                  public void onDestroy() {
+                      releaseWakeLock();
+                      super.onDestroy();
                   }
 
                   @Override

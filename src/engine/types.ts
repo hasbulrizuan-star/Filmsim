@@ -501,13 +501,16 @@ export interface UserPreset {
 }
 
 export type ExportResizeOption = 'original' | '4096' | '2048' | '1080';
+export type ExportThreadsOption = 'auto' | 1 | 2 | 4;
 
 export interface ExportOptions {
   format: 'image/jpeg' | 'image/png';
   quality: number; // 60..100
   resize: ExportResizeOption;
-  /** When true, re-decode compressed RAWs (.ARW/.CR2/.NEF/etc.) via LibRaw on export (slow, higher res). */
-  decodeFullRawOnExport?: boolean;
+  /** 'full' (default) decodes full-resolution RAW sensor data; 'preview' exports embedded JPEG preview. */
+  rawMode?: 'full' | 'preview';
+  /** Number of parallel RAW decode Web Workers ('auto' adapts to device cores & memory). */
+  threads?: ExportThreadsOption;
 }
 
 export type PhotoStatus =
@@ -555,6 +558,8 @@ export interface ExportProgress {
   stage: 'rendering' | 'zipping' | 'saving' | 'done';
   percent?: number;
   etaSeconds?: number;
+  threads?: number;
+  minimized?: boolean;
   cancelled: boolean;
 }
 

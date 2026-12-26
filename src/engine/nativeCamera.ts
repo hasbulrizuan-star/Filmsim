@@ -187,6 +187,7 @@ export interface AndroidCameraBridge {
   getCaptureSize?: (requestId: string) => number;
   deleteCaptureFile?: (requestId: string) => void;
   setBackgroundProcessing?: (activeCount: number, label: string) => void;
+  setBackgroundProcessingProgress?: (activeCount: number, label: string, progressPct: number) => void;
 }
 
 declare global {
@@ -446,9 +447,23 @@ export function setNativeHardwareShutterEnabled(enabled: boolean): void {
   }
 }
 
-export function setNativeBackgroundProcessing(activeCount: number, label = ''): void {
+export function setNativeBackgroundProcessing(
+  activeCount: number,
+  label = '',
+  progressPct?: number,
+): void {
   try {
-    window.AndroidFilmSim?.setBackgroundProcessing?.(Math.max(0, Math.floor(activeCount)), label);
+    const count = Math.max(0, Math.floor(activeCount));
+    const bridge = window.AndroidFilmSim;
+    if (
+      typeof progressPct === 'number' &&
+      Number.isFinite(progressPct) &&
+      typeof bridge?.setBackgroundProcessingProgress === 'function'
+    ) {
+      bridge.setBackgroundProcessingProgress(count, label, Math.max(-1, Math.min(100, Math.round(progressPct))));
+      return;
+    }
+    bridge?.setBackgroundProcessing?.(count, label);
   } catch {
     // Ignore on older bridges / web browsers
   }

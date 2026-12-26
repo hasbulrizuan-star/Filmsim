@@ -87,7 +87,8 @@ export const DEFAULT_APP_SETTINGS: PersistedAppSettings = {
     format: 'image/jpeg',
     quality: 94,
     resize: 'original',
-    decodeFullRawOnExport: false,
+    rawMode: 'full',
+    threads: 'auto',
   },
   showHistogram: false,
   showClipping: false,
@@ -225,13 +226,18 @@ export function loadAppSettings(): PersistedAppSettings {
         ? ex.resize
         : 'original';
 
+    const rawMode = ex?.rawMode === 'preview' ? 'preview' : 'full';
+    const threads =
+      ex?.threads === 1 || ex?.threads === 2 || ex?.threads === 4 ? ex.threads : 'auto';
+
     return {
       cameraProfileId,
       exportOptions: {
         format,
         quality,
         resize,
-        decodeFullRawOnExport: Boolean(ex?.decodeFullRawOnExport),
+        rawMode,
+        threads,
       },
       showHistogram: Boolean(p.showHistogram),
       showClipping: Boolean(p.showClipping),

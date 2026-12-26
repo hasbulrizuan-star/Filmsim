@@ -773,7 +773,7 @@ type LibRawModule = { default?: new () => LibRawInstance };
 
 const libRawModuleCache = new Map<string, Promise<LibRawModule | null>>();
 
-function getLibRawCandidateUrls(): string[] {
+export function getLibRawCandidateUrls(): string[] {
   const urls: string[] = [];
   const baseUri =
     typeof document !== 'undefined' && document.baseURI

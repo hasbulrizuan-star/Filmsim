@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { ASPECT_RATIO_OPTIONS, computeCenteredAspectCrop } from '../engine/cropGeometry';
 import { FILM_PROFILES } from '../engine/profiles';
+import { resolveExportConcurrency } from '../engine/rawWorkerPool';
 import {
   Adjustments,
   AspectPreset,
@@ -30,6 +31,7 @@ import {
   DEFAULT_CROP,
   ExportOptions,
   ExportResizeOption,
+  ExportThreadsOption,
   FilmProfileId,
   GradingPreset,
   hasAnyGradingEdit,
@@ -1503,40 +1505,69 @@ export const ExportPanel: React.FC<ExportPanelProps> = ({
       </div>
     </div>
 
-    {hasEmbeddedRaw && (
-      <div className="space-y-1.5">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-xs font-medium text-[#a1a1aa]">RAW export</span>
-          <span className="text-[11px] text-[#8a8a93]">
-            {exportOptions.decodeFullRawOnExport ? 'Slow · LibRaw' : 'Fast · exact match'}
-          </span>
+    {hasEmbeddedRaw && (() => {
+      const isFullRaw = exportOptions.rawMode !== 'preview';
+      const autoThreads = resolveExportConcurrency('auto', exportOptions.resize);
+      const activeThreads = exportOptions.threads ?? 'auto';
+      const threadOpts: Array<{ id: ExportThreadsOption; label: string }> = [
+        { id: 'auto', label: `Auto (${autoThreads})` },
+        { id: 1, label: '1' },
+        { id: 2, label: '2' },
+        { id: 4, label: '4' },
+      ];
+      return (
+        <div className="space-y-2.5">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-[#a1a1aa]">RAW source</span>
+              <span className="text-[11px] text-[#8a8a93]">
+                {isFullRaw ? 'Full resolution' : 'Fast preview'}
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-[#0b0b0c] border border-white/[0.08]">
+              <button
+                type="button"
+                onClick={() => onChangeOptions({ ...exportOptions, rawMode: 'full' })}
+                className={`px-2 py-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  isFullRaw ? 'bg-[#1c1c1f] text-white' : 'text-[#8a8a93]'
+                }`}
+              >
+                Full sensor
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangeOptions({ ...exportOptions, rawMode: 'preview' })}
+                className={`px-2 py-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                  !isFullRaw ? 'bg-[#1c1c1f] text-white' : 'text-[#8a8a93]'
+                }`}
+              >
+                Match preview
+              </button>
+            </div>
+          </div>
+
+          {isFullRaw && (
+            <div className="space-y-1.5">
+              <span className="text-xs font-medium text-[#a1a1aa]">CPU threads</span>
+              <div className="grid grid-cols-4 gap-1 p-0.5 rounded-lg bg-[#0b0b0c] border border-white/[0.08]">
+                {threadOpts.map((opt) => (
+                  <button
+                    key={String(opt.id)}
+                    type="button"
+                    onClick={() => onChangeOptions({ ...exportOptions, threads: opt.id })}
+                    className={`px-1.5 py-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
+                      activeThreads === opt.id ? 'bg-[#1c1c1f] text-white' : 'text-[#8a8a93]'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
-        <div className="grid grid-cols-2 gap-1 p-0.5 rounded-lg bg-[#0b0b0c] border border-white/[0.08]">
-          <button
-            type="button"
-            onClick={() =>
-              onChangeOptions({ ...exportOptions, decodeFullRawOnExport: false })
-            }
-            className={`px-2 py-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
-              !exportOptions.decodeFullRawOnExport ? 'bg-[#1c1c1f] text-white' : 'text-[#8a8a93]'
-            }`}
-          >
-            Match preview
-          </button>
-          <button
-            type="button"
-            onClick={() =>
-              onChangeOptions({ ...exportOptions, decodeFullRawOnExport: true })
-            }
-            className={`px-2 py-1.5 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap ${
-              exportOptions.decodeFullRawOnExport ? 'bg-[#1c1c1f] text-white' : 'text-[#8a8a93]'
-            }`}
-          >
-            Full sensor
-          </button>
-        </div>
-      </div>
-    )}
+      );
+    })()}
 
     <div className="grid grid-cols-3 gap-1.5">
       <button

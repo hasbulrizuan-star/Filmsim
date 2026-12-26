@@ -17,9 +17,11 @@ import {
   isPhotoEdited,
 } from '../engine/batchSync';
 import { FILM_PROFILES, PROFILE_MAP } from '../engine/profiles';
+import { resolveExportConcurrency } from '../engine/rawWorkerPool';
 import {
   ExportOptions,
   ExportResizeOption,
+  ExportThreadsOption,
   FilmProfileId,
   PhotoItem,
   Recipe,
@@ -783,57 +785,88 @@ export const BatchSheet: React.FC<BatchSheetProps> = ({
                     </button>
                   ))}
                 </div>
-                {exportHasEmbeddedRaw && (
-                  <div className="pt-2 space-y-2">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-medium text-[#a1a1aa]">RAW export</span>
-                      <span className="text-[11px] text-[#8a8a93]">
-                        {exportOptions.decodeFullRawOnExport ? 'Slow · LibRaw sensor' : 'Fast · exact match'}
-                      </span>
-                    </div>
-                    <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#0b0b0c] border border-white/[0.06]">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onChangeExportOptions({ ...exportOptions, decodeFullRawOnExport: false })
-                        }
-                        className={`min-h-[42px] px-2 rounded-lg text-left transition-colors ${
-                          !exportOptions.decodeFullRawOnExport
-                            ? 'bg-[#1c1c1f] text-white'
-                            : 'text-[#8a8a93]'
-                        }`}
-                      >
-                        <div className="text-xs font-medium leading-tight">Match preview</div>
-                        <div className="text-[10px] text-[#8a8a93] leading-tight mt-0.5">
-                          Instant · same look
+                {exportHasEmbeddedRaw && (() => {
+                  const isFullRaw = exportOptions.rawMode !== 'preview';
+                  const autoThreads = resolveExportConcurrency('auto', exportOptions.resize);
+                  const activeThreads = exportOptions.threads ?? 'auto';
+                  const threadOpts: Array<{ id: ExportThreadsOption; label: string }> = [
+                    { id: 'auto', label: `Auto (${autoThreads})` },
+                    { id: 1, label: '1' },
+                    { id: 2, label: '2' },
+                    { id: 4, label: '4' },
+                  ];
+                  return (
+                    <div className="pt-2 space-y-3">
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-[#a1a1aa]">RAW source</span>
+                          <span className="text-[11px] text-[#8a8a93]">
+                            {isFullRaw ? 'Full resolution' : 'Fast preview'}
+                          </span>
                         </div>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onChangeExportOptions({ ...exportOptions, decodeFullRawOnExport: true })
-                        }
-                        className={`min-h-[42px] px-2 rounded-lg text-left transition-colors ${
-                          exportOptions.decodeFullRawOnExport
-                            ? 'bg-[#1c1c1f] text-white'
-                            : 'text-[#8a8a93]'
-                        }`}
-                      >
-                        <div className="text-xs font-medium leading-tight">Full sensor</div>
-                        <div className="text-[10px] text-[#8a8a93] leading-tight mt-0.5">
-                          Higher res · very slow
+                        <div className="grid grid-cols-2 gap-1 p-1 rounded-xl bg-[#0b0b0c] border border-white/[0.06]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onChangeExportOptions({ ...exportOptions, rawMode: 'full' })
+                            }
+                            className={`min-h-[42px] px-2 rounded-lg text-left transition-colors ${
+                              isFullRaw ? 'bg-[#1c1c1f] text-white' : 'text-[#8a8a93]'
+                            }`}
+                          >
+                            <div className="text-xs font-medium leading-tight">Full sensor</div>
+                            <div className="text-[10px] text-[#8a8a93] leading-tight mt-0.5">
+                              Full res · tone matched
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onChangeExportOptions({ ...exportOptions, rawMode: 'preview' })
+                            }
+                            className={`min-h-[42px] px-2 rounded-lg text-left transition-colors ${
+                              !isFullRaw ? 'bg-[#1c1c1f] text-white' : 'text-[#8a8a93]'
+                            }`}
+                          >
+                            <div className="text-xs font-medium leading-tight">Match preview</div>
+                            <div className="text-[10px] text-[#8a8a93] leading-tight mt-0.5">
+                              Instant · smaller JPEG
+                            </div>
+                          </button>
                         </div>
-                      </button>
-                    </div>
-                    {exportOptions.decodeFullRawOnExport &&
-                      (exportOptions.resize === '2048' || exportOptions.resize === '1080') && (
-                        <p className="text-[11px] text-[#a1a1aa]">
-                          Fast half-demosaic enabled automatically for {exportTargetIds.length}{' '}
-                          selected {exportTargetIds.length === 1 ? 'frame' : 'frames'}.
-                        </p>
+                      </div>
+
+                      {isFullRaw && (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-medium text-[#a1a1aa]">CPU threads</span>
+                            <span className="text-[11px] text-[#8a8a93]">
+                              Runs in background too
+                            </span>
+                          </div>
+                          <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-[#0b0b0c] border border-white/[0.06]">
+                            {threadOpts.map((opt) => (
+                              <button
+                                key={String(opt.id)}
+                                type="button"
+                                onClick={() =>
+                                  onChangeExportOptions({ ...exportOptions, threads: opt.id })
+                                }
+                                className={`min-h-[38px] rounded-lg text-xs font-medium whitespace-nowrap transition-colors ${
+                                  activeThreads === opt.id
+                                    ? 'bg-[#1c1c1f] text-white'
+                                    : 'text-[#8a8a93]'
+                                }`}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
                       )}
-                  </div>
-                )}
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           )}

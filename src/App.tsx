@@ -121,6 +121,12 @@ import {
   upgradeRawToFullRes,
 } from './engine/rawAndExif';
 import {
+  LibRawWorkerPool,
+  resolveExportConcurrency,
+  rgbaToCanvas,
+  sampleCanvasLumaPercentiles,
+} from './engine/rawWorkerPool';
+import {
   BatchExportRenderer,
   createBatchExportRenderer,
   FilmSimEngine,
@@ -460,21 +466,7 @@ export function App() {
   const [showHistogram, setShowHistogram] = useState(initialAppSettings.showHistogram);
   const [showClipping, setShowClipping] = useState(initialAppSettings.showClipping);
 
-  // Keep Android foreground processing notification in sync with active background jobs
-  const totalBgPending = bgQueuePending + finalJobStatus.pending + nativeCapturePending;
-  useEffect(() => {
-    if (totalBgPending <= 0) {
-      setNativeBackgroundProcessing(0, '');
-      return;
-    }
-    const label =
-      finalJobStatus.pending > 0
-        ? `Developing & saving ${totalBgPending} photo${totalBgPending > 1 ? 's' : ''}…`
-        : nativeCapturePending > 0
-          ? `Processing ${totalBgPending} capture${totalBgPending > 1 ? 's' : ''}…`
-          : `Adding ${totalBgPending} photo${totalBgPending > 1 ? 's' : ''} to queue…`;
-    setNativeBackgroundProcessing(totalBgPending, label);
-  }, [totalBgPending, finalJobStatus.pending, nativeCapturePending]);
+  // Background notification sync moved below exportProgress so batch export keeps Android alive.
 
   useEffect(() => {
     saveAppSettings({
@@ -591,7 +583,53 @@ export function App() {
   const engineRef = useRef<FilmSimEngine | null>(null);
   const rafRef = useRef<number | null>(null);
   const cancelBatchRef = useRef(false);
+  const activeWorkerPoolRef = useRef<LibRawWorkerPool | null>(null);
   const compareDownAtRef = useRef<number>(0);
+
+  // Keep Android foreground ProcessingService (+ WakeLock + live progress bar) active for
+  // captures, queues, AND full-resolution background batch exports.
+  const exportRemaining = exportProgress.active
+    ? Math.max(1, exportProgress.total - exportProgress.current + 1)
+    : 0;
+  const totalBgPending =
+    bgQueuePending + finalJobStatus.pending + nativeCapturePending + exportRemaining;
+  useEffect(() => {
+    if (totalBgPending <= 0) {
+      setNativeBackgroundProcessing(0, '', -1);
+      return;
+    }
+    if (exportProgress.active) {
+      const pct =
+        typeof exportProgress.percent === 'number' && Number.isFinite(exportProgress.percent)
+          ? Math.max(0, Math.min(100, Math.round(exportProgress.percent)))
+          : -1;
+      const coreText =
+        typeof exportProgress.threads === 'number' && exportProgress.threads > 1
+          ? ` · ${exportProgress.threads} cores`
+          : '';
+      const label = `Exporting ${exportProgress.current}/${exportProgress.total}${
+        pct >= 0 ? ` · ${pct}%` : ''
+      }${coreText}`;
+      setNativeBackgroundProcessing(totalBgPending, label, pct);
+      return;
+    }
+    const label =
+      finalJobStatus.pending > 0
+        ? `Developing & saving ${totalBgPending} photo${totalBgPending > 1 ? 's' : ''}…`
+        : nativeCapturePending > 0
+          ? `Processing ${totalBgPending} capture${totalBgPending > 1 ? 's' : ''}…`
+          : `Adding ${totalBgPending} photo${totalBgPending > 1 ? 's' : ''} to queue…`;
+    setNativeBackgroundProcessing(totalBgPending, label, -1);
+  }, [
+    totalBgPending,
+    exportProgress.active,
+    exportProgress.current,
+    exportProgress.total,
+    exportProgress.percent,
+    exportProgress.threads,
+    finalJobStatus.pending,
+    nativeCapturePending,
+  ]);
   const croppedPreviewRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null);
   const croppedLinearRef = useRef<{ key: string; buffer: LinearHdrBuffer } | null>(null);
   const photosRef = useRef<PhotoItem[]>(photos);
@@ -2635,6 +2673,8 @@ export function App() {
     item: PhotoItem,
     onStage?: (stageLabel: string) => void,
     sharedRenderer?: BatchExportRenderer,
+    preDecodedCanvas?: HTMLCanvasElement | null,
+    rawDecodeHandled = false,
   ): Promise<Blob> => {
     const lut = item.recipe.lutId ? luts.find((l) => l.id === item.recipe.lutId) ?? null : null;
     const maxEdge =
@@ -2642,25 +2682,42 @@ export function App() {
     const crop = item.recipe.crop ?? DEFAULT_CROP;
     const exportMasks = (item.recipe.masks ?? []).filter((m) => m.enabled).slice(0, 8);
 
-    let directRawCanvas: HTMLCanvasElement | null = null;
+    let directRawCanvas: HTMLCanvasElement | null = preDecodedCanvas ?? null;
     const effectiveExportBlob = item.exportBlob;
     const effectiveAutoBase = item.autoBase;
 
-    // Default (WYSIWYG + instant): export directly from the exact embedded camera JPEG preview
-    // that was shown while editing. Only run slow single-threaded LibRaw decoding on export when
-    // the user explicitly turns on "Full sensor" export.
-    if (exportOptions.decodeFullRawOnExport && item.isRaw && item.rawSource === 'embedded') {
-      onStage?.('Decoding RAW…');
-      await new Promise<void>((r) => requestAnimationFrame(() => r()));
+    const useFullRaw = exportOptions.rawMode !== 'preview';
+    if (!rawDecodeHandled && useFullRaw && item.isRaw && item.rawSource === 'embedded') {
+      onStage?.('Decoding full RAW…');
+      // Use setTimeout(0) instead of requestAnimationFrame so backgrounded WebViews never stall.
+      await new Promise<void>((r) => setTimeout(r, 0));
+      const singlePool = new LibRawWorkerPool(1);
       try {
-        directRawCanvas = await decodeRawCanvasForExport(item.file, maxEdge);
+        const refPts = sampleCanvasLumaPercentiles(item.previewCanvas);
+        const decoded = await singlePool.decodeFile(item.file, {
+          targetMaxEdge: maxEdge,
+          refLumaPts: refPts,
+        });
+        if (decoded) {
+          directRawCanvas = rgbaToCanvas(decoded);
+        }
       } catch {
         directRawCanvas = null;
+      } finally {
+        singlePool.dispose();
       }
-      if (directRawCanvas) {
-        // Match luminance tone curve to the embedded preview so edits don't look dark or flat
-        matchCanvasToneToReference(directRawCanvas, item.previewCanvas);
-      } else {
+      // Fallback to in-thread decode if Web Workers are unavailable in this runtime.
+      if (!directRawCanvas) {
+        try {
+          directRawCanvas = await decodeRawCanvasForExport(item.file, maxEdge);
+          if (directRawCanvas) {
+            matchCanvasToneToReference(directRawCanvas, item.previewCanvas);
+          }
+        } catch {
+          directRawCanvas = null;
+        }
+      }
+      if (!directRawCanvas) {
         pushToast(
           `Could not decode full sensor RAW for ${item.name} — exported preview (${item.width}×${item.height}).`,
           'warning',
@@ -2862,6 +2919,29 @@ export function App() {
       if (!desktopDir) return;
     }
 
+    const useFullRaw = exportOptions.rawMode !== 'preview';
+    const maxEdge =
+      exportOptions.resize === 'original' ? undefined : Number(exportOptions.resize);
+    const embeddedRawCount = queue.filter((p) => p.isRaw && p.rawSource === 'embedded').length;
+    const concurrency =
+      useFullRaw && embeddedRawCount > 0
+        ? resolveExportConcurrency(exportOptions.threads, exportOptions.resize)
+        : 1;
+
+    // Pre-assign unique output names up front so out-of-order multi-core completion never collides.
+    const usedNames = new Set<string>();
+    const queueNames = queue.map((item) => {
+      let name = buildExportFilename(item.name, item.recipe.profileId, exportOptions.format);
+      let counter = 2;
+      while (usedNames.has(name)) {
+        const dot = name.lastIndexOf('.');
+        name = `${name.slice(0, dot)}_${counter}${name.slice(dot)}`;
+        counter++;
+      }
+      usedNames.add(name);
+      return name;
+    });
+
     cancelBatchRef.current = false;
     setExportProgress({
       active: true,
@@ -2871,42 +2951,149 @@ export function App() {
       stage: 'rendering',
       percent: 0,
       etaSeconds: undefined,
+      threads: concurrency,
+      minimized: false,
       cancelled: false,
     });
 
-    const usedNames = new Set<string>();
     const doneIds = new Set<string>();
     const errorMap = new Map<string, string>();
     let succeeded = 0;
+    let completed = 0;
     let savedFolder: string | undefined;
     const batchStartedAt = performance.now();
 
-    // Reuse a SINGLE WebGL context + compiled shaders for the entire batch export
+    // Reuse a SINGLE WebGL context + compiled shaders for GPU rendering across the entire batch,
+    // while a multi-core LibRawWorkerPool decodes compressed RAWs simultaneously on background cores.
     const sharedRenderer = createBatchExportRenderer();
+    const workerPool =
+      useFullRaw && embeddedRawCount > 0 ? new LibRawWorkerPool(concurrency) : null;
+    activeWorkerPoolRef.current = workerPool;
+
+    interface ReadyBatchItem {
+      idx: number;
+      item: PhotoItem;
+      name: string;
+      decodedCanvas: HTMLCanvasElement | null;
+      rawDecodeHandled: boolean;
+    }
+
+    const readyQueue: ReadyBatchItem[] = [];
+    const inFlight = new Map<number, Promise<ReadyBatchItem>>();
+    let nextLaunchIdx = 0;
+
+    const launchAvailableJobs = () => {
+      while (!cancelBatchRef.current && nextLaunchIdx < queue.length) {
+        const idx = nextLaunchIdx;
+        const item = queue[idx];
+        const name = queueNames[idx];
+        const needsRawWorker = Boolean(workerPool && item.isRaw && item.rawSource === 'embedded');
+
+        if (!needsRawWorker) {
+          // Bound ready queue slightly so non-RAW items don't pile up unnecessarily.
+          if (readyQueue.length >= 2) break;
+          nextLaunchIdx++;
+          readyQueue.push({
+            idx,
+            item,
+            name,
+            decodedCanvas: null,
+            rawDecodeHandled: true,
+          });
+          continue;
+        }
+
+        // Bound active RAW decode workers to `concurrency` so memory stays safe on mobile.
+        if (inFlight.size >= concurrency || readyQueue.length >= Math.max(2, concurrency)) break;
+        nextLaunchIdx++;
+
+        const refPts = sampleCanvasLumaPercentiles(item.previewCanvas);
+        const promise = workerPool!
+          .decodeFile(item.file, { targetMaxEdge: maxEdge, refLumaPts: refPts })
+          .then((decoded): ReadyBatchItem => {
+            const canvas = decoded ? rgbaToCanvas(decoded) : null;
+            return {
+              idx,
+              item,
+              name,
+              decodedCanvas: canvas,
+              rawDecodeHandled: true,
+            };
+          })
+          .catch((): ReadyBatchItem => ({
+            idx,
+            item,
+            name,
+            decodedCanvas: null,
+            rawDecodeHandled: true,
+          }));
+        inFlight.set(idx, promise);
+      }
+    };
+
     try {
-      for (let i = 0; i < queue.length; i++) {
-        if (cancelBatchRef.current) break;
-        const item = queue[i];
-        const basePct = (i / queue.length) * 100;
+      while (!cancelBatchRef.current && (completed < queue.length)) {
+        launchAvailableJobs();
+
+        let nextReady: ReadyBatchItem | undefined;
+        if (readyQueue.length > 0) {
+          nextReady = readyQueue.shift()!;
+        } else if (inFlight.size > 0) {
+          const raced = await Promise.race(inFlight.values());
+          inFlight.delete(raced.idx);
+          nextReady = raced;
+        } else {
+          break;
+        }
+
+        if (cancelBatchRef.current) {
+          if (nextReady.decodedCanvas) {
+            nextReady.decodedCanvas.width = 0;
+            nextReady.decodedCanvas.height = 0;
+          }
+          break;
+        }
+
+        // Immediately backfill freed worker slot so CPU decoding overlaps with GPU render + save.
+        launchAvailableJobs();
+
+        const { item, name, decodedCanvas, rawDecodeHandled } = nextReady;
+        const basePct = (completed / queue.length) * 100;
         const slicePct = 100 / queue.length;
         const elapsedMs = performance.now() - batchStartedAt;
         const etaSeconds =
-          i > 0 && elapsedMs > 300
-            ? Math.max(1, Math.round(((elapsedMs / i) * (queue.length - i)) / 1000))
+          completed > 0 && elapsedMs > 300
+            ? Math.max(1, Math.round(((elapsedMs / completed) * (queue.length - completed)) / 1000))
             : undefined;
 
-        setExportProgress({
+        if (useFullRaw && item.isRaw && item.rawSource === 'embedded' && !decodedCanvas && rawDecodeHandled) {
+          pushToast(
+            `Could not decode full sensor RAW for ${item.name} — exported preview (${item.width}×${item.height}).`,
+            'warning',
+          );
+        }
+
+        setExportProgress((p) => ({
+          ...p,
           active: true,
-          current: i + 1,
+          current: Math.min(queue.length, completed + 1),
           total: queue.length,
           currentName: item.name,
           stage: 'rendering',
           percent: Math.round(basePct),
           etaSeconds,
+          threads: concurrency,
           cancelled: false,
-        });
-        await new Promise<void>((r) => requestAnimationFrame(() => r()));
-        if (cancelBatchRef.current) break;
+        }));
+        // Use setTimeout(0) instead of requestAnimationFrame so backgrounded Android WebViews keep running.
+        await new Promise<void>((r) => setTimeout(r, 0));
+        if (cancelBatchRef.current) {
+          if (decodedCanvas) {
+            decodedCanvas.width = 0;
+            decodedCanvas.height = 0;
+          }
+          break;
+        }
 
         try {
           const blob = await renderSinglePhotoBlob(
@@ -2919,15 +3106,9 @@ export function App() {
               }));
             },
             sharedRenderer,
+            decodedCanvas,
+            rawDecodeHandled,
           );
-          let name = buildExportFilename(item.name, item.recipe.profileId, exportOptions.format);
-          let counter = 2;
-          while (usedNames.has(name)) {
-            const dot = name.lastIndexOf('.');
-            name = `${name.slice(0, dot)}_${counter}${name.slice(dot)}`;
-            counter++;
-          }
-          usedNames.add(name);
 
           let lastReportedSavePct = -1;
           const onSavePct = (pct: number) => {
@@ -2955,14 +3136,24 @@ export function App() {
           if (saveRes.folder) savedFolder = saveRes.folder;
           succeeded++;
           doneIds.add(item.id);
-          if (!hasAndroidNativeSave() && !desktopDir && i < queue.length - 1) {
-            await new Promise((r) => setTimeout(r, 60));
+          if (!hasAndroidNativeSave() && !desktopDir && completed + 1 < queue.length) {
+            await new Promise((r) => setTimeout(r, 40));
           }
         } catch (err) {
           errorMap.set(item.id, err instanceof Error ? err.message : 'Export error');
+        } finally {
+          completed++;
         }
       }
     } finally {
+      activeWorkerPoolRef.current = null;
+      workerPool?.dispose();
+      for (const pending of readyQueue) {
+        if (pending.decodedCanvas) {
+          pending.decodedCanvas.width = 0;
+          pending.decodedCanvas.height = 0;
+        }
+      }
       sharedRenderer.dispose();
     }
 
@@ -4050,7 +4241,16 @@ export function App() {
 
       <ActivityOverlay progress={activity} />
 
-      <ExportModal progress={exportProgress} onCancel={() => { cancelBatchRef.current = true; }} />
+      <ExportModal
+        progress={exportProgress}
+        onCancel={() => {
+          cancelBatchRef.current = true;
+          activeWorkerPoolRef.current?.dispose();
+          activeWorkerPoolRef.current = null;
+        }}
+        onMinimize={() => setExportProgress((p) => ({ ...p, minimized: true }))}
+        onRestore={() => setExportProgress((p) => ({ ...p, minimized: false }))}
+      />
 
       {appMode !== 'camera' && <ToastStack toasts={toasts} onDismiss={dismissToast} />}
     </div>
