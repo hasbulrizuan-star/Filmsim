@@ -977,6 +977,7 @@ export class FilmSimEngine {
 
   private contextLost = false;
   private failed = false;
+  private maxTexSize = 4096;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -1011,6 +1012,13 @@ export class FilmSimEngine {
       typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext;
     this.hasFloatTex = this.isWebGL2 || Boolean(gl.getExtension('OES_texture_float'));
     this.hasFloatLinear = Boolean(gl.getExtension('OES_texture_float_linear'));
+    try {
+      const mt = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 4096;
+      const mr = Number(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE)) || mt;
+      this.maxTexSize = Math.max(1024, Math.min(mt, mr));
+    } catch {
+      this.maxTexSize = 4096;
+    }
 
     this.canvas.addEventListener('webglcontextlost', (e) => {
       e.preventDefault();
@@ -1029,6 +1037,13 @@ export class FilmSimEngine {
       this.maskTexToken = -1;
       this.hasFloatTex = this.isWebGL2 || Boolean(gl.getExtension('OES_texture_float'));
       this.hasFloatLinear = Boolean(gl.getExtension('OES_texture_float_linear'));
+      try {
+        const mt = Number(gl.getParameter(gl.MAX_TEXTURE_SIZE)) || 4096;
+        const mr = Number(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE)) || mt;
+        this.maxTexSize = Math.max(1024, Math.min(mt, mr));
+      } catch {
+        this.maxTexSize = 4096;
+      }
       this.setupAndVerify();
     });
 
@@ -1412,6 +1427,15 @@ export class FilmSimEngine {
     const w = linSrc ? linSrc.width : source.width;
     const h = linSrc ? linSrc.height : source.height;
     if (w === 0 || h === 0) return true;
+    // Do not permanently poison the engine when a single full-res RAW exceeds GPU limits.
+    if (w > this.maxTexSize || h > this.maxTexSize) {
+      return false;
+    }
+
+    // Drain stale errors so an earlier oversized upload probe never spoils this frame.
+    while (gl.getError() !== gl.NO_ERROR) {
+      // drain
+    }
 
     if (this.canvas.width !== w || this.canvas.height !== h) {
       this.canvas.width = w;
@@ -1425,6 +1449,10 @@ export class FilmSimEngine {
     }
     this.uploadLut(params.lut);
     if (!this.sourceTex) return false;
+    if (gl.getError() !== gl.NO_ERROR) {
+      this.releaseFrameMemory();
+      return false;
+    }
 
     const profile = PROFILE_MAP[params.profileId];
     const adj = params.adjustments;
@@ -1659,7 +1687,9 @@ export class FilmSimEngine {
     const err = gl.getError();
     if (err !== gl.NO_ERROR) {
       console.warn('FilmSim WebGL draw error:', err);
-      this.failed = true;
+      // Release frame VRAM and fall back to full-parity 2D for THIS frame only,
+      // keeping the shared batch renderer alive on GPU for subsequent photos.
+      this.releaseFrameMemory();
       return false;
     }
     return true;
@@ -1781,6 +1811,74 @@ function smoothstep(edge0: number, edge1: number, x: number): number {
   return t * t * (3 - 2 * t);
 }
 
+const HSL_CENTERS_2D = [
+  0,
+  30 / 360,
+  58 / 360,
+  118 / 360,
+  180 / 360,
+  222 / 360,
+  272 / 360,
+  318 / 360,
+];
+
+function hue2rgb2D(p: number, q: number, t: number): number {
+  let tt = t;
+  if (tt < 0) tt += 1;
+  if (tt > 1) tt -= 1;
+  if (tt < 1 / 6) return p + (q - p) * 6 * tt;
+  if (tt < 0.5) return q;
+  if (tt < 2 / 3) return p + (q - p) * (2 / 3 - tt) * 6;
+  return p;
+}
+
+function applyHslMix2D(
+  sr: number,
+  sg: number,
+  sb: number,
+  hslAdj: Adjustments['hsl'],
+): [number, number, number] {
+  const mx = Math.max(sr, sg, sb);
+  const mn = Math.min(sr, sg, sb);
+  const d = mx - mn;
+  let l = 0.5 * (mx + mn);
+  if (d <= 0.0001) return [sr, sg, sb];
+  let s = d / Math.max(0.0001, 1 - Math.abs(2 * l - 1));
+  if (s < 0.03) return [sr, sg, sb];
+  let h = 0;
+  if (mx === sr) h = ((sg - sb) / d + 6) % 6;
+  else if (mx === sg) h = (sb - sr) / d + 2;
+  else h = (sr - sg) / d + 4;
+  h /= 6;
+
+  let dH = 0;
+  let dS = 0;
+  let dL = 0;
+  for (let i = 0; i < 8; i++) {
+    const ch = hslAdj[HSL_CHANNELS[i].id];
+    const rawDist = Math.abs(h - HSL_CENTERS_2D[i]);
+    const dist = Math.min(rawDist, 1 - rawDist);
+    let wt = Math.max(0, 1 - dist / 0.14);
+    wt = wt * wt * (3 - 2 * wt);
+    dH += (ch.h / 100) * wt;
+    dS += (ch.s / 100) * wt;
+    dL += (ch.l / 100) * wt;
+  }
+
+  const satMask = smoothstep(0.03, 0.2, s);
+  h = (((h + dH * 0.085 * satMask) % 1) + 1) % 1;
+  s = Math.max(0, Math.min(1, s * (1 + dS * 0.85 * satMask)));
+  l = Math.max(0, Math.min(1, l + dL * 0.34 * satMask * (1 - Math.abs(l - 0.5) * 1.15)));
+  if (s < 0.0001) return [l, l, l];
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  return [
+    Math.max(0, Math.min(1, hue2rgb2D(p, q, h + 1 / 3))),
+    Math.max(0, Math.min(1, hue2rgb2D(p, q, h))),
+    Math.max(0, Math.min(1, hue2rgb2D(p, q, h - 1 / 3))),
+  ];
+}
+
 export function renderFallback2D(
   target: HTMLCanvasElement,
   source: HTMLCanvasElement,
@@ -1846,6 +1944,8 @@ export function renderFallback2D(
   const cG = hasCurve ? buildCurveLut256(adj.toneCurve.g) : null;
   const cB = hasCurve ? buildCurveLut256(adj.toneCurve.b) : null;
 
+  const hasHsl = hasAnyHslEdit(adj.hsl);
+  const clarity = (adj.clarity ?? 0) / 100;
   const hasGrading = hasAnyGradingEdit(adj.grading);
   const shTint = hasGrading ? hueToTintRgb(adj.grading.shadows.h, adj.grading.shadows.s) : [0, 0, 0];
   const midTint = hasGrading ? hueToTintRgb(adj.grading.midtones.h, adj.grading.midtones.s) : [0, 0, 0];
@@ -2009,10 +2109,12 @@ export function renderFallback2D(
   const fineBoost = ((adj.sharpen ?? 0) / 100) * 2.4 + ((adj.texture ?? 0) / 100) * 1.4;
   const nrAmt = (adj.noiseReduction ?? 0) / 100;
   const cnrAmt = (adj.colorNoiseReduction ?? 0) / 100;
-  const needCpuFine = Math.abs(fineBoost) > 0.001 || nrAmt > 0.001 || cnrAmt > 0.001;
+  const needCpuClarity = Math.abs(clarity) > 0.001;
+  const needCpuFine = Math.abs(fineBoost) > 0.001 || nrAmt > 0.001 || cnrAmt > 0.001 || needCpuClarity;
   const srcCopy = needCpuFine && !linBuf ? new Uint8ClampedArray(d) : null;
   const linCopy = needCpuFine && linBuf ? new Float32Array(linBuf) : null;
   const radStep = Math.max(1, Math.min(3, Math.round(Math.max(w, h) / 900)));
+  const clarityStep = Math.max(2, Math.min(9, Math.round(Math.max(w, h) / 260)));
   const lut = params.lut;
   const lutStr = params.lutStrength / 100;
 
@@ -2108,6 +2210,29 @@ export function renderFallback2D(
         baseR = Math.max(0, targetL + dR);
         baseG = Math.max(0, targetL + dG);
         baseB = Math.max(0, targetL + dB);
+
+        if (needCpuClarity) {
+          const cl = Math.max(0, x - clarityStep);
+          const cr = Math.min(w - 1, x + clarityStep);
+          const cu = Math.max(0, y - clarityStep);
+          const cd = Math.min(h - 1, y + clarityStep);
+          const [b0r, b0g, b0b] = readRgb(cl, y);
+          const [b1r, b1g, b1b] = readRgb(cr, y);
+          const [b2r, b2g, b2b] = readRgb(x, cu);
+          const [b3r, b3g, b3b] = readRgb(x, cd);
+          const lCur = 0.2126 * baseR + 0.7152 * baseG + 0.0722 * baseB;
+          const lWide =
+            0.2126 * ((b0r + b1r + b2r + b3r) * 0.25) +
+            0.7152 * ((b0g + b1g + b2g + b3g) * 0.25) +
+            0.0722 * ((b0b + b1b + b2b + b3b) * 0.25);
+          const midMask = Math.max(0, Math.min(1, 4 * lCur * (1 - lCur)));
+          const cDiff = (lCur - lWide) * clarity * 1.35 * midMask;
+          const lOut = Math.max(0, Math.min(12, lCur + cDiff / (1 + Math.abs(cDiff) * 2.2)));
+          const ratio = lCur > 0.0005 ? Math.max(0.3, Math.min(2.4, lOut / lCur)) : 1;
+          baseR = Math.max(0, baseR * ratio);
+          baseG = Math.max(0, baseG * ratio);
+          baseB = Math.max(0, baseB * ratio);
+        }
       }
 
       let r = baseR * expMul * wbR;
@@ -2127,7 +2252,16 @@ export function renderFallback2D(
           r += -dehaze * 0.065;
           g += -dehaze * 0.065;
           b += -dehaze * 0.065;
+          const dg = 1 + dehaze * 0.28;
+          r = 0.18 * Math.pow(Math.max(r / 0.18, 1e-5), dg);
+          g = 0.18 * Math.pow(Math.max(g / 0.18, 1e-5), dg);
+          b = 0.18 * Math.pow(Math.max(b / 0.18, 1e-5), dg);
         }
+        const dl = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        const dSat = 1 + dehaze * 0.24;
+        r = Math.max(0, dl + (r - dl) * dSat);
+        g = Math.max(0, dl + (g - dl) * dSat);
+        b = Math.max(0, dl + (b - dl) * dSat);
       }
 
       const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
@@ -2271,6 +2405,10 @@ export function renderFallback2D(
           sg = Math.max(0, Math.min(1, sl + (sg - sl) * (1 + uSat)));
           sb = Math.max(0, Math.min(1, sl + (sb - sl) * (1 + uSat)));
         }
+        if (hasHsl) {
+          const [hr, hg, hb] = applyHslMix2D(sr, sg, sb, adj.hsl);
+          sr = hr; sg = hg; sb = hb;
+        }
       }
 
       if (hasGrading) {
@@ -2314,9 +2452,27 @@ export function renderFallback2D(
               mg = Math.pow(Math.max(0, mg), cg);
               mb = Math.pow(Math.max(0, mb), cg);
             }
-            if (Math.abs(ma.warmth) > 0.5) {
-              mr *= Math.pow(2, ma.warmth * 0.003);
-              mb *= Math.pow(2, -ma.warmth * 0.003);
+            if (Math.abs(ma.highlights) > 0.5 || Math.abs(ma.shadows) > 0.5) {
+              const ml = 0.2126 * mr + 0.7152 * mg + 0.0722 * mb;
+              const shB = Math.max(0, Math.min(1, 1 - ml / 0.45));
+              const hiB = Math.max(0, Math.min(1, (ml - 0.35) / 0.65));
+              const gain = Math.pow(2, (shB * shB * (ma.shadows / 100) + hiB * hiB * (ma.highlights / 100)) * 0.85);
+              mr *= gain; mg *= gain; mb *= gain;
+            }
+            if (Math.abs(ma.whites) > 0.5 || Math.abs(ma.blacks) > 0.5) {
+              const ml = 0.2126 * mr + 0.7152 * mg + 0.0722 * mb;
+              const wm = smoothstep(0.45, 1, ml);
+              const bm = 1 - smoothstep(0, 0.28, ml);
+              mr = Math.max(0, mr * Math.pow(2, wm * (ma.whites / 100) * 0.6) + bm * (ma.blacks / 100) * 0.08);
+              mg = Math.max(0, mg * Math.pow(2, wm * (ma.whites / 100) * 0.6) + bm * (ma.blacks / 100) * 0.08);
+              mb = Math.max(0, mb * Math.pow(2, wm * (ma.whites / 100) * 0.6) + bm * (ma.blacks / 100) * 0.08);
+            }
+            if (Math.abs(ma.warmth) > 0.5 || Math.abs(ma.tint) > 0.5) {
+              const wv = ma.warmth / 100;
+              const tv = ma.tint / 100;
+              mr *= Math.pow(2, wv * 0.3 + tv * 0.16);
+              mg *= Math.pow(2, -tv * 0.22);
+              mb *= Math.pow(2, -wv * 0.3 + tv * 0.16);
             }
             if (Math.abs(ma.saturation) > 0.5) {
               const sl = 0.2126 * mr + 0.7152 * mg + 0.0722 * mb;

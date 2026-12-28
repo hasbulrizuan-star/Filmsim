@@ -86,11 +86,17 @@ jobs:
               '<uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />',
               '<uses-permission android:name="android.permission.FOREGROUND_SERVICE" />',
               '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />',
+              '<uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />',
               '<uses-permission android:name="android.permission.POST_NOTIFICATIONS" />',
               '<uses-permission android:name="android.permission.WAKE_LOCK" />',
+              '<uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />',
+              '<uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />',
+              '<uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />',
+              '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
               '<uses-feature android:name="android.hardware.camera" android:required="false" />',
               '<uses-feature android:name="android.hardware.camera.flash" android:required="false" />',
               '<uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />',
+              '<uses-feature android:name="android.hardware.usb.host" android:required="false" />',
           ]
           missing = [p for p in perms if p not in xml]
           if missing:
@@ -102,6 +108,13 @@ jobs:
             android:exported="false"
             android:foregroundServiceType="dataSync" />"""
               xml = xml.replace("</application>", "\n" + service_block + "\n    </application>")
+
+          if "SonyImportService" not in xml:
+              sony_service_block = """        <service
+            android:name=".SonyImportService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync|connectedDevice" />"""
+              xml = xml.replace("</application>", "\n" + sony_service_block + "\n    </application>")
 
           if "android.intent.action.VIEW" not in xml and "<queries>" not in xml:
               queries_block = """    <queries>
@@ -232,6 +245,7 @@ jobs:
 
               public class MainActivity extends BridgeActivity {
                   private static final int PERMISSION_REQUEST_CODE = 4001;
+                  private static final int REQUEST_SONY_SD_TREE = 4012;
                   private static final long DOUBLE_BACK_EXIT_MS = 2200L;
                   private float savedScreenBrightness = -1.0f;
                   private boolean screenFlashActive = false;
@@ -636,6 +650,58 @@ jobs:
                           }
 
                           wv.addJavascriptInterface(new FilmSimBridge(this), "AndroidFilmSim");
+                          SonyImportService.setListener(new SonyImportService.Listener() {
+                              @Override
+                              public void onStatus(final String statusJson) {
+                                  runOnUiThread(new Runnable() {
+                                      @Override
+                                      public void run() {
+                                          try {
+                                              if (bridge != null && bridge.getWebView() != null) {
+                                                  bridge.getWebView().evaluateJavascript(
+                                                      "window.__onSonyStatus && window.__onSonyStatus(" + JSONObject.quote(statusJson) + ");",
+                                                      null
+                                                  );
+                                              }
+                                          } catch (Exception ignored) {}
+                                      }
+                                  });
+                              }
+
+                              @Override
+                              public void onPhotoQueued(final String entryJson) {
+                                  runOnUiThread(new Runnable() {
+                                      @Override
+                                      public void run() {
+                                          try {
+                                              if (bridge != null && bridge.getWebView() != null) {
+                                                  bridge.getWebView().evaluateJavascript(
+                                                      "window.__onSonyPhotoReceived && window.__onSonyPhotoReceived(" + JSONObject.quote(entryJson) + ");",
+                                                      null
+                                                  );
+                                              }
+                                          } catch (Exception ignored) {}
+                                      }
+                                  });
+                              }
+
+                              @Override
+                              public void onLiveViewFrame(final String base64Jpeg) {
+                                  runOnUiThread(new Runnable() {
+                                      @Override
+                                      public void run() {
+                                          try {
+                                              if (bridge != null && bridge.getWebView() != null) {
+                                                  bridge.getWebView().evaluateJavascript(
+                                                      "window.__onSonyLiveViewFrame && window.__onSonyLiveViewFrame(" + JSONObject.quote(base64Jpeg) + ");",
+                                                      null
+                                                  );
+                                              }
+                                          } catch (Exception ignored) {}
+                                      }
+                                  });
+                              }
+                          });
                           wv.setWebChromeClient(new BridgeWebChromeClient(this.bridge) {
                               @Override
                               public void onPermissionRequest(final PermissionRequest request) {
@@ -765,6 +831,7 @@ jobs:
                   public void onDestroy() {
                       updateGyroRegistration(false);
                       closeCameraAsync();
+                      SonyImportService.setListener(null);
                       if (isFinishing() && activeNativeProcJobs.get() <= 0) {
                           try { procExec.shutdownNow(); } catch (Exception ignored) {}
                       }
@@ -772,6 +839,21 @@ jobs:
                           try { camThread.quitSafely(); } catch (Exception ignored) {}
                       }
                       super.onDestroy();
+                  }
+
+                  @Override
+                  protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+                      super.onActivityResult(requestCode, resultCode, data);
+                      if (requestCode == REQUEST_SONY_SD_TREE && resultCode == Activity.RESULT_OK && data != null) {
+                          Uri treeUri = data.getData();
+                          if (treeUri != null) {
+                              int takeFlags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                              try {
+                                  getContentResolver().takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                              } catch (Exception ignored) {}
+                              SonyImportService.saveSdTreeUri(this, treeUri.toString());
+                          }
+                      }
                   }
 
                   @Override
@@ -5884,6 +5966,114 @@ jobs:
                       }
 
                       @JavascriptInterface
+                      public void sonyStartService(String configJson) {
+                          SonyImportService.saveConfigJson(context, configJson != null ? configJson : "{}");
+                          Intent intent = new Intent(context, SonyImportService.class);
+                          intent.setAction(SonyImportService.ACTION_START);
+                          intent.putExtra(SonyImportService.EXTRA_CONFIG, configJson != null ? configJson : "{}");
+                          try {
+                              ContextCompat.startForegroundService(context, intent);
+                          } catch (Exception ignored) {
+                              try { context.startService(intent); } catch (Exception ignored2) {}
+                          }
+                      }
+
+                      @JavascriptInterface
+                      public void sonyStopService() {
+                          Intent intent = new Intent(context, SonyImportService.class);
+                          intent.setAction(SonyImportService.ACTION_STOP);
+                          try { context.startService(intent); } catch (Exception ignored) {}
+                      }
+
+                      @JavascriptInterface
+                      public void sonyUpdateConfig(String configJson) {
+                          SonyImportService.saveConfigJson(context, configJson != null ? configJson : "{}");
+                          Intent intent = new Intent(context, SonyImportService.class);
+                          intent.setAction(SonyImportService.ACTION_UPDATE_CONFIG);
+                          intent.putExtra(SonyImportService.EXTRA_CONFIG, configJson != null ? configJson : "{}");
+                          try { context.startService(intent); } catch (Exception ignored) {}
+                      }
+
+                      @JavascriptInterface
+                      public String sonyGetStatus() {
+                          return SonyImportService.getStatusJson(context);
+                      }
+
+                      @JavascriptInterface
+                      public String sonyProbeConnection() {
+                          return SonyImportService.probeNow(context);
+                      }
+
+                      @JavascriptInterface
+                      public String sonyBrowseMedia(String source) {
+                          return SonyImportService.browseMedia(context, source != null ? source : "auto");
+                      }
+
+                      @JavascriptInterface
+                      public void sonyPickSdFolder() {
+                          runOnUiThread(new Runnable() {
+                              @Override
+                              public void run() {
+                                  try {
+                                      Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                                      intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+                                      startActivityForResult(intent, REQUEST_SONY_SD_TREE);
+                                  } catch (Exception e) {
+                                      Toast.makeText(context, "Could not open folder picker", Toast.LENGTH_SHORT).show();
+                                  }
+                              }
+                          });
+                      }
+
+                      @JavascriptInterface
+                      public void sonyImportItems(String source, String itemsJson) {
+                          Intent intent = new Intent(context, SonyImportService.class);
+                          intent.setAction(SonyImportService.ACTION_IMPORT_ITEMS);
+                          intent.putExtra(SonyImportService.EXTRA_SOURCE, source != null ? source : "auto");
+                          intent.putExtra(SonyImportService.EXTRA_ITEMS, itemsJson != null ? itemsJson : "[]");
+                          try {
+                              ContextCompat.startForegroundService(context, intent);
+                          } catch (Exception ignored) {
+                              try { context.startService(intent); } catch (Exception ignored2) {}
+                          }
+                      }
+
+                      @JavascriptInterface
+                      public void sonyStartLiveView() {
+                          SonyImportService.requestLiveView(context, true);
+                      }
+
+                      @JavascriptInterface
+                      public void sonyStopLiveView() {
+                          SonyImportService.requestLiveView(context, false);
+                      }
+
+                      @JavascriptInterface
+                      public void sonyTriggerShutter() {
+                          SonyImportService.triggerShutterAsync(context);
+                      }
+
+                      @JavascriptInterface
+                      public String sonyListSpool() {
+                          return SonyImportService.listSpoolJson(context);
+                      }
+
+                      @JavascriptInterface
+                      public int sonyGetSpoolSize(String id) {
+                          return SonyImportService.getSpoolFileSize(context, id);
+                      }
+
+                      @JavascriptInterface
+                      public String sonyReadSpoolChunk(String id, int offset, int length) {
+                          return SonyImportService.readSpoolChunkBase64(context, id, offset, length);
+                      }
+
+                      @JavascriptInterface
+                      public void sonyAckSpoolFile(String id) {
+                          SonyImportService.ackSpoolFile(context, id);
+                      }
+
+                      @JavascriptInterface
                       public String getCaptureFilename(String requestId) {
                           synchronized (capturedFiles) {
                               String n = captureFilenames.get(requestId);
@@ -6287,6 +6477,1676 @@ jobs:
           """)
           with open(service_path, "w", encoding="utf-8") as f:
               f.write(service_code)
+
+          sony_service_path = "android/app/src/main/java/com/filmsimpocket/app/SonyImportService.java"
+          sony_service_code = textwrap.dedent("""\
+              package com.filmsimpocket.app;
+
+              import android.app.Notification;
+              import android.app.NotificationChannel;
+              import android.app.NotificationManager;
+              import android.app.PendingIntent;
+              import android.app.Service;
+              import android.content.BroadcastReceiver;
+              import android.content.ContentResolver;
+              import android.content.Context;
+              import android.content.Intent;
+              import android.content.IntentFilter;
+              import android.content.SharedPreferences;
+              import android.content.pm.ServiceInfo;
+              import android.database.Cursor;
+              import android.hardware.usb.UsbConstants;
+              import android.hardware.usb.UsbDevice;
+              import android.hardware.usb.UsbDeviceConnection;
+              import android.hardware.usb.UsbEndpoint;
+              import android.hardware.usb.UsbInterface;
+              import android.hardware.usb.UsbManager;
+              import android.mtp.MtpConstants;
+              import android.mtp.MtpDevice;
+              import android.mtp.MtpObjectInfo;
+              import android.net.Uri;
+              import android.net.wifi.WifiManager;
+              import android.os.Build;
+              import android.os.IBinder;
+              import android.os.PowerManager;
+              import android.provider.DocumentsContract;
+              import android.util.Base64;
+              import java.io.BufferedInputStream;
+              import java.io.ByteArrayOutputStream;
+              import java.io.File;
+              import java.io.FileInputStream;
+              import java.io.FileOutputStream;
+              import java.io.InputStream;
+              import java.io.OutputStream;
+              import java.net.DatagramPacket;
+              import java.net.DatagramSocket;
+              import java.net.HttpURLConnection;
+              import java.net.InetAddress;
+              import java.net.URL;
+              import java.nio.ByteBuffer;
+              import java.nio.ByteOrder;
+              import java.nio.charset.StandardCharsets;
+              import java.security.MessageDigest;
+              import java.util.ArrayList;
+              import java.util.Arrays;
+              import java.util.Collections;
+              import java.util.Comparator;
+              import java.util.HashMap;
+              import java.util.HashSet;
+              import java.util.List;
+              import java.util.Locale;
+              import java.util.Map;
+              import java.util.Set;
+              import java.util.concurrent.ExecutorService;
+              import java.util.concurrent.Executors;
+              import java.util.concurrent.atomic.AtomicBoolean;
+              import java.util.concurrent.atomic.AtomicInteger;
+              import org.json.JSONArray;
+              import org.json.JSONObject;
+
+              /**
+               * Sony a6400 background import & live tether foreground service.
+               * Supports:
+               *   - Wi-Fi (Sony ScalarWebAPI / SSDP / Send to Smartphone / Ctrl w/ Smartphone + LiveView + shutter)
+               *   - Wired USB PC Remote (Sony PTP 0x9201/0x9209/0xD215 -> instant .ARW RAW / .JPG pull from RAM!)
+               *   - Wired USB MTP (browse card, thumbnails, batch import, live handle watcher for .ARW + .JPG)
+               *   - SD Card Reader (SAF DocumentTree folder browse & live watcher for .ARW + .JPG)
+               */
+              public class SonyImportService extends Service {
+                  public interface Listener {
+                      void onStatus(String statusJson);
+                      void onPhotoQueued(String entryJson);
+                      void onLiveViewFrame(String base64Jpeg);
+                  }
+
+                  public static final String CHANNEL_ID = "filmsim_sony_sync";
+                  public static final int NOTIF_ID = 4202;
+                  public static final String ACTION_START = "com.filmsimpocket.app.ACTION_SONY_START";
+                  public static final String ACTION_STOP = "com.filmsimpocket.app.ACTION_SONY_STOP";
+                  public static final String ACTION_UPDATE_CONFIG = "com.filmsimpocket.app.ACTION_SONY_UPDATE_CFG";
+                  public static final String ACTION_IMPORT_ITEMS = "com.filmsimpocket.app.ACTION_SONY_IMPORT_ITEMS";
+                  private static final String ACTION_USB_PERM = "com.filmsimpocket.app.ACTION_SONY_USB_PERM";
+
+                  public static final String EXTRA_CONFIG = "config";
+                  public static final String EXTRA_SOURCE = "source";
+                  public static final String EXTRA_ITEMS = "items";
+
+                  private static final String PREFS = "filmsim_sony_prefs";
+                  private static final String KEY_CONFIG = "config_json";
+                  private static final String KEY_SD_URI = "sd_tree_uri";
+                  private static final String KEY_SEEN_IDS = "seen_ids";
+                  private static final int SONY_USB_VENDOR_ID = 0x054C;
+
+                  private static volatile Listener listener;
+                  private static volatile boolean serviceRunning = false;
+                  private static volatile boolean connected = false;
+                  private static volatile String activeLink = "none";
+                  private static volatile String cameraName = "";
+                  private static volatile String statusMessage = "Service stopped";
+                  private static final AtomicInteger importedCount = new AtomicInteger(0);
+                  private static volatile boolean liveViewActive = false;
+
+                  private static volatile String wifiCameraEndpoint = null;
+                  private static volatile String wifiAvEndpoint = null;
+                  private static volatile String wifiLiveViewUrl = null;
+                  private static volatile SonyImportService instance = null;
+
+                  private static final ExecutorService actionExec = Executors.newCachedThreadPool();
+
+                  private NotificationManager nm;
+                  private PowerManager.WakeLock wakeLock;
+                  private WifiManager.WifiLock wifiLock;
+                  private Thread workerThread;
+                  private Thread liveViewThread;
+                  private final AtomicBoolean stopFlag = new AtomicBoolean(false);
+                  private final AtomicBoolean liveViewStop = new AtomicBoolean(true);
+                  private final Object usbLock = new Object();
+                  private UsbDeviceConnection ptpConn;
+                  private UsbInterface ptpIface;
+                  private UsbEndpoint ptpIn;
+                  private UsbEndpoint ptpOut;
+                  private final AtomicInteger ptpTxId = new AtomicInteger(1);
+                  private int ptpSessionOpen = 0;
+                  private boolean usbPermRequested = false;
+
+                  private final BroadcastReceiver usbReceiver = new BroadcastReceiver() {
+                      @Override
+                      public void onReceive(Context ctx, Intent intent) {
+                          String act = intent != null ? intent.getAction() : "";
+                          if (UsbManager.ACTION_USB_DEVICE_DETACHED.equals(act)) {
+                              closePtp();
+                              if ("usb-ptp".equals(activeLink) || "usb-mtp".equals(activeLink)) {
+                                  connected = false;
+                                  activeLink = "none";
+                                  cameraName = "";
+                                  emitStatus(ctx, "USB camera disconnected");
+                              }
+                          } else if (ACTION_USB_PERM.equals(act)) {
+                              usbPermRequested = false;
+                          }
+                      }
+                  };
+
+                  public static void setListener(Listener l) {
+                      listener = l;
+                  }
+
+                  public static void saveConfigJson(Context ctx, String json) {
+                      if (ctx == null) return;
+                      ctx.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_CONFIG, json != null ? json : "{}").apply();
+                  }
+
+                  private static JSONObject loadConfig(Context ctx) {
+                      try {
+                          String raw = ctx.getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_CONFIG, "{}");
+                          return new JSONObject(raw != null ? raw : "{}");
+                      } catch (Exception e) {
+                          return new JSONObject();
+                      }
+                  }
+
+                  public static void saveSdTreeUri(Context ctx, String uriStr) {
+                      if (ctx == null) return;
+                      ctx.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_SD_URI, uriStr).apply();
+                      emitStatus(ctx, "SD folder selected");
+                  }
+
+                  private static String getSdTreeUri(Context ctx) {
+                      return ctx.getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_SD_URI, "");
+                  }
+
+                  private static Set<String> loadSeenIds(Context ctx) {
+                      Set<String> out = new HashSet<>();
+                      try {
+                          String raw = ctx.getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_SEEN_IDS, "[]");
+                          JSONArray arr = new JSONArray(raw != null ? raw : "[]");
+                          for (int i = 0; i < arr.length(); i++) out.add(arr.optString(i));
+                      } catch (Exception ignored) {}
+                      return out;
+                  }
+
+                  private static synchronized void markSeenId(Context ctx, String id) {
+                      if (id == null || id.isEmpty()) return;
+                      try {
+                          SharedPreferences sp = ctx.getSharedPreferences(PREFS, MODE_PRIVATE);
+                          String raw = sp.getString(KEY_SEEN_IDS, "[]");
+                          JSONArray arr = new JSONArray(raw != null ? raw : "[]");
+                          for (int i = 0; i < arr.length(); i++) {
+                              if (id.equals(arr.optString(i))) return;
+                          }
+                          arr.put(id);
+                          // Cap history at last 600 items
+                          if (arr.length() > 600) {
+                              JSONArray trimmed = new JSONArray();
+                              for (int i = arr.length() - 600; i < arr.length(); i++) trimmed.put(arr.optString(i));
+                              arr = trimmed;
+                          }
+                          sp.edit().putString(KEY_SEEN_IDS, arr.toString()).apply();
+                      } catch (Exception ignored) {}
+                  }
+
+                  private static File getSpoolDir(Context ctx) {
+                      File dir = new File(ctx.getFilesDir(), "sony_spool");
+                      if (!dir.exists()) dir.mkdirs();
+                      return dir;
+                  }
+
+                  public static String getStatusJson(Context ctx) {
+                      try {
+                          JSONObject o = new JSONObject();
+                          o.put("running", serviceRunning);
+                          o.put("connected", connected);
+                          o.put("activeLink", activeLink);
+                          o.put("cameraName", cameraName);
+                          o.put("message", statusMessage);
+                          o.put("importedCount", importedCount.get());
+                          o.put("spoolPending", countSpoolFiles(ctx));
+                          o.put("liveViewActive", liveViewActive);
+                          String sd = getSdTreeUri(ctx);
+                          if (sd != null && !sd.isEmpty()) {
+                              o.put("sdFolderName", Uri.parse(sd).getLastPathSegment());
+                          }
+                          return o.toString();
+                      } catch (Exception e) {
+                          return "{}";
+                      }
+                  }
+
+                  private static void emitStatus(Context ctx, String msg) {
+                      if (msg != null) statusMessage = msg;
+                      String json = getStatusJson(ctx);
+                      Listener l = listener;
+                      if (l != null) l.onStatus(json);
+                      SonyImportService svc = instance;
+                      if (svc != null && serviceRunning) {
+                          svc.updateNotification(statusMessage);
+                      }
+                  }
+
+                  private static int countSpoolFiles(Context ctx) {
+                      if (ctx == null) return 0;
+                      File[] files = getSpoolDir(ctx).listFiles();
+                      if (files == null) return 0;
+                      int c = 0;
+                      for (File f : files) {
+                          if (f.getName().endsWith(".meta.json")) c++;
+                      }
+                      return c;
+                  }
+
+                  public static String listSpoolJson(Context ctx) {
+                      JSONArray arr = new JSONArray();
+                      File[] files = getSpoolDir(ctx).listFiles();
+                      if (files == null) return "[]";
+                      Arrays.sort(files, new Comparator<File>() {
+                          @Override
+                          public int compare(File a, File b) {
+                              return Long.compare(a.lastModified(), b.lastModified());
+                          }
+                      });
+                      for (File f : files) {
+                          if (!f.getName().endsWith(".meta.json")) continue;
+                          try {
+                              byte[] bytes = readAllBytes(f);
+                              JSONObject meta = new JSONObject(new String(bytes, StandardCharsets.UTF_8));
+                              arr.put(meta);
+                          } catch (Exception ignored) {}
+                      }
+                      return arr.toString();
+                  }
+
+                  public static int getSpoolFileSize(Context ctx, String id) {
+                      if (id == null || id.contains("/") || id.contains("..")) return 0;
+                      File f = new File(getSpoolDir(ctx), id + ".bin");
+                      return (f.exists() && f.length() <= Integer.MAX_VALUE) ? (int) f.length() : 0;
+                  }
+
+                  public static String readSpoolChunkBase64(Context ctx, String id, int offset, int length) {
+                      if (id == null || id.contains("/") || id.contains("..") || length <= 0 || offset < 0) return "";
+                      File f = new File(getSpoolDir(ctx), id + ".bin");
+                      if (!f.exists()) return "";
+                      FileInputStream fis = null;
+                      try {
+                          fis = new FileInputStream(f);
+                          long skipped = 0;
+                          while (skipped < offset) {
+                              long n = fis.skip(offset - skipped);
+                              if (n <= 0) break;
+                              skipped += n;
+                          }
+                          byte[] buf = new byte[length];
+                          int r = fis.read(buf);
+                          if (r <= 0) return "";
+                          return Base64.encodeToString(buf, 0, r, Base64.NO_WRAP);
+                      } catch (Exception e) {
+                          return "";
+                      } finally {
+                          if (fis != null) try { fis.close(); } catch (Exception ignored) {}
+                      }
+                  }
+
+                  public static void ackSpoolFile(Context ctx, String id) {
+                      if (id == null || id.contains("/") || id.contains("..")) return;
+                      File dir = getSpoolDir(ctx);
+                      try { new File(dir, id + ".bin").delete(); } catch (Exception ignored) {}
+                      try { new File(dir, id + ".meta.json").delete(); } catch (Exception ignored) {}
+                      emitStatus(ctx, null);
+                  }
+
+                  private static String queueSpoolBytes(Context ctx, String filename, String mime, String source, byte[] data, String dedupKey) {
+                      if (data == null || data.length == 0) return null;
+                      File dir = getSpoolDir(ctx);
+                      String id = "sony_" + System.currentTimeMillis() + "_" + Math.abs(filename.hashCode() % 10000);
+                      File tmp = new File(dir, id + ".tmp");
+                      File bin = new File(dir, id + ".bin");
+                      File meta = new File(dir, id + ".meta.json");
+                      FileOutputStream fos = null;
+                      try {
+                          fos = new FileOutputStream(tmp);
+                          fos.write(data);
+                          fos.flush();
+                          fos.close();
+                          fos = null;
+                          if (!tmp.renameTo(bin)) return null;
+                          return finalizeSpoolMeta(ctx, id, filename, mime, source, data.length, meta, dedupKey);
+                      } catch (Exception e) {
+                          try { tmp.delete(); } catch (Exception ignored) {}
+                          return null;
+                      } finally {
+                          if (fos != null) try { fos.close(); } catch (Exception ignored) {}
+                      }
+                  }
+
+                  private static String finalizeSpoolMeta(Context ctx, String id, String filename, String mime, String source, long sizeBytes, File meta, String dedupKey) throws Exception {
+                      JSONObject obj = new JSONObject();
+                      obj.put("id", id);
+                      obj.put("filename", filename);
+                      obj.put("mime", mime);
+                      obj.put("source", source);
+                      obj.put("sizeBytes", sizeBytes);
+                      obj.put("timestamp", System.currentTimeMillis());
+                      FileOutputStream mfos = new FileOutputStream(meta);
+                      try {
+                          mfos.write(obj.toString().getBytes(StandardCharsets.UTF_8));
+                          mfos.flush();
+                      } finally {
+                          mfos.close();
+                      }
+                      if (dedupKey != null && !dedupKey.isEmpty()) markSeenId(ctx, dedupKey);
+                      importedCount.incrementAndGet();
+                      String json = obj.toString();
+                      Listener l = listener;
+                      if (l != null) l.onPhotoQueued(json);
+                      emitStatus(ctx, "Imported " + filename);
+                      return id;
+                  }
+
+                  private static boolean matchesFormat(String filename, String pref) {
+                      String low = filename.toLowerCase(Locale.US);
+                      boolean isRaw = low.endsWith(".arw") || low.endsWith(".dng");
+                      boolean isJpg = low.endsWith(".jpg") || low.endsWith(".jpeg");
+                      if (!isRaw && !isJpg) return false;
+                      if ("raw".equals(pref)) return isRaw;
+                      if ("jpg".equals(pref)) return isJpg;
+                      return true;
+                  }
+
+                  private static String guessMime(String filename) {
+                      String low = filename.toLowerCase(Locale.US);
+                      if (low.endsWith(".arw")) return "image/x-sony-arw";
+                      if (low.endsWith(".dng")) return "image/x-adobe-dng";
+                      return "image/jpeg";
+                  }
+
+                  public static String probeNow(Context ctx) {
+                      if (findSonyUsbDevice(ctx) != null) {
+                          connected = true;
+                          if (!"usb-ptp".equals(activeLink)) activeLink = "usb-mtp";
+                          cameraName = "Sony a6400 (USB)";
+                          emitStatus(ctx, "Sony camera detected on USB");
+                          return getStatusJson(ctx);
+                      }
+                      if (discoverWifiCamera()) {
+                          connected = true;
+                          activeLink = "wifi";
+                          cameraName = "Sony a6400 (Wi-Fi)";
+                          emitStatus(ctx, "Connected to Sony camera via Wi-Fi");
+                          return getStatusJson(ctx);
+                      }
+                      String sd = getSdTreeUri(ctx);
+                      if (sd != null && !sd.isEmpty()) {
+                          connected = true;
+                          activeLink = "sd";
+                          cameraName = "SD Card Reader";
+                          emitStatus(ctx, "Ready to import from SD folder");
+                          return getStatusJson(ctx);
+                      }
+                      emitStatus(ctx, "No Sony camera found yet");
+                      return getStatusJson(ctx);
+                  }
+
+                  public static String browseMedia(Context ctx, String source) {
+                      JSONObject out = new JSONObject();
+                      JSONArray items = new JSONArray();
+                      try {
+                          JSONObject cfg = loadConfig(ctx);
+                          String pref = cfg.optString("format", "raw+jpg");
+                          String src = source;
+                          if ("auto".equals(src)) {
+                              if (findSonyUsbDevice(ctx) != null) src = "usb";
+                              else if (discoverWifiCamera()) src = "wifi";
+                              else if (!getSdTreeUri(ctx).isEmpty()) src = "sd";
+                              else src = "wifi";
+                          }
+                          if ("usb".equals(src)) {
+                              browseUsbMtp(ctx, pref, items, out);
+                          } else if ("sd".equals(src)) {
+                              browseSdTree(ctx, pref, items, out);
+                          } else {
+                              browseWifi(ctx, items, out);
+                          }
+                          out.put("items", items);
+                      } catch (Exception e) {
+                          try { out.put("error", e.getMessage()); out.put("items", items); } catch (Exception ignored) {}
+                      }
+                      return out.toString();
+                  }
+
+                  private static void browseWifi(Context ctx, JSONArray items, JSONObject out) throws Exception {
+                      if (wifiAvEndpoint == null && !discoverWifiCamera()) {
+                          out.put("error", "Connect phone Wi-Fi to your Sony a6400 first (DIRECT-…).");
+                          return;
+                      }
+                      if (wifiAvEndpoint == null) {
+                          out.put("error", "Camera Wi-Fi found, but card browsing is not active in this mode. Switch camera to Send to Smartphone.");
+                          return;
+                      }
+                      JSONObject res = sonyJsonRpc(wifiAvEndpoint, "getContentList",
+                          new JSONArray().put(new JSONObject()
+                              .put("uri", "storage:memoryCard1")
+                              .put("stIdx", 0)
+                              .put("cnt", 50)
+                              .put("view", "flat")
+                              .put("sort", "descending")));
+                      if (res == null || !res.has("result")) {
+                          out.put("error", "No photos returned by camera Wi-Fi.");
+                          return;
+                      }
+                      JSONArray list = res.getJSONArray("result").optJSONArray(0);
+                      if (list == null) return;
+                      Set<String> seen = loadSeenIds(ctx);
+                      for (int i = 0; i < list.length(); i++) {
+                          JSONObject c = list.optJSONObject(i);
+                          if (c == null) continue;
+                          JSONObject content = c.optJSONObject("content");
+                          if (content == null) continue;
+                          JSONArray orig = content.optJSONArray("original");
+                          String url = (orig != null && orig.length() > 0 && orig.optJSONObject(0) != null)
+                              ? orig.optJSONObject(0).optString("url", "")
+                              : "";
+                          if (url.isEmpty()) continue;
+                          String fileNo = c.optString("fileNo", "DSC" + (i + 1));
+                          String name = fileNo.toUpperCase(Locale.US).endsWith(".JPG") ? fileNo : (fileNo + ".JPG");
+                          String id = "wifi:" + c.optString("uri", url);
+                          JSONObject it = new JSONObject();
+                          it.put("id", id);
+                          it.put("name", name);
+                          it.put("source", "wifi");
+                          it.put("isRaw", false);
+                          it.put("sizeBytes", 0);
+                          it.put("url", url);
+                          it.put("imported", seen.contains(id));
+                          String thumbUrl = content.optString("thumbnailUrl", "");
+                          if (!thumbUrl.isEmpty()) {
+                              byte[] tb = httpGetBytes(thumbUrl, 2500);
+                              if (tb != null && tb.length > 0 && tb.length < 180_000) {
+                                  it.put("thumbDataUrl", "data:image/jpeg;base64," + Base64.encodeToString(tb, Base64.NO_WRAP));
+                              }
+                          }
+                          items.put(it);
+                      }
+                  }
+
+                  private static UsbDevice findSonyUsbDevice(Context ctx) {
+                      try {
+                          UsbManager um = (UsbManager) ctx.getSystemService(Context.USB_SERVICE);
+                          if (um == null) return null;
+                          for (UsbDevice dev : um.getDeviceList().values()) {
+                              if (dev.getVendorId() == SONY_USB_VENDOR_ID) return dev;
+                              for (int i = 0; i < dev.getInterfaceCount(); i++) {
+                                  if (dev.getInterface(i).getInterfaceClass() == UsbConstants.USB_CLASS_STILL_IMAGE) {
+                                      return dev;
+                                  }
+                              }
+                          }
+                      } catch (Exception ignored) {}
+                      return null;
+                  }
+
+                  private static void browseUsbMtp(Context ctx, String pref, JSONArray items, JSONObject out) {
+                      UsbManager um = (UsbManager) ctx.getSystemService(Context.USB_SERVICE);
+                      UsbDevice dev = findSonyUsbDevice(ctx);
+                      if (um == null || dev == null) {
+                          try { out.put("error", "No Sony USB camera detected. Connect via USB-C/OTG cable."); } catch (Exception ignored) {}
+                          return;
+                      }
+                      if (!um.hasPermission(dev)) {
+                          try {
+                              int pFlags = Build.VERSION.SDK_INT >= 31
+                                  ? (PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE)
+                                  : PendingIntent.FLAG_UPDATE_CURRENT;
+                              PendingIntent pi = PendingIntent.getBroadcast(ctx, 0, new Intent(ACTION_USB_PERM), pFlags);
+                              um.requestPermission(dev, pi);
+                              out.put("error", "Grant USB permission on the prompt, then tap Refresh.");
+                          } catch (Exception ignored) {}
+                          return;
+                      }
+                      MtpDevice mtp = new MtpDevice(dev);
+                      UsbDeviceConnection conn = um.openDevice(dev);
+                      if (conn == null || !mtp.open(conn)) {
+                          if (conn != null) conn.close();
+                          try { out.put("error", "Switch camera USB mode to MTP to browse the SD card."); } catch (Exception ignored) {}
+                          return;
+                      }
+                      try {
+                          int[] storages = mtp.getStorageIds();
+                          if (storages == null || storages.length == 0) return;
+                          Set<String> seen = loadSeenIds(ctx);
+                          int added = 0;
+                          for (int sid : storages) {
+                              int[] handles = mtp.getObjectHandles(sid, 0, 0);
+                              if (handles == null) continue;
+                              for (int i = handles.length - 1; i >= 0 && added < 80; i--) {
+                                  int h = handles[i];
+                                  MtpObjectInfo info = mtp.getObjectInfo(h);
+                                  if (info == null) continue;
+                                  String name = info.getName();
+                                  if (name == null || !matchesFormat(name, pref)) continue;
+                                  String low = name.toLowerCase(Locale.US);
+                                  String key = "usb:" + name + ":" + info.getCompressedSizeLong();
+                                  JSONObject it = new JSONObject();
+                                  it.put("id", String.valueOf(h));
+                                  it.put("name", name);
+                                  it.put("source", "usb");
+                                  it.put("isRaw", low.endsWith(".arw") || low.endsWith(".dng"));
+                                  it.put("sizeBytes", info.getCompressedSizeLong());
+                                  it.put("dateMs", info.getDateModified());
+                                  it.put("imported", seen.contains(key));
+                                  byte[] tb = mtp.getThumbnail(h);
+                                  if (tb != null && tb.length > 0 && tb.length < 180_000) {
+                                      it.put("thumbDataUrl", "data:image/jpeg;base64," + Base64.encodeToString(tb, Base64.NO_WRAP));
+                                  }
+                                  items.put(it);
+                                  added++;
+                              }
+                          }
+                      } catch (Exception e) {
+                          try { out.put("error", e.getMessage()); } catch (Exception ignored) {}
+                      } finally {
+                          try { mtp.close(); } catch (Exception ignored) {}
+                      }
+                  }
+
+                  private static void browseSdTree(Context ctx, String pref, JSONArray items, JSONObject out) {
+                      String uriStr = getSdTreeUri(ctx);
+                      if (uriStr == null || uriStr.isEmpty()) {
+                          try { out.put("error", "Pick your SD card DCIM folder first."); } catch (Exception ignored) {}
+                          return;
+                      }
+                      try {
+                          Uri tree = Uri.parse(uriStr);
+                          List<JSONObject> found = new ArrayList<>();
+                          Set<String> seen = loadSeenIds(ctx);
+                          collectSdDocs(ctx.getContentResolver(), tree, DocumentsContract.getTreeDocumentId(tree), pref, seen, found, 0);
+                          Collections.sort(found, new Comparator<JSONObject>() {
+                              @Override
+                              public int compare(JSONObject a, JSONObject b) {
+                                  return Long.compare(b.optLong("dateMs", 0), a.optLong("dateMs", 0));
+                              }
+                          });
+                          int lim = Math.min(120, found.size());
+                          for (int i = 0; i < lim; i++) items.put(found.get(i));
+                      } catch (Exception e) {
+                          try { out.put("error", "SD folder access expired — please pick it again."); } catch (Exception ignored) {}
+                      }
+                  }
+
+                  private static void collectSdDocs(ContentResolver cr, Uri tree, String parentDocId, String pref, Set<String> seen, List<JSONObject> out, int depth) {
+                      if (depth > 3 || out.size() >= 250) return;
+                      Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, parentDocId);
+                      Cursor cur = null;
+                      try {
+                          cur = cr.query(children, new String[]{
+                              DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                              DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                              DocumentsContract.Document.COLUMN_MIME_TYPE,
+                              DocumentsContract.Document.COLUMN_SIZE,
+                              DocumentsContract.Document.COLUMN_LAST_MODIFIED
+                          }, null, null, null);
+                          if (cur == null) return;
+                          while (cur.moveToNext() && out.size() < 250) {
+                              String docId = cur.getString(0);
+                              String name = cur.getString(1);
+                              String mime = cur.getString(2);
+                              long size = cur.getLong(3);
+                              long mod = cur.getLong(4);
+                              if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                                  collectSdDocs(cr, tree, docId, pref, seen, out, depth + 1);
+                              } else if (name != null && matchesFormat(name, pref)) {
+                                  Uri docUri = DocumentsContract.buildDocumentUriUsingTree(tree, docId);
+                                  String key = "sd:" + name + ":" + size;
+                                  JSONObject it = new JSONObject();
+                                  it.put("id", docUri.toString());
+                                  it.put("name", name);
+                                  it.put("source", "sd");
+                                  it.put("isRaw", name.toLowerCase(Locale.US).endsWith(".arw") || name.toLowerCase(Locale.US).endsWith(".dng"));
+                                  it.put("sizeBytes", size);
+                                  it.put("dateMs", mod);
+                                  it.put("url", docUri.toString());
+                                  it.put("imported", seen.contains(key));
+                                  out.add(it);
+                              }
+                          }
+                      } catch (Exception ignored) {
+                      } finally {
+                          if (cur != null) try { cur.close(); } catch (Exception ignored) {}
+                      }
+                  }
+
+                  public static void requestLiveView(final Context ctx, final boolean enable) {
+                      liveViewActive = enable;
+                      SonyImportService svc = instance;
+                      if (enable) {
+                          if (svc != null) svc.startLiveViewLoop();
+                          else {
+                              actionExec.execute(new Runnable() {
+                                  @Override
+                                  public void run() {
+                                      if (!discoverWifiCamera()) return;
+                                      if (instance != null) instance.startLiveViewLoop();
+                                  }
+                              });
+                          }
+                      } else {
+                          if (svc != null) svc.stopLiveViewLoop();
+                          actionExec.execute(new Runnable() {
+                              @Override
+                              public void run() {
+                                  if (wifiCameraEndpoint != null) {
+                                      sonyJsonRpc(wifiCameraEndpoint, "stopLiveview", new JSONArray());
+                                  }
+                              }
+                          });
+                      }
+                  }
+
+                  public static void triggerShutterAsync(final Context ctx) {
+                      actionExec.execute(new Runnable() {
+                          @Override
+                          public void run() {
+                              SonyImportService svc = instance;
+                              if (svc != null && "usb-ptp".equals(activeLink)) {
+                                  svc.triggerPtpShutter();
+                                  return;
+                              }
+                              if (wifiCameraEndpoint == null && !discoverWifiCamera()) {
+                                  emitStatus(ctx, "No camera connected for remote shutter");
+                                  return;
+                              }
+                              try {
+                                  sonyJsonRpc(wifiCameraEndpoint, "startRecMode", new JSONArray());
+                                  JSONObject res = sonyJsonRpc(wifiCameraEndpoint, "actTakePicture", new JSONArray());
+                                  if (res != null && res.has("result")) {
+                                      JSONArray urls = res.getJSONArray("result").optJSONArray(0);
+                                      if (urls != null) {
+                                          for (int i = 0; i < urls.length(); i++) {
+                                              String u = urls.optString(i, "");
+                                              if (!u.isEmpty()) {
+                                                  byte[] jpg = httpGetBytes(u, 15000);
+                                                  if (jpg != null && jpg.length > 0) {
+                                                      String fname = "A6400_" + System.currentTimeMillis() + ".JPG";
+                                                      queueSpoolBytes(ctx, fname, "image/jpeg", "wifi", jpg, "wifi:" + u);
+                                                  }
+                                              }
+                                          }
+                                      }
+                                  }
+                              } catch (Exception e) {
+                                  emitStatus(ctx, "Shutter failed: " + e.getMessage());
+                              }
+                          }
+                      });
+                  }
+
+                  // ---------------- Sony ScalarWebAPI Wi-Fi helpers ----------------
+                  private static boolean discoverWifiCamera() {
+                      if (wifiCameraEndpoint != null) {
+                          if (sonyJsonRpc(wifiCameraEndpoint, "getVersions", new JSONArray()) != null) return true;
+                          wifiCameraEndpoint = null;
+                          wifiAvEndpoint = null;
+                      }
+                      String[] directCands = new String[]{
+                          "http://192.168.122.1:8080/sony/camera",
+                          "http://192.168.122.1:10000/sony/camera"
+                      };
+                      for (String ep : directCands) {
+                          if (sonyJsonRpc(ep, "getVersions", new JSONArray()) != null) {
+                              wifiCameraEndpoint = ep;
+                              wifiAvEndpoint = ep.replace("/camera", "/avContent");
+                              return true;
+                          }
+                      }
+                      String ddUrl = ssdpDiscoverDdXml();
+                      if (ddUrl != null) {
+                          byte[] xmlBytes = httpGetBytes(ddUrl, 2500);
+                          if (xmlBytes != null) {
+                              String xml = new String(xmlBytes, StandardCharsets.UTF_8);
+                              String base = parseXmlTag(xml, "av:X_ScalarWebAPI_ActionList_URL");
+                              if (base != null && !base.isEmpty()) {
+                                  if (!base.endsWith("/")) base += "/";
+                                  wifiCameraEndpoint = base + "camera";
+                                  wifiAvEndpoint = base + "avContent";
+                                  return true;
+                              }
+                          }
+                      }
+                      return false;
+                  }
+
+                  private static String ssdpDiscoverDdXml() {
+                      DatagramSocket sock = null;
+                      try {
+                          sock = new DatagramSocket();
+                          sock.setSoTimeout(1200);
+                          String msg = "M-SEARCH * HTTP/1.1\\r\\n"
+                              + "HOST: 239.255.255.250:1900\\r\\n"
+                              + "MAN: \\\"ssdp:discover\\\"\\r\\n"
+                              + "MX: 1\\r\\n"
+                              + "ST: urn:schemas-sony-com:service:ScalarWebAPI:1\\r\\n\\r\\n";
+                          byte[] send = msg.getBytes(StandardCharsets.UTF_8);
+                          InetAddress group = InetAddress.getByName("239.255.255.250");
+                          sock.send(new DatagramPacket(send, send.length, group, 1900));
+                          byte[] buf = new byte[2048];
+                          DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                          sock.receive(pkt);
+                          String resp = new String(pkt.getData(), 0, pkt.getLength(), StandardCharsets.UTF_8);
+                          for (String line : resp.split("\\r?\\n")) {
+                              if (line.toLowerCase(Locale.US).startsWith("location:")) {
+                                  return line.substring(9).trim();
+                              }
+                          }
+                      } catch (Exception ignored) {
+                      } finally {
+                          if (sock != null) try { sock.close(); } catch (Exception ignored) {}
+                      }
+                      return null;
+                  }
+
+                  private static String parseXmlTag(String xml, String tag) {
+                      String open = "<" + tag + ">";
+                      String close = "</" + tag + ">";
+                      int a = xml.indexOf(open);
+                      if (a < 0) return null;
+                      int b = xml.indexOf(close, a + open.length());
+                      if (b < 0) return null;
+                      return xml.substring(a + open.length(), b).trim();
+                  }
+
+                  private static JSONObject sonyJsonRpc(String endpoint, String method, JSONArray params) {
+                      HttpURLConnection conn = null;
+                      try {
+                          JSONObject req = new JSONObject();
+                          req.put("method", method);
+                          req.put("params", params != null ? params : new JSONArray());
+                          req.put("id", 1);
+                          req.put("version", "1.0");
+                          byte[] body = req.toString().getBytes(StandardCharsets.UTF_8);
+                          conn = (HttpURLConnection) new URL(endpoint).openConnection();
+                          conn.setRequestMethod("POST");
+                          conn.setDoOutput(true);
+                          conn.setConnectTimeout(2000);
+                          conn.setReadTimeout(method.equals("getEvent") ? 12000 : 4000);
+                          conn.setRequestProperty("Content-Type", "application/json");
+                          OutputStream os = conn.getOutputStream();
+                          os.write(body);
+                          os.close();
+                          if (conn.getResponseCode() != 200) return null;
+                          byte[] resp = readAllBytes(conn.getInputStream());
+                          return new JSONObject(new String(resp, StandardCharsets.UTF_8));
+                      } catch (Exception e) {
+                          return null;
+                      } finally {
+                          if (conn != null) conn.disconnect();
+                      }
+                  }
+
+                  private static byte[] httpGetBytes(String urlStr, int timeoutMs) {
+                      HttpURLConnection conn = null;
+                      try {
+                          conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                          conn.setConnectTimeout(Math.min(3500, timeoutMs));
+                          conn.setReadTimeout(timeoutMs);
+                          if (conn.getResponseCode() != 200) return null;
+                          return readAllBytes(conn.getInputStream());
+                      } catch (Exception e) {
+                          return null;
+                      } finally {
+                          if (conn != null) conn.disconnect();
+                      }
+                  }
+
+                  private static byte[] readAllBytes(File f) throws Exception {
+                      FileInputStream fis = new FileInputStream(f);
+                      try { return readAllBytes(fis); } finally { fis.close(); }
+                  }
+
+                  private static byte[] readAllBytes(InputStream is) throws Exception {
+                      ByteArrayOutputStream baos = new ByteArrayOutputStream(8192);
+                      byte[] buf = new byte[16384];
+                      int n;
+                      while ((n = is.read(buf)) >= 0) {
+                          if (n > 0) baos.write(buf, 0, n);
+                      }
+                      return baos.toByteArray();
+                  }
+
+                  // ---------------- Service lifecycle ----------------
+                  @Override
+                  public void onCreate() {
+                      super.onCreate();
+                      instance = this;
+                      nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                      ensureChannel();
+                      IntentFilter f = new IntentFilter();
+                      f.addAction(UsbManager.ACTION_USB_DEVICE_DETACHED);
+                      f.addAction(ACTION_USB_PERM);
+                      if (Build.VERSION.SDK_INT >= 33) {
+                          registerReceiver(usbReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+                      } else {
+                          registerReceiver(usbReceiver, f);
+                      }
+                  }
+
+                  private void ensureChannel() {
+                      if (Build.VERSION.SDK_INT >= 26 && nm != null) {
+                          NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "Sony a6400 Sync", NotificationManager.IMPORTANCE_LOW);
+                          ch.setDescription("Keeps FilmSim Pocket connected to your Sony a6400 in the background.");
+                          ch.setShowBadge(false);
+                          ch.setSound(null, null);
+                          nm.createNotificationChannel(ch);
+                      }
+                  }
+
+                  private void acquireLocks() {
+                      try {
+                          if (wakeLock == null) {
+                              PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                              if (pm != null) {
+                                  wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "FilmSimPocket:SonySync");
+                                  wakeLock.setReferenceCounted(false);
+                              }
+                          }
+                          if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire(4L * 60L * 60L * 1000L);
+                      } catch (Exception ignored) {}
+                      try {
+                          if (wifiLock == null) {
+                              WifiManager wm = (WifiManager) getApplicationContext().getSystemService(WIFI_SERVICE);
+                              if (wm != null) {
+                                  wifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "FilmSimPocket:SonyWifi");
+                                  wifiLock.setReferenceCounted(false);
+                              }
+                          }
+                          if (wifiLock != null && !wifiLock.isHeld()) wifiLock.acquire();
+                      } catch (Exception ignored) {}
+                  }
+
+                  private void releaseLocks() {
+                      try { if (wakeLock != null && wakeLock.isHeld()) wakeLock.release(); } catch (Exception ignored) {}
+                      try { if (wifiLock != null && wifiLock.isHeld()) wifiLock.release(); } catch (Exception ignored) {}
+                  }
+
+                  private Notification buildNotification(String text) {
+                      Intent openApp = new Intent(this, MainActivity.class);
+                      openApp.setFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                      int pFlags = Build.VERSION.SDK_INT >= 23
+                          ? (PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE)
+                          : PendingIntent.FLAG_UPDATE_CURRENT;
+                      PendingIntent pi = PendingIntent.getActivity(this, 10, openApp, pFlags);
+                      Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                          ? new Notification.Builder(this, CHANNEL_ID)
+                          : new Notification.Builder(this);
+                      b.setContentTitle(connected ? ("Sony Sync · " + (cameraName.isEmpty() ? "Connected" : cameraName)) : "Sony a6400 Sync")
+                          .setContentText(text != null && !text.isEmpty() ? text : "Listening for camera photos…")
+                          .setSmallIcon(android.R.drawable.ic_menu_camera)
+                          .setOngoing(true)
+                          .setOnlyAlertOnce(true)
+                          .setContentIntent(pi);
+                      if (Build.VERSION.SDK_INT >= 31) {
+                          b.setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE);
+                      }
+                      return b.build();
+                  }
+
+                  private void updateNotification(String text) {
+                      try {
+                          if (nm != null) nm.notify(NOTIF_ID, buildNotification(text));
+                      } catch (Exception ignored) {}
+                  }
+
+                  private void enterForeground(String text) {
+                      Notification n = buildNotification(text);
+                      try {
+                          if (Build.VERSION.SDK_INT >= 29) {
+                              int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
+                              if (Build.VERSION.SDK_INT >= 34) {
+                                  fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE;
+                              }
+                              startForeground(NOTIF_ID, n, fgsType);
+                          } else {
+                              startForeground(NOTIF_ID, n);
+                          }
+                      } catch (Exception e) {
+                          try { startForeground(NOTIF_ID, n); } catch (Exception ignored) {}
+                      }
+                  }
+
+                  @Override
+                  public int onStartCommand(Intent intent, int flags, int startId) {
+                      String action = intent != null ? intent.getAction() : ACTION_START;
+                      if (ACTION_STOP.equals(action)) {
+                          stopFlag.set(true);
+                          stopLiveViewLoop();
+                          closePtp();
+                          serviceRunning = false;
+                          connected = false;
+                          activeLink = "none";
+                          cameraName = "";
+                          releaseLocks();
+                          emitStatus(this, "Service stopped");
+                          try {
+                              if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE);
+                              else stopForeground(true);
+                          } catch (Exception ignored) {}
+                          stopSelf();
+                          return START_NOT_STICKY;
+                      }
+                      if (intent != null && intent.hasExtra(EXTRA_CONFIG)) {
+                          saveConfigJson(this, intent.getStringExtra(EXTRA_CONFIG));
+                      }
+                      if (ACTION_IMPORT_ITEMS.equals(action)) {
+                          enterForeground("Importing selected photos…");
+                          acquireLocks();
+                          final String src = intent != null ? intent.getStringExtra(EXTRA_SOURCE) : "auto";
+                          final String itemsJson = intent != null ? intent.getStringExtra(EXTRA_ITEMS) : "[]";
+                          actionExec.execute(new Runnable() {
+                              @Override
+                              public void run() {
+                                  runBatchImport(src, itemsJson);
+                                  if (!serviceRunning) {
+                                      releaseLocks();
+                                      try {
+                                          if (Build.VERSION.SDK_INT >= 24) stopForeground(STOP_FOREGROUND_REMOVE);
+                                          else stopForeground(true);
+                                      } catch (Exception ignored) {}
+                                      stopSelf();
+                                  }
+                              }
+                          });
+                          return START_STICKY;
+                      }
+                      if (ACTION_UPDATE_CONFIG.equals(action)) {
+                          if (serviceRunning) emitStatus(this, null);
+                          return START_STICKY;
+                      }
+                      serviceRunning = true;
+                      stopFlag.set(false);
+                      acquireLocks();
+                      enterForeground("Waiting for Sony a6400 (Wi-Fi / USB)…");
+                      emitStatus(this, "Waiting for Sony a6400 (Wi-Fi / USB)…");
+                      startWorkerIfNeeded();
+                      return START_STICKY;
+                  }
+
+                  private void startWorkerIfNeeded() {
+                      if (workerThread != null && workerThread.isAlive()) return;
+                      workerThread = new Thread(new Runnable() {
+                          @Override
+                          public void run() {
+                              runWatchLoop();
+                          }
+                      }, "SonyImportWatcher");
+                      workerThread.start();
+                  }
+
+                  private void runWatchLoop() {
+                      long lastMtpPoll = 0L;
+                      long lastSdPoll = 0L;
+                      long lastWifiListPoll = 0L;
+                      while (!stopFlag.get()) {
+                          try {
+                              JSONObject cfg = loadConfig(this);
+                              String mode = cfg.optString("mode", "auto");
+                              String pref = cfg.optString("format", "raw+jpg");
+
+                              // 1. Check wired Sony USB camera first (supports TRUE .ARW RAW + live shutter pull!)
+                              if ("auto".equals(mode) || "usb".equals(mode)) {
+                                  UsbDevice usbDev = findSonyUsbDevice(this);
+                                  if (usbDev != null) {
+                                      if (tryHandleUsbPtpAndPoll(usbDev, pref)) {
+                                          Thread.sleep(260L);
+                                          continue;
+                                      }
+                                      long now = System.currentTimeMillis();
+                                      if (now - lastMtpPoll > 1800L) {
+                                          lastMtpPoll = now;
+                                          pollUsbMtpNewFiles(usbDev, pref);
+                                      }
+                                      Thread.sleep(450L);
+                                      continue;
+                                  } else {
+                                      closePtp();
+                                  }
+                              }
+
+                              // 2. Check Wi-Fi Sony a6400 (Ctrl w/ Smartphone / Send to Smartphone)
+                              if ("auto".equals(mode) || "wifi".equals(mode)) {
+                                  if (discoverWifiCamera()) {
+                                      if (!"wifi".equals(activeLink) || !connected) {
+                                          connected = true;
+                                          activeLink = "wifi";
+                                          cameraName = "Sony a6400 (Wi-Fi)";
+                                          String pSize = cfg.optString("wifiPostviewSize", "Original");
+                                          sonyJsonRpc(wifiCameraEndpoint, "startRecMode", new JSONArray());
+                                          sonyJsonRpc(wifiCameraEndpoint, "setPostviewImageSize", new JSONArray().put(pSize));
+                                          emitStatus(this, "Listening to Sony a6400 over Wi-Fi…");
+                                      }
+                                      // Long-poll getEvent for instant shutter snap pulls
+                                      pollWifiEventOnce();
+                                      long now = System.currentTimeMillis();
+                                      if (now - lastWifiListPoll > 3000L && wifiAvEndpoint != null) {
+                                          lastWifiListPoll = now;
+                                          pollWifiNewContentOnce();
+                                      }
+                                      continue;
+                                  }
+                              }
+
+                              // 3. Check SD card reader SAF folder watcher
+                              if (("auto".equals(mode) || "sd".equals(mode)) && !getSdTreeUri(this).isEmpty()) {
+                                  long now = System.currentTimeMillis();
+                                  if (now - lastSdPoll > 2500L) {
+                                      lastSdPoll = now;
+                                      if (!"sd".equals(activeLink) || !connected) {
+                                          connected = true;
+                                          activeLink = "sd";
+                                          cameraName = "SD Card Reader";
+                                          emitStatus(this, "Watching SD folder for new photos…");
+                                      }
+                                      pollSdTreeNewFiles(pref);
+                                  }
+                                  Thread.sleep(600L);
+                                  continue;
+                              }
+
+                              if (connected) {
+                                  connected = false;
+                                  activeLink = "none";
+                                  cameraName = "";
+                                  emitStatus(this, "Waiting for Sony a6400 (Wi-Fi / USB)…");
+                              }
+                              Thread.sleep(1500L);
+                          } catch (InterruptedException ie) {
+                              break;
+                          } catch (Exception e) {
+                              try { Thread.sleep(1200L); } catch (InterruptedException ignored) { break; }
+                          }
+                      }
+                  }
+
+                  private void pollWifiEventOnce() {
+                      if (wifiCameraEndpoint == null) return;
+                      JSONObject ev = sonyJsonRpc(wifiCameraEndpoint, "getEvent", new JSONArray().put(true));
+                      if (ev == null) ev = sonyJsonRpc(wifiCameraEndpoint, "getEvent", new JSONArray().put(false));
+                      if (ev == null || !ev.has("result")) return;
+                      JSONArray arr = ev.optJSONArray("result");
+                      if (arr == null || arr.length() <= 5) return;
+                      JSONArray takeArr = arr.optJSONArray(5);
+                      if (takeArr == null) return;
+                      Set<String> seen = loadSeenIds(this);
+                      for (int i = 0; i < takeArr.length(); i++) {
+                          JSONObject item = takeArr.optJSONObject(i);
+                          if (item == null) continue;
+                          JSONArray urls = item.optJSONArray("takePictureUrl");
+                          if (urls == null) continue;
+                          for (int u = 0; u < urls.length(); u++) {
+                              String url = urls.optString(u, "");
+                              if (url.isEmpty() || seen.contains("wifi:" + url)) continue;
+                              byte[] jpg = httpGetBytes(url, 15000);
+                              if (jpg != null && jpg.length > 0) {
+                                  queueSpoolBytes(this, "A6400_" + System.currentTimeMillis() + ".JPG", "image/jpeg", "wifi", jpg, "wifi:" + url);
+                              }
+                          }
+                      }
+                  }
+
+                  private void pollWifiNewContentOnce() {
+                      JSONObject res = sonyJsonRpc(wifiAvEndpoint, "getContentList",
+                          new JSONArray().put(new JSONObject()
+                              .put("uri", "storage:memoryCard1")
+                              .put("stIdx", 0)
+                              .put("cnt", 5)
+                              .put("view", "flat")
+                              .put("sort", "descending")));
+                      if (res == null || !res.has("result")) return;
+                      JSONArray list = res.optJSONArray("result").optJSONArray(0);
+                      if (list == null) return;
+                      Set<String> seen = loadSeenIds(this);
+                      for (int i = 0; i < list.length(); i++) {
+                          JSONObject c = list.optJSONObject(i);
+                          if (c == null) continue;
+                          String uri = c.optString("uri", "");
+                          String key = "wifi:" + uri;
+                          if (seen.contains(key)) continue;
+                          JSONObject content = c.optJSONObject("content");
+                          if (content == null) continue;
+                          JSONArray orig = content.optJSONArray("original");
+                          String url = (orig != null && orig.length() > 0 && orig.optJSONObject(0) != null)
+                              ? orig.optJSONObject(0).optString("url", "")
+                              : "";
+                          if (url.isEmpty()) continue;
+                          byte[] jpg = httpGetBytes(url, 15000);
+                          if (jpg != null && jpg.length > 0) {
+                              String fileNo = c.optString("fileNo", "A6400_" + System.currentTimeMillis());
+                              String fname = fileNo.toUpperCase(Locale.US).endsWith(".JPG") ? fileNo : (fileNo + ".JPG");
+                              queueSpoolBytes(this, fname, "image/jpeg", "wifi", jpg, key);
+                          }
+                      }
+                  }
+
+                  // ---------------- Sony USB PC Remote PTP Tether (TRUE .ARW RAW in RAM!) ----------------
+                  private boolean ensureUsbPerm(UsbManager um, UsbDevice dev) {
+                      if (um.hasPermission(dev)) return true;
+                      if (!usbPermRequested) {
+                          usbPermRequested = true;
+                          try {
+                              int pFlags = Build.VERSION.SDK_INT >= 31
+                                  ? (PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_MUTABLE)
+                                  : PendingIntent.FLAG_UPDATE_CURRENT;
+                              PendingIntent pi = PendingIntent.getBroadcast(this, 0, new Intent(ACTION_USB_PERM), pFlags);
+                              um.requestPermission(dev, pi);
+                              emitStatus(this, "Approve USB permission for Sony a6400");
+                          } catch (Exception ignored) {}
+                      }
+                      return false;
+                  }
+
+                  private void closePtp() {
+                      synchronized (usbLock) {
+                          ptpSessionOpen = 0;
+                          if (ptpConn != null) {
+                              try {
+                                  if (ptpIface != null) ptpConn.releaseInterface(ptpIface);
+                              } catch (Exception ignored) {}
+                              try { ptpConn.close(); } catch (Exception ignored) {}
+                          }
+                          ptpConn = null;
+                          ptpIface = null;
+                          ptpIn = null;
+                          ptpOut = null;
+                      }
+                  }
+
+                  private boolean openSonyPtpSession(UsbDevice dev) {
+                      synchronized (usbLock) {
+                          if (ptpConn != null && ptpSessionOpen == 2) return true;
+                          closePtp();
+                          UsbManager um = (UsbManager) getSystemService(Context.USB_SERVICE);
+                          if (um == null || !ensureUsbPerm(um, dev)) return false;
+                          UsbInterface imgIface = null;
+                          UsbEndpoint inEp = null, outEp = null;
+                          for (int i = 0; i < dev.getInterfaceCount(); i++) {
+                              UsbInterface iface = dev.getInterface(i);
+                              if (iface.getInterfaceClass() == UsbConstants.USB_CLASS_STILL_IMAGE) {
+                                  UsbEndpoint ci = null, co = null;
+                                  for (int e = 0; e < iface.getEndpointCount(); e++) {
+                                      UsbEndpoint ep = iface.getEndpoint(e);
+                                      if (ep.getType() == UsbConstants.USB_ENDPOINT_XFER_BULK) {
+                                          if (ep.getDirection() == UsbConstants.USB_DIR_IN) ci = ep;
+                                          else co = ep;
+                                      }
+                                  }
+                                  if (ci != null && co != null) {
+                                      imgIface = iface;
+                                      inEp = ci;
+                                      outEp = co;
+                                      break;
+                                  }
+                              }
+                          }
+                          if (imgIface == null) return false;
+                          UsbDeviceConnection conn = um.openDevice(dev);
+                          if (conn == null) return false;
+                          if (!conn.claimInterface(imgIface, true)) {
+                              conn.close();
+                              return false;
+                          }
+                          ptpConn = conn;
+                          ptpIface = imgIface;
+                          ptpIn = inEp;
+                          ptpOut = outEp;
+                          ptpTxId.set(1);
+
+                          // OpenSession(1)
+                          ptpCommand(0x1002, new int[]{ 1 });
+                          // Sony PC Remote SDIO_Connect phases 1 -> 2 -> 3
+                          int r1 = ptpCommand(0x9201, new int[]{ 1, 0, 0 });
+                          int r2 = ptpCommand(0x9201, new int[]{ 2, 0, 0 });
+                          if (r1 != 0x2001 && r2 != 0x2001) {
+                              // Camera is in MTP mode, not PC Remote
+                              closePtp();
+                              return false;
+                          }
+                          ptpCommand(0x9202, new int[]{ 0x00C8 }); // SDIO_GetExtDeviceInfo
+                          ptpCommand(0x9201, new int[]{ 3, 0, 0 });
+                          ptpSessionOpen = 2;
+                          connected = true;
+                          activeLink = "usb-ptp";
+                          cameraName = "Sony a6400 (USB PC Remote)";
+                          emitStatus(this, "USB PC Remote ready — snap shutter for instant RAW/JPG");
+                          return true;
+                      }
+                  }
+
+                  private int ptpCommand(int opCode, int[] params) {
+                      return ptpCommandWithData(opCode, params, null, null);
+                  }
+
+                  private int ptpCommandWithData(int opCode, int[] params, byte[] outData, ByteArrayOutputStream inData) {
+                      synchronized (usbLock) {
+                          if (ptpConn == null || ptpIn == null || ptpOut == null) return -1;
+                          int tx = ptpTxId.getAndIncrement();
+                          int pLen = params != null ? params.length : 0;
+                          ByteBuffer cmd = ByteBuffer.allocate(12 + pLen * 4).order(ByteOrder.LITTLE_ENDIAN);
+                          cmd.putInt(12 + pLen * 4);
+                          cmd.putShort((short) 1); // Command container
+                          cmd.putShort((short) opCode);
+                          cmd.putInt(tx);
+                          for (int i = 0; i < pLen; i++) cmd.putInt(params[i]);
+                          byte[] cb = cmd.array();
+                          if (ptpConn.bulkTransfer(ptpOut, cb, cb.length, 3000) < 0) return -1;
+
+                          if (outData != null) {
+                              ByteBuffer db = ByteBuffer.allocate(12 + outData.length).order(ByteOrder.LITTLE_ENDIAN);
+                              db.putInt(12 + outData.length);
+                              db.putShort((short) 2); // Data container
+                              db.putShort((short) opCode);
+                              db.putInt(tx);
+                              db.put(outData);
+                              byte[] dBytes = db.array();
+                              if (ptpConn.bulkTransfer(ptpOut, dBytes, dBytes.length, 4000) < 0) return -1;
+                          }
+
+                          byte[] buf = new byte[16384];
+                          while (true) {
+                              int n = ptpConn.bulkTransfer(ptpIn, buf, buf.length, 4500);
+                              if (n < 12) return -1;
+                              ByteBuffer hdr = ByteBuffer.wrap(buf, 0, 12).order(ByteOrder.LITTLE_ENDIAN);
+                              int totalLen = hdr.getInt();
+                              int type = hdr.getShort() & 0xFFFF;
+                              int code = hdr.getShort() & 0xFFFF;
+                              if (type == 2) {
+                                  if (inData != null && n > 12) inData.write(buf, 12, n - 12);
+                                  int received = n;
+                                  while (received < totalLen) {
+                                      int r = ptpConn.bulkTransfer(ptpIn, buf, buf.length, 6000);
+                                      if (r <= 0) break;
+                                      if (inData != null) inData.write(buf, 0, r);
+                                      received += r;
+                                  }
+                              } else if (type == 3) {
+                                  return code;
+                              } else {
+                                  return -1;
+                              }
+                          }
+                      }
+                  }
+
+                  private boolean streamPtpObjectToSpool(int handle, String filename, String mime, String pref) {
+                      if (!matchesFormat(filename, pref)) return false;
+                      synchronized (usbLock) {
+                          if (ptpConn == null || ptpIn == null || ptpOut == null) return false;
+                          int tx = ptpTxId.getAndIncrement();
+                          ByteBuffer cmd = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN);
+                          cmd.putInt(16).putShort((short) 1).putShort((short) 0x1009).putInt(tx).putInt(handle);
+                          if (ptpConn.bulkTransfer(ptpOut, cmd.array(), 16, 4000) < 0) return false;
+
+                          File dir = getSpoolDir(this);
+                          String id = "sony_" + System.currentTimeMillis() + "_" + Math.abs(filename.hashCode() % 10000);
+                          File tmp = new File(dir, id + ".tmp");
+                          File bin = new File(dir, id + ".bin");
+                          File meta = new File(dir, id + ".meta.json");
+                          FileOutputStream fos = null;
+                          try {
+                              fos = new FileOutputStream(tmp);
+                              byte[] buf = new byte[32768];
+                              long written = 0L;
+                              boolean gotResp = false;
+                              while (!gotResp) {
+                                  int n = ptpConn.bulkTransfer(ptpIn, buf, buf.length, 15000);
+                                  if (n < 12) break;
+                                  ByteBuffer hdr = ByteBuffer.wrap(buf, 0, 12).order(ByteOrder.LITTLE_ENDIAN);
+                                  int totalLen = hdr.getInt();
+                                  int type = hdr.getShort() & 0xFFFF;
+                                  if (type == 2) {
+                                      if (n > 12) {
+                                          fos.write(buf, 12, n - 12);
+                                          written += (n - 12);
+                                      }
+                                      long received = n;
+                                      while (received < totalLen) {
+                                          int r = ptpConn.bulkTransfer(ptpIn, buf, buf.length, 15000);
+                                          if (r <= 0) break;
+                                          fos.write(buf, 0, r);
+                                          written += r;
+                                          received += r;
+                                      }
+                                  } else if (type == 3) {
+                                      gotResp = true;
+                                  }
+                              }
+                              fos.flush();
+                              fos.close();
+                              fos = null;
+                              if (written > 1024 && tmp.renameTo(bin)) {
+                                  finalizeSpoolMeta(this, id, filename, mime, "usb-ptp", written, meta, "");
+                                  return true;
+                              }
+                              tmp.delete();
+                          } catch (Exception e) {
+                              try { tmp.delete(); } catch (Exception ignored) {}
+                          } finally {
+                              if (fos != null) try { fos.close(); } catch (Exception ignored) {}
+                          }
+                      }
+                      return false;
+                  }
+
+                  private boolean tryHandleUsbPtpAndPoll(UsbDevice dev, String pref) {
+                      if (!openSonyPtpSession(dev)) return false;
+                      ByteArrayOutputStream props = new ByteArrayOutputStream(8192);
+                      int rc = ptpCommandWithData(0x9209, null, null, props);
+                      if (rc != 0x2001) {
+                          closePtp();
+                          return false;
+                      }
+                      byte[] pd = props.toByteArray();
+                      if (isSonyObjectInRamReady(pd)) {
+                          ByteArrayOutputStream oi = new ByteArrayOutputStream(512);
+                          if (ptpCommandWithData(0x1008, new int[]{ 0xFFFFC001 }, null, oi) == 0x2001) {
+                              byte[] ob = oi.toByteArray();
+                              int fmt = ob.length >= 6 ? ((ob[4] & 0xFF) | ((ob[5] & 0xFF) << 8)) : 0x3801;
+                              boolean isRaw = (fmt == 0xB101 || fmt == 0xB102);
+                              String ext = isRaw ? ".ARW" : ".JPG";
+                              String fname = "A6400_" + System.currentTimeMillis() + ext;
+                              streamPtpObjectToSpool(0xFFFFC001, fname, isRaw ? "image/x-sony-arw" : "image/jpeg", pref);
+                          }
+                      }
+                      return true;
+                  }
+
+                  private static boolean isSonyObjectInRamReady(byte[] data) {
+                      // Scans Sony SDIO_GetAllExtDevicePropInfo for property code 0xD215 (ObjectInRam) >= 0x8000
+                      if (data == null || data.length < 16) return false;
+                      for (int i = 0; i + 10 < data.length; i++) {
+                          if ((data[i] & 0xFF) == 0x15 && (data[i + 1] & 0xFF) == 0xD2) {
+                              int val = (data[i + 6] & 0xFF) | ((data[i + 7] & 0xFF) << 8);
+                              if (val >= 0x8000 && val < 0xFFFF) return true;
+                              int val2 = (data[i + 5] & 0xFF) | ((data[i + 6] & 0xFF) << 8);
+                              if (val2 >= 0x8000 && val2 < 0xFFFF) return true;
+                          }
+                      }
+                      return false;
+                  }
+
+                  private void triggerPtpShutter() {
+                      synchronized (usbLock) {
+                          if (ptpSessionOpen != 2) return;
+                          ByteBuffer halfDown = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort((short) 2);
+                          ByteBuffer fullDown = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort((short) 2);
+                          ByteBuffer up = ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort((short) 1);
+                          ptpCommandWithData(0x9207, new int[]{ 0xD2C1 }, halfDown.array(), null);
+                          try { Thread.sleep(160L); } catch (InterruptedException ignored) {}
+                          ptpCommandWithData(0x9207, new int[]{ 0xD2C2 }, fullDown.array(), null);
+                          try { Thread.sleep(120L); } catch (InterruptedException ignored) {}
+                          ptpCommandWithData(0x9207, new int[]{ 0xD2C2 }, up.array(), null);
+                          ptpCommandWithData(0x9207, new int[]{ 0xD2C1 }, up.array(), null);
+                      }
+                  }
+
+                  // ---------------- Wired USB MTP watcher ----------------
+                  private void pollUsbMtpNewFiles(UsbDevice dev, String pref) {
+                      UsbManager um = (UsbManager) getSystemService(Context.USB_SERVICE);
+                      if (um == null || !ensureUsbPerm(um, dev)) return;
+                      MtpDevice mtp = new MtpDevice(dev);
+                      UsbDeviceConnection conn = um.openDevice(dev);
+                      if (conn == null || !mtp.open(conn)) {
+                          if (conn != null) conn.close();
+                          return;
+                      }
+                      try {
+                          if (!"usb-mtp".equals(activeLink) || !connected) {
+                              connected = true;
+                              activeLink = "usb-mtp";
+                              cameraName = "Sony a6400 (USB MTP)";
+                              emitStatus(this, "USB MTP connected — watching for new RAW/JPG");
+                          }
+                          int[] storages = mtp.getStorageIds();
+                          if (storages == null) return;
+                          Set<String> seen = loadSeenIds(this);
+                          boolean firstScan = seen.isEmpty();
+                          for (int sid : storages) {
+                              int[] handles = mtp.getObjectHandles(sid, 0, 0);
+                              if (handles == null) continue;
+                              int start = Math.max(0, handles.length - 12);
+                              for (int i = start; i < handles.length; i++) {
+                                  int h = handles[i];
+                                  MtpObjectInfo info = mtp.getObjectInfo(h);
+                                  if (info == null || info.getName() == null) continue;
+                                  String name = info.getName();
+                                  if (!matchesFormat(name, pref)) continue;
+                                  String key = "usb:" + name + ":" + info.getCompressedSizeLong();
+                                  if (seen.contains(key)) continue;
+                                  if (firstScan && i < handles.length - 1) {
+                                      markSeenId(this, key);
+                                      continue;
+                                  }
+                                  importMtpHandle(mtp, h, name, key);
+                              }
+                          }
+                      } catch (Exception ignored) {
+                      } finally {
+                          try { mtp.close(); } catch (Exception ignored) {}
+                      }
+                  }
+
+                  private void importMtpHandle(MtpDevice mtp, int handle, String name, String dedupKey) {
+                      File dir = getSpoolDir(this);
+                      String id = "sony_" + System.currentTimeMillis() + "_" + Math.abs(name.hashCode() % 10000);
+                      File bin = new File(dir, id + ".bin");
+                      File meta = new File(dir, id + ".meta.json");
+                      if (mtp.importFile(handle, bin.getAbsolutePath()) && bin.exists() && bin.length() > 0) {
+                          try {
+                              finalizeSpoolMeta(this, id, name, guessMime(name), "usb-mtp", bin.length(), meta, dedupKey);
+                          } catch (Exception ignored) {}
+                      } else {
+                          try { bin.delete(); } catch (Exception ignored) {}
+                      }
+                  }
+
+                  private void pollSdTreeNewFiles(String pref) {
+                      String uriStr = getSdTreeUri(this);
+                      if (uriStr == null || uriStr.isEmpty()) return;
+                      Uri tree = Uri.parse(uriStr);
+                      Set<String> seen = loadSeenIds(this);
+                      List<JSONObject> found = new ArrayList<>();
+                      collectSdDocs(getContentResolver(), tree, DocumentsContract.getTreeDocumentId(tree), pref, seen, found, 0);
+                      int imported = 0;
+                      for (JSONObject it : found) {
+                          if (it.optBoolean("imported", false)) continue;
+                          if (imported >= 5) break;
+                          String u = it.optString("url", "");
+                          String name = it.optString("name", "IMG.JPG");
+                          long sz = it.optLong("sizeBytes", 0);
+                          if (importSdUri(u, name, "sd:" + name + ":" + sz)) imported++;
+                      }
+                  }
+
+                  private boolean importSdUri(String uriStr, String name, String dedupKey) {
+                      InputStream is = null;
+                      FileOutputStream fos = null;
+                      File dir = getSpoolDir(this);
+                      String id = "sony_" + System.currentTimeMillis() + "_" + Math.abs(name.hashCode() % 10000);
+                      File tmp = new File(dir, id + ".tmp");
+                      File bin = new File(dir, id + ".bin");
+                      File meta = new File(dir, id + ".meta.json");
+                      try {
+                          is = getContentResolver().openInputStream(Uri.parse(uriStr));
+                          if (is == null) return false;
+                          fos = new FileOutputStream(tmp);
+                          byte[] buf = new byte[32768];
+                          long total = 0L;
+                          int n;
+                          while ((n = is.read(buf)) >= 0) {
+                              if (n > 0) { fos.write(buf, 0, n); total += n; }
+                          }
+                          fos.flush();
+                          fos.close();
+                          fos = null;
+                          if (total > 0 && tmp.renameTo(bin)) {
+                              finalizeSpoolMeta(this, id, name, guessMime(name), "sd", total, meta, dedupKey);
+                              return true;
+                          }
+                      } catch (Exception ignored) {
+                      } finally {
+                          if (is != null) try { is.close(); } catch (Exception ignored) {}
+                          if (fos != null) try { fos.close(); } catch (Exception ignored) {}
+                          if (tmp.exists()) try { tmp.delete(); } catch (Exception ignored) {}
+                      }
+                      return false;
+                  }
+
+                  private void runBatchImport(String source, String itemsJson) {
+                      try {
+                          JSONArray arr = new JSONArray(itemsJson);
+                          int total = arr.length();
+                          if (total == 0) return;
+                          MtpDevice mtp = null;
+                          UsbDeviceConnection conn = null;
+                          if ("usb".equals(source)) {
+                              UsbManager um = (UsbManager) getSystemService(Context.USB_SERVICE);
+                              UsbDevice dev = findSonyUsbDevice(this);
+                              if (um != null && dev != null && um.hasPermission(dev)) {
+                                  conn = um.openDevice(dev);
+                                  if (conn != null) {
+                                      mtp = new MtpDevice(dev);
+                                      if (!mtp.open(conn)) { mtp = null; conn.close(); conn = null; }
+                                  }
+                              }
+                          }
+                          try {
+                              for (int i = 0; i < total; i++) {
+                                  JSONObject it = arr.optJSONObject(i);
+                                  if (it == null) continue;
+                                  String name = it.optString("name", "A6400_" + i + ".JPG");
+                                  emitStatus(this, "Importing " + (i + 1) + "/" + total + ": " + name);
+                                  if ("wifi".equals(source)) {
+                                      String url = it.optString("url", "");
+                                      String id = it.optString("id", "wifi:" + url);
+                                      byte[] data = httpGetBytes(url, 20000);
+                                      if (data != null && data.length > 0) queueSpoolBytes(this, name, "image/jpeg", "wifi", data, id);
+                                  } else if ("sd".equals(source)) {
+                                      String url = it.optString("url", "");
+                                      long sz = it.optLong("sizeBytes", 0);
+                                      importSdUri(url, name, "sd:" + name + ":" + sz);
+                                  } else if ("usb".equals(source) && mtp != null) {
+                                      int handle = Integer.parseInt(it.optString("id", "0"));
+                                      long sz = it.optLong("sizeBytes", 0);
+                                      importMtpHandle(mtp, handle, name, "usb:" + name + ":" + sz);
+                                  }
+                              }
+                              emitStatus(this, "Imported " + total + " photo" + (total == 1 ? "" : "s"));
+                          } finally {
+                              if (mtp != null) try { mtp.close(); } catch (Exception ignored) {}
+                          }
+                      } catch (Exception e) {
+                          emitStatus(this, "Import error: " + e.getMessage());
+                      }
+                  }
+
+                  // ---------------- Sony LiveView MJPEG stream parser ----------------
+                  private void startLiveViewLoop() {
+                      if (liveViewThread != null && liveViewThread.isAlive()) return;
+                      liveViewStop.set(false);
+                      liveViewThread = new Thread(new Runnable() {
+                          @Override
+                          public void run() {
+                              if (wifiCameraEndpoint == null && !discoverWifiCamera()) return;
+                              sonyJsonRpc(wifiCameraEndpoint, "startRecMode", new JSONArray());
+                              JSONObject res = sonyJsonRpc(wifiCameraEndpoint, "startLiveview", new JSONArray());
+                              if (res == null || !res.has("result")) return;
+                              String lvUrl = res.optJSONArray("result").optString(0, "");
+                              if (lvUrl.isEmpty()) return;
+                              wifiLiveViewUrl = lvUrl;
+                              HttpURLConnection conn = null;
+                              BufferedInputStream bis = null;
+                              try {
+                                  conn = (HttpURLConnection) new URL(lvUrl).openConnection();
+                                  conn.setConnectTimeout(4000);
+                                  conn.setReadTimeout(5000);
+                                  bis = new BufferedInputStream(conn.getInputStream(), 65536);
+                                  byte[] common = new byte[8];
+                                  byte[] payload = new byte[128];
+                                  long lastEmit = 0L;
+                                  while (!liveViewStop.get()) {
+                                      if (!readFully(bis, common, 8)) break;
+                                      if ((common[0] & 0xFF) != 0xFF) continue;
+                                      int pType = common[1] & 0xFF;
+                                      if (!readFully(bis, payload, 128)) break;
+                                      int jpgLen = ((payload[4] & 0xFF) << 16) | ((payload[5] & 0xFF) << 8) | (payload[6] & 0xFF);
+                                      int padLen = payload[7] & 0xFF;
+                                      if (jpgLen <= 0 || jpgLen > 2_000_000) continue;
+                                      byte[] jpg = new byte[jpgLen];
+                                      if (!readFully(bis, jpg, jpgLen)) break;
+                                      if (padLen > 0) skipFully(bis, padLen);
+                                      if (pType == 0x01) {
+                                          long now = System.currentTimeMillis();
+                                          if (now - lastEmit >= 75L) { // ~13fps smooth without saturating WebView
+                                              lastEmit = now;
+                                              Listener l = listener;
+                                              if (l != null) l.onLiveViewFrame(Base64.encodeToString(jpg, Base64.NO_WRAP));
+                                          }
+                                      }
+                                  }
+                              } catch (Exception ignored) {
+                              } finally {
+                                  liveViewActive = false;
+                                  if (bis != null) try { bis.close(); } catch (Exception ignored) {}
+                                  if (conn != null) conn.disconnect();
+                              }
+                          }
+                      }, "SonyLiveView");
+                      liveViewThread.start();
+                  }
+
+                  private void stopLiveViewLoop() {
+                      liveViewStop.set(true);
+                      liveViewActive = false;
+                  }
+
+                  private static boolean readFully(InputStream is, byte[] buf, int len) throws Exception {
+                      int off = 0;
+                      while (off < len) {
+                          int n = is.read(buf, off, len - off);
+                          if (n < 0) return false;
+                          off += n;
+                      }
+                      return true;
+                  }
+
+                  private static void skipFully(InputStream is, int len) throws Exception {
+                      int left = len;
+                      while (left > 0) {
+                          long s = is.skip(left);
+                          if (s <= 0) {
+                              if (is.read() < 0) break;
+                              left--;
+                          } else {
+                              left -= (int) s;
+                          }
+                      }
+                  }
+
+                  @Override
+                  public void onDestroy() {
+                      stopFlag.set(true);
+                      stopLiveViewLoop();
+                      closePtp();
+                      serviceRunning = false;
+                      releaseLocks();
+                      try { unregisterReceiver(usbReceiver); } catch (Exception ignored) {}
+                      if (instance == this) instance = null;
+                      super.onDestroy();
+                  }
+
+                  @Override
+                  public IBinder onBind(Intent intent) {
+                      return null;
+                  }
+              }
+          """)
+          with open(sony_service_path, "w", encoding="utf-8") as f:
+              f.write(sony_service_code)
           PY
 
       - name: Build Debug APK

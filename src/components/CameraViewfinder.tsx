@@ -24,6 +24,7 @@ import {
   Timer,
   Upload,
   UserRound,
+  Wifi,
   X,
   Zap,
   ZapOff,
@@ -115,6 +116,8 @@ interface CameraViewfinderProps {
   bgPendingCount: number;
   onNativePendingChange: (count: number) => void;
   onToast: (text: string, tone?: 'info' | 'success' | 'warning' | 'error') => void;
+  onOpenSony?: () => void;
+  sonyState?: 'off' | 'running' | 'connected';
 }
 
 interface LensOption {
@@ -652,6 +655,8 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
   bgPendingCount,
   onNativePendingChange,
   onToast,
+  onOpenSony,
+  sonyState = 'off',
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -2987,24 +2992,49 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             </span>
           </div>
 
-          {/* Right: Clearly labeled Gallery shortcut (opens preferred Android Gallery app or picker) */}
-          <button
-            type="button"
-            onClick={() => {
-              setOptionsOpen(false);
-              setEvSliderOpen(false);
-              if (hasNativeGalleryBridge()) {
-                const opened = openPreferredGallery(preferredGalleryPackage);
-                if (opened) return;
-              }
-              onOpenGallery();
-            }}
-            aria-label="Open gallery"
-            className="vf-press min-h-[40px] px-2.5 sm:px-3 rounded-full bg-black/50 hover:bg-black/70 border border-white/15 text-[#f4f4f5] text-xs font-medium flex items-center gap-1.5 backdrop-blur-md whitespace-nowrap shrink-0"
-          >
-            <Images className="w-3.5 h-3.5 text-[#f6b73c] shrink-0" />
-            <span>Gallery</span>
-          </button>
+          {/* Right: Sony a6400 quick trigger + Gallery shortcut */}
+          <div className="flex items-center gap-1.5 shrink-0">
+            {onOpenSony && (
+              <button
+                type="button"
+                onClick={() => {
+                  setOptionsOpen(false);
+                  setEvSliderOpen(false);
+                  onOpenSony();
+                }}
+                aria-label="Sony a6400 sync"
+                title="Sony a6400 import & live auto-pull"
+                className="vf-press relative min-w-[40px] min-h-[40px] rounded-full bg-black/50 hover:bg-black/70 border border-white/15 text-[#f4f4f5] flex items-center justify-center backdrop-blur-md shrink-0"
+              >
+                <Wifi className={`w-4 h-4 ${sonyState === 'connected' ? 'text-emerald-400' : sonyState === 'running' ? 'text-[#e85d2a]' : 'text-white/90'}`} />
+                {sonyState !== 'off' && (
+                  <span
+                    aria-hidden="true"
+                    className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ring-1 ring-black/60 ${
+                      sonyState === 'connected' ? 'bg-emerald-400' : 'bg-[#e85d2a] animate-pulse'
+                    }`}
+                  />
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                setOptionsOpen(false);
+                setEvSliderOpen(false);
+                if (hasNativeGalleryBridge()) {
+                  const opened = openPreferredGallery(preferredGalleryPackage);
+                  if (opened) return;
+                }
+                onOpenGallery();
+              }}
+              aria-label="Open gallery"
+              className="vf-press min-h-[40px] px-2.5 sm:px-3 rounded-full bg-black/50 hover:bg-black/70 border border-white/15 text-[#f4f4f5] text-xs font-medium flex items-center gap-1.5 backdrop-blur-md whitespace-nowrap shrink-0"
+            >
+              <Images className="w-3.5 h-3.5 text-[#f6b73c] shrink-0" />
+              <span>Gallery</span>
+            </button>
+          </div>
         </div>
 
         {/* Dedicated thin secondary status strip below header — zero overlap on small phone widths */}

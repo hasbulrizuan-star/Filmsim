@@ -25,6 +25,7 @@ import {
   Sun,
   Triangle,
   Undo2,
+  Wifi,
   X,
   ZoomIn,
   ZoomOut,
@@ -50,6 +51,7 @@ import {
 import { MaskingPanel } from './components/MaskingPanel';
 import { BrushToolSettings, MaskOverlay } from './components/MaskOverlay';
 import { MeteringOverlay } from './components/MeteringOverlay';
+import { SonyImportModal } from './components/SonyImportModal';
 import { ToastStack } from './components/ToastStack';
 import { computeAutoEdit } from './engine/autoEdit';
 import {
@@ -66,6 +68,22 @@ import {
   saveBlobWithProgress,
 } from './engine/nativeSave';
 import { setNativeBackgroundProcessing } from './engine/nativeCamera';
+import {
+  ackSonySpoolFile,
+  DEFAULT_SONY_STATUS,
+  getSonyStatus,
+  hasSonyBridge,
+  listSonySpool,
+  loadSonySettings,
+  readSonySpoolFile,
+  saveSonySettings,
+  SonyConnectionStatus,
+  SonySettings,
+  startSonyService,
+  subscribeSonyPhotoReceived,
+  subscribeSonyStatus,
+  updateSonyServiceConfig,
+} from './engine/sonyCamera';
 import {
   BUILTIN_GRADING_PRESETS,
   BUILTIN_MASK_PRESETS,
@@ -390,8 +408,27 @@ export function App() {
     }>
   >([]);
   const finalProcessingRef = useRef(false);
-  const bgQueueRef = useRef<Array<{ file: File; profileId: FilmProfileId }>>([]);
+  const bgQueueRef = useRef<
+    Array<{
+      file: File;
+      profileId: FilmProfileId;
+      preset?: UserPreset | null;
+      applyAutoEdit?: boolean;
+    }>
+  >([]);
   const bgQueueRunningRef = useRef(false);
+
+  // Sony a6400 wireless/USB/SD background import state
+  const [sonyModalOpen, setSonyModalOpen] = useState(false);
+  const [sonySettings, setSonySettings] = useState<SonySettings>(() => loadSonySettings());
+  const [sonyStatus, setSonyStatus] = useState<SonyConnectionStatus>(DEFAULT_SONY_STATUS);
+  const sonySettingsRef = useRef<SonySettings>(sonySettings);
+  const sonyInFlightIdsRef = useRef<Set<string>>(new Set());
+  const sonyDrainingRef = useRef(false);
+  const userPresetsRef = useRef<UserPreset[]>(userPresets);
+  const finalOutputDirRef = useRef<string | null>(finalOutputDir);
+  const exportOptionsRef = useRef<ExportOptions>(initialAppSettings.exportOptions);
+  const lutsRef = useRef<LutData[]>(luts);
 
   const persistCameraModePatch = useCallback(
     (patch: {
@@ -1133,33 +1170,44 @@ export function App() {
         const createdMaskIds: string[] = [];
         let previewCanvas: HTMLCanvasElement | null = null;
         let fullCanvas: HTMLCanvasElement | null = null;
+        let renderCanvas: HTMLCanvasElement | null = null;
         let fullLinear: LinearHdrBuffer | undefined;
+        let renderLinear: LinearHdrBuffer | undefined;
         try {
           const decoded = await decodeImageFile(job.file);
           previewCanvas = decoded.previewCanvas;
           let effectiveBlob = decoded.exportBlob;
           let autoBase = decoded.autoBase;
-          const autoBaseEnabled = false;
+          let upgradedRaw = false;
+          const autoBaseEnabled = Boolean(job.preset?.autoBaseEnabled);
+          const maxEdge =
+            job.exportOpts.resize === 'original' ? undefined : Number(job.exportOpts.resize);
+          const useFullRaw = job.exportOpts.rawMode !== 'preview';
 
-          if (decoded.isRaw && decoded.rawSource === 'embedded') {
+          if (useFullRaw && decoded.isRaw && decoded.rawSource === 'embedded') {
             try {
               const upgraded = await upgradeRawToFullRes(job.file);
               if (upgraded) {
                 effectiveBlob = upgraded.exportBlob;
                 autoBase = upgraded.autoBase;
+                upgradedRaw = true;
               }
             } catch {
               // Keep embedded RAW preview
             }
           }
 
-          // Subject detection & smart exposure refinement now run asynchronously via LLM in edit mode
-
-          if (decoded.isRaw && decoded.rawSource === 'decoded') {
+          if (decoded.isRaw && decoded.rawSource === 'decoded' && decoded.linearPreview) {
             fullLinear = (await decodeRawLinearFullRes(job.file)) ?? decoded.linearPreview;
+            renderLinear = maxEdge ? buildCroppedLinearHdr(fullLinear, DEFAULT_CROP, maxEdge) : fullLinear;
             fullCanvas = previewCanvas;
+            renderCanvas = previewCanvas;
           } else {
             fullCanvas = await loadFullResolutionCanvas(job.file, effectiveBlob);
+            if (upgradedRaw && previewCanvas) {
+              matchCanvasToneToReference(fullCanvas, previewCanvas);
+            }
+            renderCanvas = maxEdge ? buildCroppedCanvas(fullCanvas, DEFAULT_CROP, maxEdge) : fullCanvas;
           }
           let profileId = job.preset?.recipe.profileId ?? job.profileId;
           const profile = PROFILE_MAP[profileId];
@@ -1183,7 +1231,7 @@ export function App() {
           }
 
           const lut = job.preset?.recipe.lutId
-            ? luts.find((l) => l.id === job.preset!.recipe.lutId) ?? null
+            ? lutsRef.current.find((l) => l.id === job.preset!.recipe.lutId) ?? null
             : null;
           const lutStrength = job.preset?.recipe.lutStrength ?? 100;
 
@@ -1206,7 +1254,7 @@ export function App() {
 
             if (MASK_TARGET_MAP[tpl.target].smart) {
               try {
-                const res = await computeSmartMask(tpl.target, fullCanvas, 320);
+                const res = await computeSmartMask(tpl.target, renderCanvas, 320);
                 setCachedMaskRaster(tempPhotoId, item.id, res.w, res.h, res.data);
                 createdMaskIds.push(item.id);
               } catch {
@@ -1219,11 +1267,11 @@ export function App() {
 
           const packed =
             builtMasks.length > 0
-              ? packMasksToRgba(builtMasks, fullCanvas, tempPhotoId, 768)
+              ? packMasksToRgba(builtMasks, renderCanvas, tempPhotoId, 768)
               : { tex0: null, tex1: null, count: 0 };
 
           const blob = await renderPhotoToBlob(
-            fullCanvas,
+            renderCanvas,
             {
               profileId,
               adjustments,
@@ -1238,7 +1286,7 @@ export function App() {
               maskTex1: packed.tex1,
               maskTexToken: -1,
               maskOverlayIndex: -1,
-              linearSource: fullLinear,
+              linearSource: renderLinear,
             },
             job.exportOpts.format,
             job.exportOpts.quality / 100,
@@ -1288,6 +1336,11 @@ export function App() {
             deleteCachedMaskRaster(tempPhotoId, mid);
           }
           fullLinear = undefined;
+          renderLinear = undefined;
+          if (renderCanvas && renderCanvas !== fullCanvas && renderCanvas !== previewCanvas) {
+            renderCanvas.width = 0;
+            renderCanvas.height = 0;
+          }
           if (fullCanvas && fullCanvas !== previewCanvas) {
             fullCanvas.width = 0;
             fullCanvas.height = 0;
@@ -1301,7 +1354,7 @@ export function App() {
     } finally {
       finalProcessingRef.current = false;
     }
-  }, [luts, pushToast]);
+  }, [pushToast]);
 
   // Non-blocking background Queue-to-Editor worker (zero loading overlay while snapping)
   const processBackgroundQueue = useCallback(async () => {
@@ -1312,12 +1365,43 @@ export function App() {
         const entry = bgQueueRef.current.shift()!;
         try {
           const decoded = await decodeImageFile(entry.file);
-          const profile = PROFILE_MAP[entry.profileId];
-          const initialRecipe = createDefaultRecipe(
-            entry.profileId,
-            profile.defaultGrain,
-            profile.defaultHalation,
-          );
+          const effectiveProfileId = entry.preset?.recipe.profileId ?? entry.profileId;
+          const profile = PROFILE_MAP[effectiveProfileId];
+          const initialRecipe = entry.preset
+            ? {
+                ...createDefaultRecipe(
+                  effectiveProfileId,
+                  profile.defaultGrain,
+                  profile.defaultHalation,
+                ),
+                adjustments: {
+                  ...createDefaultAdjustments(),
+                  ...entry.preset.recipe.adjustments,
+                },
+                lutId: entry.preset.recipe.lutId ?? null,
+                lutStrength: entry.preset.recipe.lutStrength ?? 100,
+              }
+            : createDefaultRecipe(
+                effectiveProfileId,
+                profile.defaultGrain,
+                profile.defaultHalation,
+              );
+          let didAutoEdit = false;
+          if (entry.applyAutoEdit) {
+            const autoPatch = computeAutoEdit(
+              decoded.previewCanvas,
+              decoded.autoBase,
+              false,
+              decoded.sceneAnalysis,
+            ).patch;
+            if (autoPatch) {
+              initialRecipe.adjustments = { ...initialRecipe.adjustments, ...autoPatch };
+              if (profile.isMono) {
+                initialRecipe.adjustments.saturation = Math.min(initialRecipe.adjustments.saturation, 0);
+              }
+              didAutoEdit = true;
+            }
+          }
           initialRecipe.crop = { ...DEFAULT_CROP };
           const item: PhotoItem = {
             id: `p-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
@@ -1337,13 +1421,13 @@ export function App() {
             linearPreview: decoded.linearPreview,
             metadata: decoded.metadata,
             autoBase: decoded.autoBase,
-            autoBaseEnabled: false,
-            autoEdited: false,
+            autoBaseEnabled: Boolean(entry.preset?.autoBaseEnabled),
+            autoEdited: didAutoEdit,
             sceneAnalysis: decoded.sceneAnalysis,
             recipe: initialRecipe,
             history: [cloneRecipe(initialRecipe)],
             historyIndex: 0,
-            status: decoded.isRaw ? 'auto-adjusted' : 'queued',
+            status: decoded.isRaw || didAutoEdit ? 'auto-adjusted' : 'queued',
           };
           setPhotos((prev) => [...prev, item]);
           setActiveId((prev) => prev ?? item.id);
@@ -1361,6 +1445,112 @@ export function App() {
       bgQueueRunningRef.current = false;
     }
   }, [pushToast]);
+
+  // Keep refs synchronized for background Sony spool consumer
+  useEffect(() => {
+    sonySettingsRef.current = sonySettings;
+  }, [sonySettings]);
+  useEffect(() => {
+    userPresetsRef.current = userPresets;
+  }, [userPresets]);
+  useEffect(() => {
+    finalOutputDirRef.current = finalOutputDir;
+  }, [finalOutputDir]);
+  useEffect(() => {
+    exportOptionsRef.current = exportOptions;
+  }, [exportOptions]);
+  useEffect(() => {
+    lutsRef.current = luts;
+  }, [luts]);
+
+  const handleChangeSonySettings = useCallback((next: SonySettings) => {
+    setSonySettings(next);
+    sonySettingsRef.current = next;
+    saveSonySettings(next);
+    if (hasSonyBridge()) {
+      updateSonyServiceConfig(next);
+    }
+  }, []);
+
+  const consumeSonySpool = useCallback(() => {
+    if (!hasSonyBridge() || sonyDrainingRef.current) return;
+    sonyDrainingRef.current = true;
+    try {
+      const entries = listSonySpool();
+      const cfg = sonySettingsRef.current;
+      const chosenPreset =
+        cfg.autoProcess && cfg.presetId
+          ? userPresetsRef.current.find((p) => p.id === cfg.presetId) ?? null
+          : null;
+      const profileId = chosenPreset?.recipe.profileId ?? cfg.profileId;
+
+      for (const entry of entries) {
+        if (!entry?.id || sonyInFlightIdsRef.current.has(entry.id)) continue;
+        sonyInFlightIdsRef.current.add(entry.id);
+        const file = readSonySpoolFile(entry);
+        if (!file) {
+          sonyInFlightIdsRef.current.delete(entry.id);
+          continue;
+        }
+        const routeToFinal = cfg.autoProcess && cfg.saveToGallery;
+        const routeToEditor = cfg.addToEditor || !routeToFinal;
+        if (routeToFinal) {
+          finalQueueRef.current.push({
+            file,
+            profileId,
+            preset: chosenPreset,
+            applyAutoEdit: cfg.autoBalance,
+            outputDir: finalOutputDirRef.current,
+            exportOpts: exportOptionsRef.current,
+          });
+          setFinalJobStatus((prev) => ({ ...prev, pending: prev.pending + 1 }));
+          void processFinalQueue();
+        }
+        if (routeToEditor) {
+          bgQueueRef.current.push({
+            file,
+            profileId: cfg.autoProcess ? profileId : 'natural',
+            preset: cfg.autoProcess ? chosenPreset : null,
+            applyAutoEdit: cfg.autoProcess ? cfg.autoBalance : false,
+          });
+          setBgQueuePending((prev) => prev + 1);
+          void processBackgroundQueue();
+        }
+        ackSonySpoolFile(entry.id);
+        pushToast(`Sony pulled: ${entry.filename}`, 'success', 2200);
+      }
+    } finally {
+      sonyDrainingRef.current = false;
+    }
+  }, [processFinalQueue, processBackgroundQueue, pushToast]);
+
+  useEffect(() => {
+    if (!hasSonyBridge()) return;
+    setSonyStatus(getSonyStatus());
+    const unsubStatus = subscribeSonyStatus((s) => {
+      setSonyStatus(s);
+    });
+    const unsubPhoto = subscribeSonyPhotoReceived(() => {
+      consumeSonySpool();
+    });
+    if (sonySettingsRef.current.bgServiceEnabled) {
+      startSonyService(sonySettingsRef.current);
+    }
+    consumeSonySpool();
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        setSonyStatus(getSonyStatus());
+        consumeSonySpool();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      unsubStatus();
+      unsubPhoto();
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [consumeSonySpool]);
 
   const handleCameraCapture = useCallback(
     (file: File, profileId: FilmProfileId) => {
@@ -2428,6 +2618,31 @@ export function App() {
     (targetIds: string[], preset: UserPreset) => {
       if (targetIds.length === 0) return;
       const targetSet = new Set(targetIds);
+      const templateMasks = (preset.recipe.masks ?? [])
+        .filter((m) => m.enabled && m.target !== 'brush')
+        .slice(0, 8);
+      const hasPresetMasks = templateMasks.length > 0;
+      const hasSmartMasks = templateMasks.some((m) => MASK_TARGET_MAP[m.target].smart);
+
+      const clonePresetMasksForItem = (tplList: MaskItem[]): MaskItem[] =>
+        tplList.map((tpl) => {
+          const item = createMaskItem(tpl.target, tpl.name);
+          item.enabled = tpl.enabled;
+          item.inverted = tpl.inverted;
+          item.amount = tpl.amount;
+          item.feather = tpl.feather;
+          item.adjustments = { ...createDefaultMaskAdjustments(), ...tpl.adjustments };
+          if (tpl.linear) item.linear = { ...tpl.linear };
+          if (tpl.radial) item.radial = { ...tpl.radial };
+          if (tpl.lumaRange) item.lumaRange = { ...tpl.lumaRange };
+          if (tpl.colorRange) item.colorRange = { ...tpl.colorRange };
+          if (!MASK_TARGET_MAP[tpl.target].smart) item.sourceEngine = 'parametric';
+          return item;
+        });
+
+      const createdMasksByPhoto = new Map<string, MaskItem[]>();
+      const targetsSnapshot = photosRef.current.filter((p) => targetSet.has(p.id));
+
       setPhotos((prev) =>
         prev.map((item) => {
           if (!targetSet.has(item.id)) return item;
@@ -2441,6 +2656,9 @@ export function App() {
             crop: false,
             masks: false,
           });
+          if (hasPresetMasks && !hasSmartMasks) {
+            nextRecipe.masks = clonePresetMasksForItem(templateMasks);
+          }
           const sliced = item.history.slice(0, item.historyIndex + 1);
           const history = [...sliced, cloneRecipe(nextRecipe)].slice(-MAX_HISTORY);
           return {
@@ -2456,6 +2674,59 @@ export function App() {
           };
         }),
       );
+
+      if (hasPresetMasks && hasSmartMasks) {
+        void (async () => {
+          setMaskComputing(true);
+          setMaskComputingLabel(`Applying "${preset.name}" masks…`);
+          try {
+            for (const targetPhoto of targetsSnapshot) {
+              const builtMasks: MaskItem[] = [];
+              for (const tpl of templateMasks) {
+                const m = createMaskItem(tpl.target, tpl.name);
+                m.enabled = tpl.enabled;
+                m.inverted = tpl.inverted;
+                m.amount = tpl.amount;
+                m.feather = tpl.feather;
+                m.adjustments = { ...createDefaultMaskAdjustments(), ...tpl.adjustments };
+                if (tpl.linear) m.linear = { ...tpl.linear };
+                if (tpl.radial) m.radial = { ...tpl.radial };
+                if (tpl.lumaRange) m.lumaRange = { ...tpl.lumaRange };
+                if (tpl.colorRange) m.colorRange = { ...tpl.colorRange };
+                if (MASK_TARGET_MAP[tpl.target].smart) {
+                  try {
+                    const res = await computeSmartMask(tpl.target, targetPhoto.previewCanvas, 320);
+                    setCachedMaskRaster(targetPhoto.id, m.id, res.w, res.h, res.data);
+                    m.sourceEngine = res.engine;
+                  } catch {
+                    continue;
+                  }
+                } else {
+                  m.sourceEngine = 'parametric';
+                }
+                builtMasks.push(m);
+              }
+              createdMasksByPhoto.set(targetPhoto.id, builtMasks);
+            }
+            if (createdMasksByPhoto.size > 0) {
+              setPhotos((prev) =>
+                prev.map((item) => {
+                  const built = createdMasksByPhoto.get(item.id);
+                  if (!built) return item;
+                  const nextRecipe = { ...cloneRecipe(item.recipe), masks: built };
+                  const sliced = item.history.slice(0, item.historyIndex + 1);
+                  const history = [...sliced, cloneRecipe(nextRecipe)].slice(-MAX_HISTORY);
+                  return { ...item, recipe: nextRecipe, history, historyIndex: history.length - 1 };
+                }),
+              );
+              setMaskTexVersion((v) => v + 1);
+            }
+          } finally {
+            setMaskComputing(false);
+            setMaskComputingLabel(null);
+          }
+        })();
+      }
       pushToast(`Applied "${preset.name}" to ${targetIds.length} ${targetIds.length === 1 ? 'photo' : 'photos'}.`, 'success', 2000);
     },
     [pushToast],
@@ -3515,6 +3786,8 @@ export function App() {
           bgPendingCount={totalBgPending}
           onNativePendingChange={setNativeCapturePending}
           onToast={pushToast}
+          onOpenSony={() => setSonyModalOpen(true)}
+          sonyState={sonyStatus.connected ? 'connected' : sonyStatus.running ? 'running' : 'off'}
         />
       )}
 
@@ -3539,6 +3812,32 @@ export function App() {
                 >
                   <Camera className="w-4 h-4 text-[#e85d2a] shrink-0" />
                   <span className="hidden sm:inline">Camera</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSonyModalOpen(true)}
+                  aria-label="Sony a6400 sync"
+                  title="Sony a6400 import & live auto-pull"
+                  className="relative min-w-[36px] min-h-[36px] sm:min-h-[40px] px-1.5 sm:px-2 rounded-xl text-[#a1a1aa] hover:text-white hover:bg-white/[0.08] flex items-center justify-center gap-1.5 text-xs font-medium transition-colors shrink-0"
+                >
+                  <Wifi
+                    className={`w-4 h-4 shrink-0 ${
+                      sonyStatus.connected
+                        ? 'text-emerald-400'
+                        : sonyStatus.running
+                        ? 'text-[#e85d2a]'
+                        : 'text-[#d4d4d8]'
+                    }`}
+                  />
+                  <span className="hidden xl:inline">Sony</span>
+                  {sonyStatus.running && (
+                    <span
+                      aria-hidden="true"
+                      className={`absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full ${
+                        sonyStatus.connected ? 'bg-emerald-400' : 'bg-[#e85d2a] animate-pulse'
+                      }`}
+                    />
+                  )}
                 </button>
                 <button
                   type="button"
@@ -4428,6 +4727,19 @@ export function App() {
         }}
         onMinimize={() => setExportProgress((p) => ({ ...p, minimized: true }))}
         onRestore={() => setExportProgress((p) => ({ ...p, minimized: false }))}
+      />
+
+      <SonyImportModal
+        open={sonyModalOpen}
+        onClose={() => setSonyModalOpen(false)}
+        settings={sonySettings}
+        onChangeSettings={handleChangeSonySettings}
+        status={sonyStatus}
+        onRefreshStatus={(next) => {
+          setSonyStatus(next ?? getSonyStatus());
+        }}
+        presets={userPresets}
+        onNotify={pushToast}
       />
 
       {appMode !== 'camera' && <ToastStack toasts={toasts} onDismiss={dismissToast} />}

@@ -1,4 +1,5 @@
 import type { AndroidCameraBridge } from './nativeCamera';
+import type { SonyBridgeApi } from './sonyCamera';
 
 export interface AndroidFilmSimBridge {
   beginSave: (filename: string, mimeType: string) => string;
@@ -9,7 +10,7 @@ export interface AndroidFilmSimBridge {
 
 declare global {
   interface Window {
-    AndroidFilmSim?: AndroidFilmSimBridge & AndroidCameraBridge;
+    AndroidFilmSim?: AndroidFilmSimBridge & AndroidCameraBridge & SonyBridgeApi;
   }
 }
 
