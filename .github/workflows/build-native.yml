@@ -7590,37 +7590,41 @@ jobs:
                   }
 
                   private void pollWifiNewContentOnce() {
-                      JSONObject res = sonyJsonRpc(wifiAvEndpoint, "getContentList",
-                          new JSONArray().put(new JSONObject()
-                              .put("uri", "storage:memoryCard1")
-                              .put("stIdx", 0)
-                              .put("cnt", 5)
-                              .put("view", "flat")
-                              .put("sort", "descending")));
-                      if (res == null || !res.has("result")) return;
-                      JSONArray list = res.optJSONArray("result").optJSONArray(0);
-                      if (list == null) return;
-                      Set<String> seen = loadSeenIds(this);
-                      for (int i = 0; i < list.length(); i++) {
-                          JSONObject c = list.optJSONObject(i);
-                          if (c == null) continue;
-                          String uri = c.optString("uri", "");
-                          String key = "wifi:" + uri;
-                          if (seen.contains(key)) continue;
-                          JSONObject content = c.optJSONObject("content");
-                          if (content == null) continue;
-                          JSONArray orig = content.optJSONArray("original");
-                          String url = (orig != null && orig.length() > 0 && orig.optJSONObject(0) != null)
-                              ? orig.optJSONObject(0).optString("url", "")
-                              : "";
-                          if (url.isEmpty()) continue;
-                          byte[] jpg = httpGetBytes(url, 15000);
-                          if (jpg != null && jpg.length > 0) {
-                              String fileNo = c.optString("fileNo", "A6400_" + System.currentTimeMillis());
-                              String fname = fileNo.toUpperCase(Locale.US).endsWith(".JPG") ? fileNo : (fileNo + ".JPG");
-                              queueSpoolBytes(this, fname, "image/jpeg", "wifi", jpg, key);
+                      try {
+                          JSONObject res = sonyJsonRpc(wifiAvEndpoint, "getContentList",
+                              new JSONArray().put(new JSONObject()
+                                  .put("uri", "storage:memoryCard1")
+                                  .put("stIdx", 0)
+                                  .put("cnt", 5)
+                                  .put("view", "flat")
+                                  .put("sort", "descending")));
+                          if (res == null || !res.has("result")) return;
+                          JSONArray resArr = res.optJSONArray("result");
+                          if (resArr == null) return;
+                          JSONArray list = resArr.optJSONArray(0);
+                          if (list == null) return;
+                          Set<String> seen = loadSeenIds(this);
+                          for (int i = 0; i < list.length(); i++) {
+                              JSONObject c = list.optJSONObject(i);
+                              if (c == null) continue;
+                              String uri = c.optString("uri", "");
+                              String key = "wifi:" + uri;
+                              if (seen.contains(key)) continue;
+                              JSONObject content = c.optJSONObject("content");
+                              if (content == null) continue;
+                              JSONArray orig = content.optJSONArray("original");
+                              String url = (orig != null && orig.length() > 0 && orig.optJSONObject(0) != null)
+                                  ? orig.optJSONObject(0).optString("url", "")
+                                  : "";
+                              if (url.isEmpty()) continue;
+                              byte[] jpg = httpGetBytes(url, 15000);
+                              if (jpg != null && jpg.length > 0) {
+                                  String fileNo = c.optString("fileNo", "A6400_" + System.currentTimeMillis());
+                                  String fname = fileNo.toUpperCase(Locale.US).endsWith(".JPG") ? fileNo : (fileNo + ".JPG");
+                                  queueSpoolBytes(this, fname, "image/jpeg", "wifi", jpg, key);
+                              }
                           }
-                      }
+                      } catch (Exception ignored) {}
                   }
 
                   // ---------------- Sony USB PC Remote PTP Tether (TRUE .ARW RAW in RAM!) ----------------
