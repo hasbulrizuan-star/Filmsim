@@ -1786,7 +1786,7 @@ export function App() {
       true,
     );
     setWbPickMode(false);
-    pushToast(`Auto WB: ${warmthToKelvin(est.warmth)}K · ${est.tint > 0 ? `+${est.tint}` : est.tint}`, 'info', 2200);
+    pushToast(est.summary, est.isOff ? 'success' : 'info', 2600);
   }, [activePhoto, updateActiveRecipe, pushToast]);
 
   const handleCanvasPickWb = useCallback(
@@ -2843,14 +2843,22 @@ export function App() {
     (targetIds: string[]) => {
       if (targetIds.length === 0) return;
       const targetSet = new Set(targetIds);
+      let corrected = 0;
+      const resultsById = new Map<string, ReturnType<typeof estimateAutoWhiteBalance>>();
+      for (const item of photos) {
+        if (!targetSet.has(item.id)) continue;
+        const est = estimateAutoWhiteBalance(
+          item.previewCanvas,
+          item.autoBase,
+          item.autoBaseEnabled,
+        );
+        resultsById.set(item.id, est);
+        if (est.isOff) corrected++;
+      }
       setPhotos((prev) =>
         prev.map((item) => {
-          if (!targetSet.has(item.id)) return item;
-          const est = estimateAutoWhiteBalance(
-            item.previewCanvas,
-            item.autoBase,
-            item.autoBaseEnabled,
-          );
+          const est = resultsById.get(item.id);
+          if (!est) return item;
           const nextRecipe = cloneRecipe(item.recipe);
           nextRecipe.adjustments = {
             ...nextRecipe.adjustments,
@@ -2867,13 +2875,16 @@ export function App() {
           };
         }),
       );
+      const balanced = targetIds.length - corrected;
       pushToast(
-        `Auto WB applied to ${targetIds.length} ${targetIds.length === 1 ? 'photo' : 'photos'}.`,
-        'success',
-        2200,
+        corrected > 0
+          ? `Auto WB fixed ${corrected} of ${targetIds.length} ${targetIds.length === 1 ? 'photo' : 'photos'}${balanced > 0 ? ` (${balanced} already balanced)` : ''}.`
+          : `Auto WB: ${targetIds.length === 1 ? 'Photo is' : `All ${targetIds.length} photos are`} already balanced.`,
+        corrected > 0 ? 'success' : 'info',
+        2600,
       );
     },
-    [pushToast],
+    [photos, pushToast],
   );
 
   const handleResetIds = useCallback(

@@ -1,5 +1,5 @@
 import { Adjustments, AutoBase, SceneAnalysis } from './types';
-import { solveWhiteBalanceFromLinear } from './whiteBalance';
+import { estimateAutoWhiteBalance } from './whiteBalance';
 
 function srgbToLinear(c: number): number {
   return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4);
@@ -1028,14 +1028,93 @@ export function computeAutoEdit(
     whites = 4;
   }
 
-  let blacks = hasPortrait ? -4 : hasFoliage ? -8 : -6;
-  if (isUnderexposedFace) {
-    blacks = clamp(Math.round(4 + Math.max(0, 0.25 - faceMedianLuma) * 50), 4, 16);
+  // --- Intelligent Dark-Object Detection ("things supposed to be dark": black hair, clothes, tires, crevices) ---
+  // Tracks low-chroma non-skin dark pixels clustered on the 20x20 grid so a hazy lifted black jacket/hair
+  // is pulled back down to crisp rich black while skin tones (above 0.08 linear) stay 100% untouched.
+  const darkObjLumas: number[] = [];
+  const DG = 20;
+  const dCellDark = new Uint16Array(DG * DG);
+  const dCellTot = new Uint16Array(DG * DG);
+  for (let y = 0; y < h; y++) {
+    const gy = Math.min(DG - 1, Math.floor((y * DG) / h));
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const gx = Math.min(DG - 1, Math.floor((x * DG) / w));
+      const ci = gy * DG + gx;
+      const i = row + x;
+      const f = flags[i];
+      dCellTot[ci]++;
+      const l = lSrgbArr[i];
+      // Exclude core skin, shadow skin, and blue sky so dark faces are NEVER mistaken for black objects
+      if (l <= 0.3 && (f & 1) === 0 && (f & 64) === 0 && (f & 2) === 0) {
+        const chroma = Math.hypot(labAArr[i], labBArr[i]);
+        if (chroma <= 15) {
+          dCellDark[ci]++;
+        }
+      }
+    }
+  }
+  for (let y = 0; y < h; y++) {
+    const gy = Math.min(DG - 1, Math.floor((y * DG) / h));
+    const row = y * w;
+    for (let x = 0; x < w; x++) {
+      const gx = Math.min(DG - 1, Math.floor((x * DG) / w));
+      const ci = gy * DG + gx;
+      if (dCellTot[ci] < 6 || dCellDark[ci] / dCellTot[ci] < 0.28) continue;
+      const i = row + x;
+      const f = flags[i];
+      const l = lSrgbArr[i];
+      if (l <= 0.3 && (f & 1) === 0 && (f & 64) === 0 && (f & 2) === 0) {
+        if (Math.hypot(labAArr[i], labBArr[i]) <= 15) {
+          darkObjLumas.push(l);
+        }
+      }
+    }
+  }
+  darkObjLumas.sort((a, b) => a - b);
+  const hasDarkObjects = darkObjLumas.length >= Math.max(40, n * 0.015);
+  const darkAnchorSrgb = hasDarkObjects ? darkObjLumas[Math.floor(darkObjLumas.length * 0.28)] : p01;
+  // Project dark anchor through exposure + monotonic shadow lift so we see if lifting shadows made black things hazy!
+  let estDarkLin = srgbToLinear(darkAnchorSrgb) * expGain;
+  if (estDarkLin > 1e-5 && estDarkLin < 0.19 && shadows > 0) {
+    const u = clamp(estDarkLin / 0.19, 0, 1);
+    const s = clamp(shadows / 100, 0, 1);
+    estDarkLin = clamp((u + s * 1.75 * u * (1 - u) * (1 - u)) * 0.19, 0, 0.19);
+  }
+  const hasSceneContrast = p95 - darkAnchorSrgb >= 0.28;
+  const darkDistinctFromFace = !faceValid || darkAnchorSrgb < faceMedianLuma - 0.08;
+  const hazyDarkObjects =
+    hasDarkObjects &&
+    hasSceneContrast &&
+    darkDistinctFromFace &&
+    estDarkLin > 0.0055 &&
+    estDarkLin < 0.095;
+
+  // Skin-safe deep black anchoring: blacks curve ONLY affects [0, 0.08] linear (< 0.31 sRGB),
+  // so well-exposed skin tones stay 100% untouched. Soften slightly only if deep skin sits near blacks.
+  const deepSkinNearBlack = faceValid && faceP15Luma < 0.28;
+  let blacks = hasPortrait ? -6 : hasFoliage ? -10 : -8;
+  let anchoredDarkObjects = false;
+  if (hazyDarkObjects) {
+    // Target crisp rich black (~0.0035..0.008 linear -> ~0.04..0.08 sRGB) without crushing deep skin
+    const targetDarkLin = deepSkinNearBlack ? 0.01 : isNight ? 0.006 : 0.004;
+    const hazeExcess = Math.max(0, estDarkLin - targetDarkLin);
+    // Solve approximate monotonic blacks pull: u_out = u + (b * 0.88) * u * (1 - u)^2
+    const u = clamp(estDarkLin / 0.08, 0.02, 0.92);
+    const uTarget = clamp(targetDarkLin / 0.08, 0.01, u);
+    const denom = Math.max(0.02, 0.88 * u * (1 - u) * (1 - u));
+    const solvedPull = Math.round(((u - uTarget) / denom) * 100);
+    const maxBlackPull = deepSkinNearBlack ? 42 : isNight ? 36 : 82;
+    blacks = -clamp(Math.max(solvedPull, Math.round(hazeExcess * 1250 + 18)), 18, maxBlackPull);
+    anchoredDarkObjects = blacks <= -20;
+  } else if (isUnderexposedFace && !hasDarkObjects) {
+    blacks = clamp(Math.round(4 + Math.max(0, 0.25 - faceMedianLuma) * 40), 4, 14);
   } else if (isOverblownFace && isSplitLitFace) {
     blacks = clamp(Math.round(2 + faceShadowPct * 12), 2, 8);
   } else if (p01 > 0.04) {
-    blacks = -clamp(Math.round((p01 - 0.025) * 110 + 4), 4, hasPortrait ? 10 : 14);
-  } else if (estP05 < 0.008 && !isNight) {
+    blacks = -clamp(Math.round((p01 - 0.025) * 180 + 8), 8, deepSkinNearBlack ? 26 : 56);
+    anchoredDarkObjects = blacks <= -20;
+  } else if (estP05 < 0.008 && !isNight && !hasDarkObjects) {
     blacks = clamp(Math.round((0.014 - estP05) * 650), 4, 12);
   }
 
@@ -1068,28 +1147,26 @@ export function computeAutoEdit(
             ? 8
             : clamp(Math.round((0.7 - dynRange) * 16 + 4), 4, 10);
 
-  // 5. Color- & Skin-Safe White Balance (keeps warm sunsets, golden hour, and skin rich)
+  // 5. Intelligent Multi-Cue White Balance (catches blue/green/orange face casts & histogram skew)
+  const wbEst = estimateAutoWhiteBalance(canvas, autoBase, autoBaseEnabled);
   let warmth = 0;
   let tint = 0;
-  if (wbW > 14) {
-    const solved = solveWhiteBalanceFromLinear(wbR / wbW, wbG / wbW, wbB / wbW);
-    const wbStrength = isOverblownFace
-      ? 0.14
+  if (wbEst.isOff || Math.abs(wbEst.warmth) >= 4 || Math.abs(wbEst.tint) >= 4) {
+    // Stronger correction when a genuine cast (especially on a face or across the whole histogram) is detected;
+    // gentler on intentional golden-hour / sunset scenes.
+    const wbStrength = wbEst.faceCastDetected
+      ? 0.9
       : isWarmScene
-        ? 0.18
-        : hasPortrait
-          ? 0.24
-          : isNight
-            ? 0.22
-            : hasFoliage
-              ? 0.36
-              : 0.42;
+        ? 0.25
+        : wbEst.isOff
+          ? clamp(0.5 + wbEst.confidence * 0.35, 0.5, 0.85)
+          : 0.25;
     warmth = clamp(
-      Math.round(solved.warmth * wbStrength),
-      isOverblownFace ? -4 : -28,
-      28,
+      Math.round(wbEst.warmth * wbStrength),
+      isOverblownFace && !wbEst.faceCastDetected ? -4 : -48,
+      48,
     );
-    tint = clamp(Math.round(solved.tint * Math.max(wbStrength, 0.25)), -26, 26);
+    tint = clamp(Math.round(wbEst.tint * Math.max(wbStrength, 0.3)), -38, 38);
     if (Math.abs(warmth) <= 2) warmth = 0;
     if (Math.abs(tint) <= 2) tint = 0;
   }
@@ -1115,10 +1192,12 @@ export function computeAutoEdit(
   const sharpen = isOverblownFace ? 8 : isUnderexposedFace ? 8 : hasPortrait ? 10 : hasFoliage ? 16 : 14;
 
   const tags: string[] = [meterSourceTag];
-  if (isSplitLitFace) tags.push('split light');
+  if (wbEst.faceCastDetected) tags.push(wbEst.castLabel);
+  else if (isSplitLitFace) tags.push('split light');
   else if (isBacklit) tags.push('backlit');
   else if (hasBlueSky && !meterSourceTag.includes('sky')) tags.push('blue sky');
-  if (hasUnrecoverableBlown && !tags.includes('backlit')) tags.push('hdr recover');
+  if (anchoredDarkObjects) tags.push('deep blacks');
+  else if (hasUnrecoverableBlown && !tags.includes('backlit')) tags.push('hdr recover');
   if (Math.abs(exposure) >= 0.05) tags.push(`${exposure > 0 ? '+' : ''}${exposure.toFixed(2)} EV`);
 
   return {
