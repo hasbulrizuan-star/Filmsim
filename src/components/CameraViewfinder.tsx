@@ -31,9 +31,7 @@ import {
 import {
   applyPortraitBokeh,
   applyPreCaptureDetail,
-  blendDenoiseFrames,
-  blendHdrFrames,
-  scoreSharpness,
+  runComputationalPipeline,
 } from '../engine/computationalPhoto';
 import {
   applyNativeControls,
@@ -51,6 +49,7 @@ import {
   FlashMode,
   focusNativePreviewAt,
   GalleryAppOption,
+  getCompCounts,
   getInstalledGalleryApps,
   getNativeCameraSensors,
   getNativeMeteredExposure,
@@ -59,6 +58,7 @@ import {
   hasNativeCameraPermission,
   hasNativeGalleryBridge,
   hasNativeLivePreviewBridge,
+  planCompBurst,
   hasNativePreviewFilterBridge,
   isNativeSceneDark,
   ManualCameraSettings,
@@ -181,7 +181,10 @@ const WB_OPTIONS: Array<{ id: CameraWbMode; label: string }> = [
   { id: 'fluorescent', label: 'Fluor' },
 ];
 
-type CompToggleKey = Exclude<keyof CompPhotoOptions, 'burstCount'>;
+type CompToggleKey = Exclude<
+  keyof CompPhotoOptions,
+  'burstCount' | 'hdrCount' | 'denoiseCount' | 'antiBlurCount'
+>;
 
 const COMP_ITEMS: Array<{
   key: CompToggleKey;
@@ -1693,7 +1696,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         conflicts.push({
           setting: 'HDR',
           action: 'Turn OFF',
-          reason: `Strobe flash upsets the ${compOptions.burstCount}-frame HDR exposure bracket.`,
+          reason: `Strobe flash upsets the ${getCompCounts(compOptions).hdrCount}-frame HDR exposure bracket.`,
         });
       }
       if (conflicts.length > 0) {
@@ -1788,7 +1791,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         conflicts.push({
           setting: 'Anti-Blur',
           action: 'Turn OFF',
-          reason: `RAW captures a single frame instead of a ${compOptions.burstCount}-shot burst.`,
+          reason: `RAW captures a single frame instead of a ${getCompCounts(compOptions).antiBlurCount}-shot burst.`,
         });
       }
       if (next === 'raw' && compOptions.detail) {
@@ -1978,26 +1981,13 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
       detail: 'Detail',
     };
 
+    const counts = getCompCounts(compOptions);
     if (key === 'hdr') {
       if (captureFormat !== 'jpg') {
         conflicts.push({
           setting: `Format (${captureFormat === 'raw+jpg' ? 'R+J' : 'RAW'})`,
           action: 'Switch to JPG',
-          reason: `HDR merges a ${compOptions.burstCount}-exposure JPEG bracket.`,
-        });
-      }
-      if (compOptions.denoise) {
-        conflicts.push({
-          setting: 'Denoise',
-          action: 'Turn OFF',
-          reason: 'Only one multi-frame burst runs per shot.',
-        });
-      }
-      if (compOptions.antiBlur) {
-        conflicts.push({
-          setting: 'Anti-Blur',
-          action: 'Turn OFF',
-          reason: 'Only one multi-frame burst runs per shot.',
+          reason: `HDR merges a ${counts.hdrCount}-exposure JPEG bracket.`,
         });
       }
       if (facingMode === 'environment' && (flashMode === 'on' || flashMode === 'auto')) {
@@ -2012,21 +2002,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         conflicts.push({
           setting: `Format (${captureFormat === 'raw+jpg' ? 'R+J' : 'RAW'})`,
           action: 'Switch to JPG',
-          reason: 'Multi-frame Denoise merges JPEG frames.',
-        });
-      }
-      if (compOptions.hdr) {
-        conflicts.push({
-          setting: 'HDR',
-          action: 'Turn OFF',
-          reason: 'Only one multi-frame burst runs per shot.',
-        });
-      }
-      if (compOptions.antiBlur) {
-        conflicts.push({
-          setting: 'Anti-Blur',
-          action: 'Turn OFF',
-          reason: 'Only one multi-frame burst runs per shot.',
+          reason: `Multi-frame Denoise merges ${counts.denoiseCount} JPEG frames.`,
         });
       }
     } else if (key === 'antiBlur') {
@@ -2034,21 +2010,7 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
         conflicts.push({
           setting: `Format (${captureFormat === 'raw+jpg' ? 'R+J' : 'RAW'})`,
           action: 'Switch to JPG',
-          reason: 'Anti-Blur selects the sharpest frame from a JPEG burst.',
-        });
-      }
-      if (compOptions.hdr) {
-        conflicts.push({
-          setting: 'HDR',
-          action: 'Turn OFF',
-          reason: 'Only one multi-frame burst runs per shot.',
-        });
-      }
-      if (compOptions.denoise) {
-        conflicts.push({
-          setting: 'Denoise',
-          action: 'Turn OFF',
-          reason: 'Only one multi-frame burst runs per shot.',
+          reason: `Anti-Blur selects the sharpest frame from a ${counts.antiBlurCount}-shot burst.`,
         });
       }
     } else if (key === 'detail' && captureFormat === 'raw') {
@@ -2068,9 +2030,6 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
           const nextComp: CompPhotoOptions = {
             ...compOptions,
             [key]: true,
-            ...(key === 'hdr' ? { denoise: false, antiBlur: false } : {}),
-            ...(key === 'denoise' ? { hdr: false, antiBlur: false } : {}),
-            ...(key === 'antiBlur' ? { hdr: false, denoise: false } : {}),
           };
           setCompOptions(nextComp);
 
@@ -2619,61 +2578,52 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
             }
           }
 
-          const burstCount = Math.max(2, Math.min(7, snapshotComp.burstCount || 3));
-          const tempCanvases: HTMLCanvasElement[] = [];
+          const burstPlan = planCompBurst(snapshotComp);
+          const baseCanvases: HTMLCanvasElement[] = [];
+          const hdrCanvases: HTMLCanvasElement[] = [];
           let finalCanvas: HTMLCanvasElement | null = null;
 
-          if (snapshotComp.hdr) {
-            for (let i = 0; i < burstCount; i++) {
-              const evOffset = -0.9 + (1.8 * i) / (burstCount - 1);
-              const f = grabFrame(evOffset);
-              if (f) tempCanvases.push(f);
-              if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 18));
-            }
-            finalCanvas = tempCanvases.length > 0 ? blendHdrFrames(tempCanvases) : null;
-          } else if (snapshotComp.denoise) {
-            for (let i = 0; i < burstCount; i++) {
-              const f = grabFrame(0);
-              if (f) tempCanvases.push(f);
-              if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 16));
-            }
-            finalCanvas = tempCanvases.length > 0 ? blendDenoiseFrames(tempCanvases) : null;
-          } else if (snapshotComp.antiBlur) {
-            let bestCanvas: HTMLCanvasElement | null = null;
-            let bestScore = -1;
-            for (let i = 0; i < burstCount; i++) {
-              const f = grabFrame(0);
-              if (!f) continue;
-              const sc = scoreSharpness(f);
-              if (sc > bestScore) {
-                if (bestCanvas) {
-                  bestCanvas.width = 0;
-                  bestCanvas.height = 0;
-                }
-                bestScore = sc;
-                bestCanvas = f;
-              } else {
-                f.width = 0;
-                f.height = 0;
+          if (snapshotComp.antiBlur || snapshotComp.denoise || snapshotComp.hdr) {
+            const baseEv = snapshotComp.hdr ? 0 : effectiveEv * 0.6;
+            for (let i = 0; i < burstPlan.baseFrames; i++) {
+              const f = grabFrame(baseEv);
+              if (f) baseCanvases.push(f);
+              if (i < burstPlan.baseFrames - 1 || burstPlan.hdrStops.length > 0) {
+                await new Promise((r) => setTimeout(r, 14));
               }
-              if (i < burstCount - 1) await new Promise((r) => setTimeout(r, 16));
             }
-            finalCanvas = bestCanvas;
+            for (let i = 0; i < burstPlan.hdrStops.length; i++) {
+              // Map camera EV stop (-1.6..+1.6) to balanced canvas exposure offset
+              const evOffset = (burstPlan.hdrStops[i] / 1.6) * 0.9;
+              const f = grabFrame(evOffset);
+              if (f) hdrCanvases.push(f);
+              if (i < burstPlan.hdrStops.length - 1) {
+                await new Promise((r) => setTimeout(r, 16));
+              }
+            }
+            finalCanvas = runComputationalPipeline({
+              baseFrames: baseCanvases,
+              hdrFrames: hdrCanvases,
+              antiBlur: snapshotComp.antiBlur,
+              denoise: snapshotComp.denoise,
+              hdr: snapshotComp.hdr,
+              detail: snapshotComp.detail,
+            });
           } else {
-            finalCanvas = grabFrame(effectiveEv * 0.6);
-          }
-
-          for (const tc of tempCanvases) {
-            if (tc !== finalCanvas) {
-              tc.width = 0;
-              tc.height = 0;
+            const single = grabFrame(effectiveEv * 0.6);
+            if (single) {
+              finalCanvas = runComputationalPipeline({
+                baseFrames: [single],
+                hdrFrames: [],
+                antiBlur: false,
+                denoise: false,
+                hdr: false,
+                detail: snapshotComp.detail,
+              });
             }
           }
 
           if (finalCanvas) {
-            if (snapshotComp.detail) {
-              applyPreCaptureDetail(finalCanvas, true);
-            }
             if (snapshotPortrait) {
               applyPortraitBokeh(finalCanvas, 0.88);
             }
@@ -4091,116 +4041,171 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 })()}
 
                 {/* TAB 3: COMPUTATIONAL PHOTOGRAPHY */}
-                {optionsTab === 'compute' && (
-                  <div className="space-y-3 text-xs">
-                    <div className="flex items-center justify-between gap-2">
-                      <div>
-                        <span className="font-medium block">Computational capture</span>
-                        <span className="text-[11px] text-[#8a8a93]">All turned off by default</span>
-                      </div>
-                      {hasAnyCompEnabled(compOptions) && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setCompOptions((prev) => ({
-                              ...DEFAULT_COMP_OPTIONS,
-                              burstCount: prev.burstCount,
-                            }))
-                          }
-                          className="min-h-[32px] px-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-medium text-[#e4e4e7]"
-                        >
-                          Turn all off
-                        </button>
-                      )}
-                    </div>
-
-                    <div className="space-y-1.5">
-                      {COMP_ITEMS.map((item) => {
-                        const on = compOptions[item.key];
-                        const isBurst =
-                          item.key === 'hdr' || item.key === 'denoise' || item.key === 'antiBlur';
-                        const desc =
-                          item.key === 'hdr'
-                            ? `${compOptions.burstCount}-exposure dynamic range fusion`
-                            : item.key === 'antiBlur'
-                              ? `${compOptions.burstCount}-frame burst, keeps sharpest shot`
-                              : item.key === 'denoise'
-                                ? `${compOptions.burstCount}-frame noise reduction`
-                                : item.desc;
-                        return (
+                {optionsTab === 'compute' && (() => {
+                  const counts = getCompCounts(compOptions);
+                  const plan = planCompBurst(compOptions);
+                  const hasMulti = compOptions.antiBlur || compOptions.denoise || compOptions.hdr;
+                  const savedFrames = Math.max(0, plan.naiveFrames - plan.totalFrames);
+                  return (
+                    <div className="space-y-3 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <span className="font-medium block">Computational capture</span>
+                          <span className="text-[11px] text-[#8a8a93]">
+                            Stack any modes together · all off by default
+                          </span>
+                        </div>
+                        {hasAnyCompEnabled(compOptions) && (
                           <button
-                            key={item.key}
                             type="button"
-                            onClick={() => toggleComp(item.key)}
-                            aria-pressed={on}
-                            className={`vf-press w-full px-3.5 py-2.5 rounded-2xl flex items-center justify-between gap-3 text-left border ${
-                              on
-                                ? 'bg-[#e85d2a]/18 border-[#e85d2a]/55 text-white'
-                                : 'bg-white/[0.05] border-white/[0.06] text-[#d4d4d8] hover:bg-white/[0.09]'
-                            }`}
+                            onClick={() =>
+                              setCompOptions((prev) => ({
+                                ...DEFAULT_COMP_OPTIONS,
+                                burstCount: prev.burstCount,
+                                hdrCount: prev.hdrCount,
+                                denoiseCount: prev.denoiseCount,
+                                antiBlurCount: prev.antiBlurCount,
+                              }))
+                            }
+                            className="min-h-[32px] px-2.5 rounded-lg bg-white/10 hover:bg-white/20 text-[11px] font-medium text-[#e4e4e7]"
                           >
-                            <div className="min-w-0">
-                              <span className="font-medium block">
-                                {item.label}
-                                {isBurst && (
-                                  <span className="ml-1.5 text-[11px] text-[#8a8a93]">
-                                    · {compOptions.burstCount} shots
-                                  </span>
-                                )}
-                              </span>
-                              <span className="text-[11px] text-[#a1a1aa] block truncate">
-                                {desc}
-                              </span>
-                            </div>
-                            <span
-                              key={on ? 'on' : 'off'}
-                              className={`vf-chip-pop shrink-0 px-2 py-1 rounded-lg font-mono text-[10px] font-semibold ${
-                                on ? 'bg-[#e85d2a] text-white' : 'bg-white/10 text-[#a1a1aa]'
-                              }`}
-                            >
-                              {on ? 'On' : 'Off'}
-                            </span>
+                            Turn all off
                           </button>
-                        );
-                      })}
-                    </div>
-
-                    <div className="pt-2.5 border-t border-white/[0.08] space-y-2">
-                      <div className="flex items-center justify-between font-mono text-[11px]">
-                        <span className="text-[#a1a1aa]">Burst frame count</span>
-                        <span className="text-white tabular-nums">
-                          {compOptions.burstCount} shots
-                        </span>
+                        )}
                       </div>
-                      <div className="grid grid-cols-4 gap-1.5">
-                        {BURST_COUNT_OPTIONS.map((count: BurstCount) => {
-                          const selected = compOptions.burstCount === count;
+
+                      <div className="space-y-1.5">
+                        {COMP_ITEMS.map((item) => {
+                          const on = compOptions[item.key];
+                          const countKey =
+                            item.key === 'hdr'
+                              ? 'hdrCount'
+                              : item.key === 'denoise'
+                                ? 'denoiseCount'
+                                : item.key === 'antiBlur'
+                                  ? 'antiBlurCount'
+                                  : null;
+                          const itemCount =
+                            item.key === 'hdr'
+                              ? counts.hdrCount
+                              : item.key === 'denoise'
+                                ? counts.denoiseCount
+                                : item.key === 'antiBlur'
+                                  ? counts.antiBlurCount
+                                  : null;
+                          const desc =
+                            item.key === 'hdr'
+                              ? `${counts.hdrCount}-stop dynamic range fusion`
+                              : item.key === 'antiBlur'
+                                ? `${counts.antiBlurCount}-frame sharpness selection`
+                                : item.key === 'denoise'
+                                  ? `${counts.denoiseCount}-frame noise reduction`
+                                  : item.desc;
                           return (
-                            <button
-                              key={count}
-                              type="button"
-                              aria-pressed={selected}
-                              onClick={() =>
-                                setCompOptions((prev) => ({ ...prev, burstCount: count }))
-                              }
-                              className={`vf-press min-h-[38px] rounded-xl font-mono text-xs font-semibold tabular-nums ${
-                                selected
-                                  ? 'bg-[#e85d2a] text-white'
-                                  : 'bg-white/[0.08] text-[#d4d4d8] hover:bg-white/[0.14]'
+                            <div
+                              key={item.key}
+                              className={`rounded-2xl border transition-colors ${
+                                on
+                                  ? 'bg-[#e85d2a]/16 border-[#e85d2a]/50'
+                                  : 'bg-white/[0.05] border-white/[0.06]'
                               }`}
                             >
-                              {count}
-                            </button>
+                              <button
+                                type="button"
+                                onClick={() => toggleComp(item.key)}
+                                aria-pressed={on}
+                                className="vf-press w-full px-3.5 py-2.5 flex items-center justify-between gap-3 text-left"
+                              >
+                                <div className="min-w-0">
+                                  <span
+                                    className={`font-medium block ${
+                                      on ? 'text-white' : 'text-[#d4d4d8]'
+                                    }`}
+                                  >
+                                    {item.label}
+                                    {itemCount !== null && (
+                                      <span className="ml-1.5 font-mono text-[11px] text-[#a1a1aa] tabular-nums">
+                                        · {itemCount}
+                                      </span>
+                                    )}
+                                  </span>
+                                  <span className="text-[11px] text-[#a1a1aa] block truncate">
+                                    {desc}
+                                  </span>
+                                </div>
+                                <span
+                                  key={on ? 'on' : 'off'}
+                                  className={`vf-chip-pop shrink-0 px-2 py-1 rounded-lg font-mono text-[10px] font-semibold ${
+                                    on ? 'bg-[#e85d2a] text-white' : 'bg-white/10 text-[#a1a1aa]'
+                                  }`}
+                                >
+                                  {on ? 'On' : 'Off'}
+                                </span>
+                              </button>
+
+                              {countKey && itemCount !== null && (
+                                <div className="px-3.5 pb-2.5 pt-0.5 flex items-center justify-between gap-2">
+                                  <span className="font-mono text-[10px] text-[#9a9aa2] shrink-0">
+                                    {item.key === 'hdr' ? 'Brackets' : 'Frames'}
+                                  </span>
+                                  <div className="grid grid-cols-4 gap-1 w-[156px]">
+                                    {BURST_COUNT_OPTIONS.map((count: BurstCount) => {
+                                      const selected = itemCount === count;
+                                      return (
+                                        <button
+                                          key={count}
+                                          type="button"
+                                          aria-label={`${item.label} ${count} frames`}
+                                          aria-pressed={selected}
+                                          onClick={() =>
+                                            setCompOptions((prev) => ({
+                                              ...prev,
+                                              [countKey]: count,
+                                              burstCount:
+                                                item.key === 'hdr' ? count : prev.burstCount,
+                                            }))
+                                          }
+                                          className={`vf-press min-h-[28px] rounded-lg font-mono text-[11px] font-semibold tabular-nums ${
+                                            selected
+                                              ? on
+                                                ? 'bg-[#e85d2a] text-white'
+                                                : 'bg-white/25 text-white'
+                                              : 'bg-white/[0.08] text-[#a1a1aa] hover:bg-white/[0.14]'
+                                          }`}
+                                        >
+                                          {count}
+                                        </button>
+                                      );
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
                           );
                         })}
                       </div>
-                    </div>
 
-                    <p className="text-[11px] text-[#8a8a93] leading-snug">
-                      One burst mode runs per shot and requires JPEG format.
-                    </p>
-                  </div>
-                )}
+                      {plan.pipelineSteps.length > 0 ? (
+                        <div className="pt-2 border-t border-white/[0.08] flex flex-col gap-1">
+                          <div className="flex items-center justify-between gap-2 font-mono text-[11px]">
+                            <span className="text-[#a1a1aa]">Pipeline</span>
+                            <span className="text-white tabular-nums">
+                              {hasMulti ? `${plan.totalFrames} frames total` : 'Single shot'}
+                              {savedFrames > 0 ? ` · saved ${savedFrames}` : ''}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-[#d4d4d8] truncate">
+                            {plan.pipelineSteps.join(' → ')}
+                          </p>
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-[#8a8a93] leading-snug">
+                          Enable any combination together. Burst modes share base frames and require JPEG format.
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
 
                 {/* TAB 4: FILM LOOK — Compact horizontal strip so viewfinder stays wide open */}
                 {optionsTab === 'film' && (

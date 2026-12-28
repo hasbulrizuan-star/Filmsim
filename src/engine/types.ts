@@ -522,6 +522,18 @@ export type PhotoStatus =
 
 export type RawSourceKind = 'none' | 'decoded' | 'embedded';
 
+export interface PhotoMetadata {
+  camera?: string;
+  lens?: string;
+  focalLength?: string;
+  aperture?: string;
+  shutter?: string;
+  iso?: string;
+  dateTaken?: string;
+  format?: string;
+  fileSizeBytes?: number;
+}
+
 export interface PhotoItem {
   id: string;
   name: string;
@@ -539,6 +551,7 @@ export interface PhotoItem {
   previewCanvas: HTMLCanvasElement;
   /** Optional linear floating-point RAW edit buffer (preserves 14-bit sensor dynamic range). */
   linearPreview?: LinearHdrBuffer;
+  metadata?: PhotoMetadata;
   autoBase: AutoBase;
   autoBaseEnabled: boolean;
   autoEdited: boolean;

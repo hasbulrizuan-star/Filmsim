@@ -150,6 +150,15 @@ export function loadCameraSettings(): PersistedCameraSettings {
     const burstCount = VALID_BURST.includes(co?.burstCount as BurstCount)
       ? (co!.burstCount as BurstCount)
       : DEFAULT_COMP_OPTIONS.burstCount;
+    const hdrCount = VALID_BURST.includes(co?.hdrCount as BurstCount)
+      ? (co!.hdrCount as BurstCount)
+      : burstCount;
+    const denoiseCount = VALID_BURST.includes(co?.denoiseCount as BurstCount)
+      ? (co!.denoiseCount as BurstCount)
+      : burstCount;
+    const antiBlurCount = VALID_BURST.includes(co?.antiBlurCount as BurstCount)
+      ? (co!.antiBlurCount as BurstCount)
+      : burstCount;
 
     return {
       flashMode,
@@ -176,6 +185,9 @@ export function loadCameraSettings(): PersistedCameraSettings {
         hdr: Boolean(co?.hdr),
         detail: Boolean(co?.detail),
         burstCount,
+        hdrCount,
+        denoiseCount,
+        antiBlurCount,
       },
       mirrorFrontCamera:
         typeof p.mirrorFrontCamera === 'boolean' ? p.mirrorFrontCamera : true,

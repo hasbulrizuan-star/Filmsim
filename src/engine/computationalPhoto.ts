@@ -291,19 +291,34 @@ export function scoreSharpness(canvas: HTMLCanvasElement): number {
  * - Merges in YCbCr using noise-adaptive Cauchy robust kernels (separate luma/chroma)
  * - Cleans low-light shadow chroma noise gently while preserving crisp micro-contrast
  */
-export function blendDenoiseFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
+export function blendDenoiseFrames(
+  frames: HTMLCanvasElement[],
+  opts?: {
+    precomputedProxies?: LumaProxy[];
+    forcedRefIdx?: number;
+    skipSharpen?: boolean;
+  },
+): HTMLCanvasElement {
   if (frames.length === 0) {
     throw new Error('No frames to denoise');
   }
   if (frames.length === 1) return frames[0];
 
-  const proxies = frames.map((f) => buildLumaProxy(f, 192));
+  const proxies =
+    opts?.precomputedProxies && opts.precomputedProxies.length === frames.length
+      ? opts.precomputedProxies
+      : frames.map((f) => buildLumaProxy(f, 192));
   let refIdx = 0;
   let bestSharp = -1;
-  for (let i = 0; i < proxies.length; i++) {
-    if (proxies[i].sharpness > bestSharp) {
-      bestSharp = proxies[i].sharpness;
-      refIdx = i;
+  if (typeof opts?.forcedRefIdx === 'number' && opts.forcedRefIdx >= 0 && opts.forcedRefIdx < frames.length) {
+    refIdx = opts.forcedRefIdx;
+    bestSharp = proxies[refIdx].sharpness;
+  } else {
+    for (let i = 0; i < proxies.length; i++) {
+      if (proxies[i].sharpness > bestSharp) {
+        bestSharp = proxies[i].sharpness;
+        refIdx = i;
+      }
     }
   }
 
@@ -388,9 +403,12 @@ export function blendDenoiseFrames(frames: HTMLCanvasElement[]): HTMLCanvasEleme
         const cbM = b - yM;
         const crM = r - yM;
 
-        const baseY = 0.299 * refData[ro] + 0.587 * refData[ro + 1] + 0.114 * refData[ro + 2];
-        const baseCb = refData[ro + 2] - baseY;
-        const baseCr = refData[ro] - baseY;
+        const rr = refData[ro];
+        const rg = refData[ro + 1];
+        const rb = refData[ro + 2];
+        const baseY = 0.299 * rr + 0.587 * rg + 0.114 * rb;
+        const baseCb = rb - baseY;
+        const baseCr = rr - baseY;
 
         // Edge-aware luma weight: keep strong edges crisp, merge flat/noisy regions aggressively
         let edgeMag = 0;
@@ -498,7 +516,10 @@ export function blendDenoiseFrames(frames: HTMLCanvasElement[]): HTMLCanvasEleme
 
   outCtx.putImageData(refImg, 0, 0);
   // Subtle micro-detail recovery so strong denoise stays crisp, not waxy
-  applyPreCaptureDetailStrength(out, 0.38);
+  // (skipped when HDR or explicit Detail runs right after to avoid double-sharpening)
+  if (!opts?.skipSharpen) {
+    applyPreCaptureDetailStrength(out, 0.38);
+  }
   return out;
 }
 
@@ -512,22 +533,36 @@ export function blendDenoiseFrames(frames: HTMLCanvasElement[]): HTMLCanvasEleme
  *   pulls genuine unclipped radiance from darker bracketed frames
  * - Applies luminance-preserving C1 highlight shoulder (0..0.72 untouched!)
  */
-export function blendHdrFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
+export function blendHdrFrames(
+  frames: HTMLCanvasElement[],
+  opts?: {
+    precomputedProxies?: LumaProxy[];
+    forcedRefIdx?: number;
+    skipSharpen?: boolean;
+  },
+): HTMLCanvasElement {
   if (frames.length === 0) {
     throw new Error('No frames for HDR');
   }
   if (frames.length === 1) return frames[0];
 
-  const proxies = frames.map((f) => buildLumaProxy(f, 192));
-  // Anchor on the best-exposed + sharpest frame near midtone (124)
+  const proxies =
+    opts?.precomputedProxies && opts.precomputedProxies.length === frames.length
+      ? opts.precomputedProxies
+      : frames.map((f) => buildLumaProxy(f, 192));
+  // Anchor on the forced sharp/denoised frame when provided, otherwise best-exposed + sharpest near midtone (124)
   let refIdx = 0;
-  let bestAnchor = -1;
-  for (let i = 0; i < proxies.length; i++) {
-    const expScore = Math.exp(-Math.pow((proxies[i].mean - 124) / 64, 2));
-    const score = proxies[i].sharpness * (0.35 + 0.65 * expScore);
-    if (score > bestAnchor) {
-      bestAnchor = score;
-      refIdx = i;
+  if (typeof opts?.forcedRefIdx === 'number' && opts.forcedRefIdx >= 0 && opts.forcedRefIdx < frames.length) {
+    refIdx = opts.forcedRefIdx;
+  } else {
+    let bestAnchor = -1;
+    for (let i = 0; i < proxies.length; i++) {
+      const expScore = Math.exp(-Math.pow((proxies[i].mean - 124) / 64, 2));
+      const score = proxies[i].sharpness * (0.35 + 0.65 * expScore);
+      if (score > bestAnchor) {
+        bestAnchor = score;
+        refIdx = i;
+      }
     }
   }
 
@@ -790,9 +825,140 @@ export function blendHdrFrames(frames: HTMLCanvasElement[]): HTMLCanvasElement {
     od[o + 3] = 255;
   }
   outCtx.putImageData(outImg, 0, 0);
-  // Crisp micro-detail + local clarity recovery
-  applyPreCaptureDetailStrength(out, 0.44);
+  // Crisp micro-detail + local clarity recovery (run once at final stage only)
+  if (!opts?.skipSharpen) {
+    applyPreCaptureDetailStrength(out, 0.44);
+  }
   return out;
+}
+
+function releaseCanvasBuffer(canvas: HTMLCanvasElement | null | undefined, keep?: HTMLCanvasElement | null): void {
+  if (!canvas || canvas === keep) return;
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+export interface ComputationalPipelineInput {
+  /** 0 EV frames (shared across Anti-Blur, Denoise, and HDR anchor). */
+  baseFrames: HTMLCanvasElement[];
+  /** Non-zero EV bracket frames for HDR fusion. */
+  hdrFrames: HTMLCanvasElement[];
+  antiBlur: boolean;
+  denoise: boolean;
+  hdr: boolean;
+  detail: boolean;
+}
+
+/**
+ * Unified, optimal computational photography pipeline that allows every mode
+ * to run together cleanly with shared luma proxies, zero double-sharpening,
+ * and immediate disposal of intermediate buffers:
+ *
+ *   1. Anti-Blur (rank base frames by sharpness, drop blurry outliers)
+ *   2. Denoise   (temporal YCbCr merge onto the #1 sharpest anchor)
+ *   3. HDR       (linear-light exposure fusion aligned to the clean sharp anchor)
+ *   4. Detail    (single noise-cored dual-radius sharpening pass at the very end)
+ */
+export function runComputationalPipeline(input: ComputationalPipelineInput): HTMLCanvasElement | null {
+  const { antiBlur, denoise, hdr, detail } = input;
+  const baseFrames = input.baseFrames.filter(Boolean);
+  const hdrFrames = input.hdrFrames.filter(Boolean);
+  if (baseFrames.length === 0 && hdrFrames.length === 0) return null;
+
+  let workingBase: HTMLCanvasElement | null = null;
+  let workingBaseProxy: LumaProxy | null = null;
+
+  if (baseFrames.length > 0) {
+    // Score base frames once and share proxies across Anti-Blur, Denoise, and HDR
+    const scored = baseFrames.map((canvas) => ({
+      canvas,
+      proxy: buildLumaProxy(canvas, 192),
+    }));
+
+    if (antiBlur && scored.length > 1) {
+      scored.sort((a, b) => b.proxy.sharpness - a.proxy.sharpness);
+    }
+
+    const bestSharp = scored.reduce((m, s) => (s.proxy.sharpness > m ? s.proxy.sharpness : m), 0);
+
+    if (denoise && scored.length > 1) {
+      // Keep the sharpest frame at index 0 and drop severely motion-blurred frames
+      // so they never soften the denoised merge.
+      const keep = antiBlur
+        ? scored.filter((s, idx) => idx === 0 || s.proxy.sharpness >= bestSharp * 0.45)
+        : scored;
+      const keepCanvases = keep.map((s) => s.canvas);
+      const keepProxies = keep.map((s) => s.proxy);
+      const forcedAnchorIdx = antiBlur ? 0 : undefined;
+
+      // Immediately release dropped blurry frames before allocating merge buffers
+      for (const s of scored) {
+        if (!keepCanvases.includes(s.canvas)) {
+          releaseCanvasBuffer(s.canvas);
+        }
+      }
+
+      const skipDenoiseSharpen = hdr || detail;
+      workingBase = blendDenoiseFrames(keepCanvases, {
+        precomputedProxies: keepProxies,
+        forcedRefIdx: forcedAnchorIdx,
+        skipSharpen: skipDenoiseSharpen,
+      });
+      // Release source base frames as soon as they are merged into workingBase
+      for (const c of keepCanvases) releaseCanvasBuffer(c, workingBase);
+      workingBaseProxy = hdr ? buildLumaProxy(workingBase, 192) : null;
+    } else if (antiBlur && scored.length > 1) {
+      // Anti-Blur only: keep the #1 sharpest frame and free all duplicates immediately
+      workingBase = scored[0].canvas;
+      workingBaseProxy = hdr ? scored[0].proxy : null;
+      for (let i = 1; i < scored.length; i++) {
+        releaseCanvasBuffer(scored[i].canvas, workingBase);
+      }
+    } else {
+      // Pick best single base frame (if multiple without antiBlur/denoise)
+      let bestIdx = 0;
+      for (let i = 1; i < scored.length; i++) {
+        if (scored[i].proxy.sharpness > scored[bestIdx].proxy.sharpness) bestIdx = i;
+      }
+      workingBase = scored[bestIdx].canvas;
+      workingBaseProxy = hdr ? scored[bestIdx].proxy : null;
+      for (let i = 0; i < scored.length; i++) {
+        if (i !== bestIdx) releaseCanvasBuffer(scored[i].canvas, workingBase);
+      }
+    }
+  }
+
+  let finalCanvas: HTMLCanvasElement | null = workingBase;
+
+  if (hdr && hdrFrames.length > 0) {
+    const hdrInputs: HTMLCanvasElement[] = [];
+    const hdrProxies: LumaProxy[] = [];
+    if (workingBase) {
+      hdrInputs.push(workingBase);
+      hdrProxies.push(workingBaseProxy ?? buildLumaProxy(workingBase, 192));
+    }
+    for (const hf of hdrFrames) {
+      hdrInputs.push(hf);
+      hdrProxies.push(buildLumaProxy(hf, 192));
+    }
+    finalCanvas = blendHdrFrames(hdrInputs, {
+      precomputedProxies: hdrProxies,
+      forcedRefIdx: workingBase ? 0 : undefined,
+      skipSharpen: detail,
+    });
+    for (const c of hdrInputs) releaseCanvasBuffer(c, finalCanvas);
+  } else if (hdrFrames.length > 0) {
+    // Safety fallback if hdrFrames arrived while hdr flag was off
+    if (!finalCanvas) finalCanvas = hdrFrames[0];
+    for (const hf of hdrFrames) releaseCanvasBuffer(hf, finalCanvas);
+  }
+
+  // Single final sharpening pass — never amplifies pre-denoise noise or double-sharpens
+  if (finalCanvas && detail) {
+    applyPreCaptureDetailStrength(finalCanvas, 0.72);
+  }
+
+  return finalCanvas;
 }
 
 /**

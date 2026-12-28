@@ -494,6 +494,35 @@ vec3 applyHslMix(vec3 srgb) {
   return hslToRgb(hsl);
 }
 
+void accBilateral(
+  vec3 sc,
+  float spL,
+  float spC,
+  float pC,
+  float invSigL2,
+  float invSigC2,
+  float nrAmt,
+  float cnrAmt,
+  inout float bilatL,
+  inout float wLSum,
+  inout vec3 bilatChroma,
+  inout float wCSum
+) {
+  float ls = luma709(sc);
+  float dp = sqrt(max(ls, 0.0)) - pC;
+  float dp2 = dp * dp;
+  if (nrAmt > 0.001) {
+    float wl = spL * exp(-dp2 * invSigL2);
+    bilatL += ls * wl;
+    wLSum += wl;
+  }
+  if (cnrAmt > 0.001) {
+    float wc = spC * exp(-dp2 * invSigC2);
+    bilatChroma += (sc - vec3(ls)) * wc;
+    wCSum += wc;
+  }
+}
+
 void main() {
   vec3 src = sampleLensRgb(vUv);
   if (uCompare > 0.5) {
@@ -538,45 +567,93 @@ void main() {
     }
   }
 
-  // 1a. Detail: Noise Reduction (luminance & chroma) + Optical Sharpen + Texture
+  // 1a. Detail: Strong Multi-Radius Bilateral Noise Reduction (luma & chroma) + Optical Sharpen + Texture
   bool needFine = (uSharpen > 0.001) || (uNoiseRed > 0.001) || (uColorNoiseRed > 0.001) || (abs(uTexture) > 0.001);
   if (needFine) {
-    float rad = clamp(max(uResolution.x, uResolution.y) / 1400.0, 0.75, 2.2);
-    vec2 stepUv = texel * rad;
-    vec3 n0 = decodeSourceLinear(sampleLensRgb(vUv + vec2(-stepUv.x, -stepUv.y)), uSourceEncoding);
-    vec3 n1 = decodeSourceLinear(sampleLensRgb(vUv + vec2( 0.0,      -stepUv.y)), uSourceEncoding);
-    vec3 n2 = decodeSourceLinear(sampleLensRgb(vUv + vec2( stepUv.x, -stepUv.y)), uSourceEncoding);
-    vec3 n3 = decodeSourceLinear(sampleLensRgb(vUv + vec2(-stepUv.x,  0.0     )), uSourceEncoding);
-    vec3 n5 = decodeSourceLinear(sampleLensRgb(vUv + vec2( stepUv.x,  0.0     )), uSourceEncoding);
-    vec3 n6 = decodeSourceLinear(sampleLensRgb(vUv + vec2(-stepUv.x,  stepUv.y)), uSourceEncoding);
-    vec3 n7 = decodeSourceLinear(sampleLensRgb(vUv + vec2( 0.0,       stepUv.y)), uSourceEncoding);
-    vec3 n8 = decodeSourceLinear(sampleLensRgb(vUv + vec2( stepUv.x,  stepUv.y)), uSourceEncoding);
-    vec3 blur = (n1 + n3 + n5 + n7) * 0.125 + (n0 + n2 + n6 + n8) * 0.0625 + lin * 0.25;
+    float lC0 = luma709(lin);
+    float rad = clamp(max(uResolution.x, uResolution.y) / 900.0, 0.9, 3.0);
+    vec2 s1 = texel * (rad * 1.15);
+    vec2 s2 = texel * (rad * 2.55);
+
+    // Ring 1 (8 taps around center)
+    vec3 n0 = decodeSourceLinear(sampleLensRgb(vUv + vec2(-s1.x, -s1.y)), uSourceEncoding);
+    vec3 n1 = decodeSourceLinear(sampleLensRgb(vUv + vec2( 0.0,  -s1.y)), uSourceEncoding);
+    vec3 n2 = decodeSourceLinear(sampleLensRgb(vUv + vec2( s1.x, -s1.y)), uSourceEncoding);
+    vec3 n3 = decodeSourceLinear(sampleLensRgb(vUv + vec2(-s1.x,  0.0 )), uSourceEncoding);
+    vec3 n5 = decodeSourceLinear(sampleLensRgb(vUv + vec2( s1.x,  0.0 )), uSourceEncoding);
+    vec3 n6 = decodeSourceLinear(sampleLensRgb(vUv + vec2(-s1.x,  s1.y)), uSourceEncoding);
+    vec3 n7 = decodeSourceLinear(sampleLensRgb(vUv + vec2( 0.0,   s1.y)), uSourceEncoding);
+    vec3 n8 = decodeSourceLinear(sampleLensRgb(vUv + vec2( s1.x,  s1.y)), uSourceEncoding);
+
+    vec3 innerBlur = (n1 + n3 + n5 + n7) * 0.125 + (n0 + n2 + n6 + n8) * 0.0625 + lin * 0.25;
+    float lB = luma709(innerBlur);
+
+    // Perform 2-ring perceptual bilateral denoise whenever either NR slider is active
+    if (uNoiseRed > 0.001 || uColorNoiseRed > 0.001) {
+      // Ring 2 (8 wider isotropic taps for blotchy high-ISO luma grain & color noise)
+      vec3 o0 = decodeSourceLinear(sampleLensRgb(vUv + vec2( 0.0,   -s2.y)), uSourceEncoding);
+      vec3 o1 = decodeSourceLinear(sampleLensRgb(vUv + vec2( 0.0,    s2.y)), uSourceEncoding);
+      vec3 o2 = decodeSourceLinear(sampleLensRgb(vUv + vec2(-s2.x,   0.0 )), uSourceEncoding);
+      vec3 o3 = decodeSourceLinear(sampleLensRgb(vUv + vec2( s2.x,   0.0 )), uSourceEncoding);
+      vec3 o4 = decodeSourceLinear(sampleLensRgb(vUv + vec2(-s2.x * 0.72, -s2.y * 0.72)), uSourceEncoding);
+      vec3 o5 = decodeSourceLinear(sampleLensRgb(vUv + vec2( s2.x * 0.72, -s2.y * 0.72)), uSourceEncoding);
+      vec3 o6 = decodeSourceLinear(sampleLensRgb(vUv + vec2(-s2.x * 0.72,  s2.y * 0.72)), uSourceEncoding);
+      vec3 o7 = decodeSourceLinear(sampleLensRgb(vUv + vec2( s2.x * 0.72,  s2.y * 0.72)), uSourceEncoding);
+
+      // Evaluate edge similarity in perceptual gamma space (uniform across shadows/midtones/sky)
+      float pC = sqrt(max(lC0, 0.0));
+      float invSigL = 1.0 / max(0.001, mix(0.032, 0.24, uNoiseRed));
+      float invSigC = 1.0 / max(0.001, mix(0.07, 0.36, uColorNoiseRed));
+      float invSigL2 = invSigL * invSigL;
+      float invSigC2 = invSigC * invSigC;
+      float spOuterL = mix(0.35, 0.95, uNoiseRed);
+
+      float wLSum = 1.0;
+      float bilatL = lC0;
+      float wCSum = 0.6;
+      vec3 bilatChroma = (lin - vec3(lC0)) * 0.6;
+
+      // GLSL ES 1.00 safe unrolled accumulation via helper function
+      accBilateral(n0, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+      accBilateral(n1, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+      accBilateral(n2, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+      accBilateral(n3, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+      accBilateral(n5, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+      accBilateral(n6, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+      accBilateral(n7, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+      accBilateral(n8, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+      accBilateral(o0, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+      accBilateral(o1, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+      accBilateral(o2, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+      accBilateral(o3, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+      accBilateral(o4, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+      accBilateral(o5, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+      accBilateral(o6, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+      accBilateral(o7, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+
+      float targetL = lC0;
+      if (uNoiseRed > 0.001) {
+        float cleanL = bilatL / max(wLSum, 0.0001);
+        targetL = mix(lC0, cleanL, clamp(uNoiseRed, 0.0, 1.0));
+      }
+
+      vec3 targetChroma = lin - vec3(lC0);
+      if (uColorNoiseRed > 0.001) {
+        vec3 cleanC = bilatChroma / max(wCSum, 0.0001);
+        targetChroma = mix(targetChroma, cleanC, clamp(uColorNoiseRed * 0.98, 0.0, 1.0));
+      }
+
+      lin = max(vec3(targetL) + targetChroma, vec3(0.0));
+    }
+
     float lC = luma709(lin);
-    float lB = luma709(blur);
 
-    // Color noise reduction (smooth chroma while keeping sharpness)
-    if (uColorNoiseRed > 0.001) {
-      vec3 chroma = lin - vec3(lC);
-      vec3 blurChroma = blur - vec3(lB);
-      lin = vec3(lC) + mix(chroma, blurChroma, uColorNoiseRed * 0.85);
-    }
-
-    // Luminance noise reduction (edge-preserving soft bilateral blend)
-    if (uNoiseRed > 0.001) {
-      float edge = abs(lC - lB);
-      float nrWeight = uNoiseRed * 0.82 * exp(-edge * 18.0);
-      float lOut = mix(lC, lB, nrWeight);
-      float r = lC > 0.0005 ? lOut / lC : 1.0;
-      lin = max(lin * clamp(r, 0.4, 2.0), vec3(0.0));
-      lC = luma709(lin);
-    }
-
-    // Luminance-only halo-clamped Sharpen & Texture
+    // Luminance-only halo-clamped Sharpen & Texture (noise-cored when NR is active)
     float fineBoost = uSharpen * 2.4 + uTexture * 1.4;
     if (abs(fineBoost) > 0.001) {
       float detail = lC - lB;
-      float damped = detail / (1.0 + abs(detail) * 6.0);
+      float nrCore = uNoiseRed > 0.001 ? smoothstep(0.0, 0.02 + uNoiseRed * 0.035, abs(detail)) : 1.0;
+      float damped = (detail * nrCore) / (1.0 + abs(detail) * 6.0);
       float lGain = clamp(lC + damped * fineBoost, 0.0, 12.0);
       float ratio = lC > 0.0005 ? lGain / lC : 1.0;
       lin = max(lin * clamp(ratio, 0.25, 2.5), vec3(0.0));
@@ -1931,8 +2008,11 @@ export function renderFallback2D(
 
   const fineBoost = ((adj.sharpen ?? 0) / 100) * 2.4 + ((adj.texture ?? 0) / 100) * 1.4;
   const nrAmt = (adj.noiseReduction ?? 0) / 100;
-  const srcCopy = Math.abs(fineBoost) > 0.001 || nrAmt > 0.001 ? new Uint8ClampedArray(d) : null;
-  const radStep = Math.max(1, Math.min(2, Math.round(Math.max(w, h) / 1400)));
+  const cnrAmt = (adj.colorNoiseReduction ?? 0) / 100;
+  const needCpuFine = Math.abs(fineBoost) > 0.001 || nrAmt > 0.001 || cnrAmt > 0.001;
+  const srcCopy = needCpuFine && !linBuf ? new Uint8ClampedArray(d) : null;
+  const linCopy = needCpuFine && linBuf ? new Float32Array(linBuf) : null;
+  const radStep = Math.max(1, Math.min(3, Math.round(Math.max(w, h) / 900)));
   const lut = params.lut;
   const lutStr = params.lutStrength / 100;
 
@@ -1950,31 +2030,84 @@ export function renderFallback2D(
       let baseG = linBuf ? Math.max(0, linBuf[i + 1]) : SRGB_TO_LIN[d[i + 1]];
       let baseB = linBuf ? Math.max(0, linBuf[i + 2]) : SRGB_TO_LIN[d[i + 2]];
 
-      if (srcCopy && !linBuf) {
-        const xm = x >= radStep ? x - radStep : 0;
-        const xp = x + radStep < w ? x + radStep : w - 1;
-        const ym = y >= radStep ? y - radStep : 0;
-        const yp = y + radStep < h ? y + radStep : h - 1;
-        const sL = (px: number, py: number) => {
+      if (srcCopy || linCopy) {
+        const readRgb = (px: number, py: number): [number, number, number] => {
           const idx = (py * w + px) * 4;
-          return 0.2126 * SRGB_TO_LIN[srcCopy[idx]] + 0.7152 * SRGB_TO_LIN[srcCopy[idx + 1]] + 0.0722 * SRGB_TO_LIN[srcCopy[idx + 2]];
+          if (linCopy) {
+            return [Math.max(0, linCopy[idx]), Math.max(0, linCopy[idx + 1]), Math.max(0, linCopy[idx + 2])];
+          }
+          return [SRGB_TO_LIN[srcCopy![idx]], SRGB_TO_LIN[srcCopy![idx + 1]], SRGB_TO_LIN[srcCopy![idx + 2]]];
         };
-        let lC = 0.2126 * baseR + 0.7152 * baseG + 0.0722 * baseB;
-        const lBlur = (sL(xm, y) + sL(xp, y) + sL(x, ym) + sL(x, yp)) * 0.125 + (sL(xm, ym) + sL(xp, ym) + sL(xm, yp) + sL(xp, yp)) * 0.0625 + lC * 0.25;
-        let lTarget = lC;
-        if (nrAmt > 0.001) {
-          const nw = nrAmt * 0.82 * Math.exp(-Math.abs(lC - lBlur) * 18);
-          lTarget = lC + (lBlur - lC) * nw;
+        const r1 = radStep;
+        const r2 = Math.max(2, Math.round(radStep * 2.2));
+        const xm1 = x >= r1 ? x - r1 : 0;
+        const xp1 = x + r1 < w ? x + r1 : w - 1;
+        const ym1 = y >= r1 ? y - r1 : 0;
+        const yp1 = y + r1 < h ? y + r1 : h - 1;
+        const xm2 = x >= r2 ? x - r2 : 0;
+        const xp2 = x + r2 < w ? x + r2 : w - 1;
+        const ym2 = y >= r2 ? y - r2 : 0;
+        const yp2 = y + r2 < h ? y + r2 : h - 1;
+
+        const lC0 = 0.2126 * baseR + 0.7152 * baseG + 0.0722 * baseB;
+        const pC = Math.sqrt(Math.max(0, lC0));
+        const invSigL2 = 1 / Math.max(0.0001, (0.032 + (0.24 - 0.032) * nrAmt) ** 2);
+        const invSigC2 = 1 / Math.max(0.0001, (0.07 + (0.36 - 0.07) * cnrAmt) ** 2);
+
+        const coords: Array<[number, number, number]> = [
+          [xm1, y, 1], [xp1, y, 1], [x, ym1, 1], [x, yp1, 1],
+          [xm1, ym1, 0.75], [xp1, ym1, 0.75], [xm1, yp1, 0.75], [xp1, yp1, 0.75],
+          [xm2, y, 0.65], [xp2, y, 0.65], [x, ym2, 0.65], [x, yp2, 0.65],
+        ];
+
+        let lBlur = lC0 * 0.25;
+        let wLSum = 1;
+        let bilatL = lC0;
+        let wCSum = 0.6;
+        let cR = (baseR - lC0) * 0.6;
+        let cG = (baseG - lC0) * 0.6;
+        let cB = (baseB - lC0) * 0.6;
+
+        for (let ci = 0; ci < coords.length; ci++) {
+          const [sx, sy, sp] = coords[ci];
+          const [sr, sg, sb] = readRgb(sx, sy);
+          const ls = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+          if (ci < 4) lBlur += ls * 0.125;
+          else if (ci < 8) lBlur += ls * 0.0625;
+          const dp = Math.sqrt(Math.max(0, ls)) - pC;
+          const dp2 = dp * dp;
+          if (nrAmt > 0.001) {
+            const wl = sp * Math.exp(-dp2 * invSigL2);
+            bilatL += ls * wl;
+            wLSum += wl;
+          }
+          if (cnrAmt > 0.001) {
+            const wc = (ci >= 8 ? 1.15 : 0.85) * Math.exp(-dp2 * invSigC2);
+            cR += (sr - ls) * wc;
+            cG += (sg - ls) * wc;
+            cB += (sb - ls) * wc;
+            wCSum += wc;
+          }
+        }
+
+        let targetL = nrAmt > 0.001 ? lC0 + (bilatL / wLSum - lC0) * nrAmt : lC0;
+        let dR = baseR - lC0;
+        let dG = baseG - lC0;
+        let dB = baseB - lC0;
+        if (cnrAmt > 0.001) {
+          const cf = Math.min(1, cnrAmt * 0.98);
+          dR += (cR / wCSum - dR) * cf;
+          dG += (cG / wCSum - dG) * cf;
+          dB += (cB / wCSum - dB) * cf;
         }
         if (Math.abs(fineBoost) > 0.001) {
-          const det = lTarget - lBlur;
+          const det = targetL - lBlur;
           const damped = det / (1 + Math.abs(det) * 6);
-          lTarget = Math.max(0, Math.min(4, lTarget + damped * fineBoost));
+          targetL = Math.max(0, Math.min(4, targetL + damped * fineBoost));
         }
-        const ratio = lC > 0.0005 ? Math.max(0.25, Math.min(2.5, lTarget / lC)) : 1;
-        baseR *= ratio;
-        baseG *= ratio;
-        baseB *= ratio;
+        baseR = Math.max(0, targetL + dR);
+        baseG = Math.max(0, targetL + dG);
+        baseB = Math.max(0, targetL + dB);
       }
 
       let r = baseR * expMul * wbR;

@@ -12,6 +12,7 @@ import {
   Eye,
   Film,
   ImagePlus,
+  Info,
   Layers,
   Maximize2,
   Minimize2,
@@ -585,6 +586,45 @@ export function App() {
   const cancelBatchRef = useRef(false);
   const activeWorkerPoolRef = useRef<LibRawWorkerPool | null>(null);
   const compareDownAtRef = useRef<number>(0);
+  const compareHoldTimerRef = useRef<number | null>(null);
+  const swipeStartRef = useRef<{
+    x: number;
+    y: number;
+    time: number;
+    pointerId: number;
+    active: boolean;
+  } | null>(null);
+  const [swipeOffsetX, setSwipeOffsetX] = useState(0);
+  const [showPhotoInfo, setShowPhotoInfo] = useState(false);
+
+  const clearCompareHoldTimer = useCallback(() => {
+    if (compareHoldTimerRef.current !== null) {
+      window.clearTimeout(compareHoldTimerRef.current);
+      compareHoldTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (compareHoldTimerRef.current !== null) {
+        window.clearTimeout(compareHoldTimerRef.current);
+      }
+    };
+  }, []);
+
+  const stepActivePhoto = useCallback((delta: -1 | 1) => {
+    const list = photosRef.current;
+    if (list.length < 2) return;
+    setActiveId((cur) => {
+      const idx = list.findIndex((p) => p.id === cur);
+      const nextIdx = (idx < 0 ? 0 : idx) + delta;
+      if (nextIdx < 0 || nextIdx >= list.length) return cur;
+      return list[nextIdx].id;
+    });
+    setCompareLocked(false);
+    setWbPickMode(false);
+    setZoomView({ scale: 1, x: 0, y: 0 });
+  }, []);
 
   // Keep Android foreground ProcessingService (+ WakeLock + live progress bar) active for
   // captures, queues, AND full-resolution background batch exports.
@@ -977,6 +1017,7 @@ export function App() {
             thumbUrl: decoded.thumbUrl,
             previewCanvas: decoded.previewCanvas,
             linearPreview: decoded.linearPreview,
+            metadata: decoded.metadata,
             autoBase: decoded.autoBase,
             autoBaseEnabled: false,
             autoEdited: false,
@@ -1294,6 +1335,7 @@ export function App() {
             thumbUrl: decoded.thumbUrl,
             previewCanvas: decoded.previewCanvas,
             linearPreview: decoded.linearPreview,
+            metadata: decoded.metadata,
             autoBase: decoded.autoBase,
             autoBaseEnabled: false,
             autoEdited: false,
@@ -2588,15 +2630,22 @@ export function App() {
       } else if (e.key.toLowerCase() === 'f' && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         setIsFullscreen((v) => !v);
+      } else if (!isEditingCrop && e.key === 'ArrowLeft') {
+        e.preventDefault();
+        stepActivePhoto(-1);
+      } else if (!isEditingCrop && e.key === 'ArrowRight') {
+        e.preventDefault();
+        stepActivePhoto(1);
       } else if (e.key === 'Escape') {
         if (wbPickMode) setWbPickMode(false);
+        else if (showPhotoInfo) setShowPhotoInfo(false);
         else if (isFullscreen) setIsFullscreen(false);
         else if (zoomViewRef.current.scale > 1.02) resetZoom();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [appMode, activePhoto, handleUndo, handleRedo, wbPickMode, isFullscreen, isEditingCrop, zoomAroundPoint, resetZoom]);
+  }, [appMode, activePhoto, handleUndo, handleRedo, wbPickMode, showPhotoInfo, isFullscreen, isEditingCrop, zoomAroundPoint, resetZoom, stepActivePhoto]);
 
   const applyFullRawUpgrade = useCallback(
     (itemId: string, upgraded: FullResUpgradeResult): boolean => {
@@ -3698,6 +3747,9 @@ export function App() {
                     // Ignore unsupported pointer capture
                   }
                   if (map.size === 2) {
+                    clearCompareHoldTimer();
+                    swipeStartRef.current = null;
+                    setSwipeOffsetX(0);
                     setCompareHeld(false);
                     panStartRef.current = null;
                     const pts = Array.from(map.values());
@@ -3722,6 +3774,9 @@ export function App() {
                         Math.hypot(e.clientX - prevTap.x, e.clientY - prevTap.y) < 32
                       ) {
                         lastTapRef.current = { time: 0, x: 0, y: 0 };
+                        clearCompareHoldTimer();
+                        swipeStartRef.current = null;
+                        setSwipeOffsetX(0);
                         setCompareHeld(false);
                         if (zoomViewRef.current.scale > 1.05) {
                           resetZoom();
@@ -3740,7 +3795,25 @@ export function App() {
                         y: zoomViewRef.current.y,
                       };
                     } else if (e.button === 0) {
-                      setCompareHeld(true);
+                      const canSwipe = activeTool !== 'masking' && photosRef.current.length > 1;
+                      if (canSwipe) {
+                        swipeStartRef.current = {
+                          x: e.clientX,
+                          y: e.clientY,
+                          time: performance.now(),
+                          pointerId: e.pointerId,
+                          active: false,
+                        };
+                        clearCompareHoldTimer();
+                        compareHoldTimerRef.current = window.setTimeout(() => {
+                          compareHoldTimerRef.current = null;
+                          if (swipeStartRef.current && !swipeStartRef.current.active) {
+                            setCompareHeld(true);
+                          }
+                        }, 180);
+                      } else {
+                        setCompareHeld(true);
+                      }
                     }
                   }
                 }}
@@ -3778,12 +3851,45 @@ export function App() {
                     const dx = e.clientX - pan.startX;
                     const dy = e.clientY - pan.startY;
                     setZoomView(clampZoomView(zoomViewRef.current.scale, pan.x + dx, pan.y + dy));
+                    return;
+                  }
+
+                  if (map.size === 1 && swipeStartRef.current && swipeStartRef.current.pointerId === e.pointerId) {
+                    const s = swipeStartRef.current;
+                    const dx = e.clientX - s.x;
+                    const dy = e.clientY - s.y;
+                    if (!s.active && (Math.abs(dx) > 10 || Math.abs(dy) > 10)) {
+                      clearCompareHoldTimer();
+                      setCompareHeld(false);
+                      if (Math.abs(dx) > Math.abs(dy) * 1.15) {
+                        s.active = true;
+                      }
+                    }
+                    if (s.active) {
+                      const list = photosRef.current;
+                      const curIdx = list.findIndex((p) => p.id === activeId);
+                      const atEdge = (dx > 0 && curIdx <= 0) || (dx < 0 && curIdx >= list.length - 1);
+                      const damped = atEdge ? dx * 0.25 : Math.max(-180, Math.min(180, dx * 0.72));
+                      setSwipeOffsetX(damped);
+                    }
                   }
                 }}
                 onPointerUp={(e) => {
                   const map = activePointersRef.current;
                   map.delete(e.pointerId);
+                  clearCompareHoldTimer();
                   setCompareHeld(false);
+                  const swipe = swipeStartRef.current;
+                  if (swipe && swipe.pointerId === e.pointerId) {
+                    const dx = e.clientX - swipe.x;
+                    const elapsed = Math.max(1, performance.now() - swipe.time);
+                    const velocity = Math.abs(dx) / elapsed;
+                    if (swipe.active && (Math.abs(dx) > 58 || (Math.abs(dx) > 28 && velocity > 0.35))) {
+                      stepActivePhoto(dx < 0 ? 1 : -1);
+                    }
+                    swipeStartRef.current = null;
+                    setSwipeOffsetX(0);
+                  }
                   if (map.size < 2) {
                     pinchStartRef.current = null;
                   }
@@ -3801,6 +3907,9 @@ export function App() {
                 }}
                 onPointerCancel={(e) => {
                   activePointersRef.current.delete(e.pointerId);
+                  clearCompareHoldTimer();
+                  swipeStartRef.current = null;
+                  setSwipeOffsetX(0);
                   pinchStartRef.current = null;
                   panStartRef.current = null;
                   setCompareHeld(false);
@@ -3816,11 +3925,14 @@ export function App() {
                 onContextMenu={(e) => e.preventDefault()}
               >
                 <div
-                  className="relative inline-flex items-center justify-center max-w-full max-h-full will-change-transform"
+                  className={`relative inline-flex items-center justify-center max-w-full max-h-full will-change-transform ${
+                    swipeOffsetX === 0 ? 'transition-transform duration-150 ease-out' : ''
+                  }`}
                   style={
-                    !isEditingCrop && (zoomView.scale > 1 || zoomView.x !== 0 || zoomView.y !== 0)
+                    !isEditingCrop &&
+                    (zoomView.scale > 1 || zoomView.x !== 0 || zoomView.y !== 0 || swipeOffsetX !== 0)
                       ? {
-                          transform: `translate3d(${zoomView.x}px, ${zoomView.y}px, 0) scale(${zoomView.scale})`,
+                          transform: `translate3d(${zoomView.x + swipeOffsetX}px, ${zoomView.y}px, 0) scale(${zoomView.scale})`,
                           transformOrigin: 'center center',
                         }
                       : undefined
@@ -3900,6 +4012,45 @@ export function App() {
                     Original
                   </div>
                 )}
+
+                {showPhotoInfo && !wbPickMode && (() => {
+                  const meta = activePhoto.metadata;
+                  const exposureParts = [meta?.focalLength, meta?.aperture, meta?.shutter, meta?.iso].filter(
+                    Boolean,
+                  ) as string[];
+                  const sizeLabel = meta?.fileSizeBytes
+                    ? meta.fileSizeBytes >= 1024 * 1024
+                      ? `${(meta.fileSizeBytes / (1024 * 1024)).toFixed(1)} MB`
+                      : `${Math.round(meta.fileSizeBytes / 1024)} KB`
+                    : null;
+                  const fileParts = [
+                    meta?.format || (activePhoto.isRaw ? 'RAW' : undefined),
+                    `${activePhoto.originalWidth}×${activePhoto.originalHeight}`,
+                    sizeLabel,
+                    meta?.dateTaken,
+                  ].filter(Boolean) as string[];
+                  return (
+                    <div
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onPointerUp={(e) => e.stopPropagation()}
+                      className="absolute bottom-2.5 left-2.5 z-20 max-w-[calc(100%-20px)] rounded-xl bg-[#0e0e11]/90 backdrop-blur-md border border-white/12 px-3 py-2 shadow-2xl space-y-1 text-[11px] font-mono tabular-nums"
+                    >
+                      {exposureParts.length > 0 && (
+                        <div className="text-[#f4f4f5] tracking-tight">
+                          {exposureParts.join(' · ')}
+                        </div>
+                      )}
+                      {(meta?.camera || meta?.lens) && (
+                        <div className="text-[#a1a1aa] font-sans truncate">
+                          {[meta?.camera, meta?.lens].filter(Boolean).join(' · ')}
+                        </div>
+                      )}
+                      <div className="text-[#8a8a93]">
+                        {fileParts.join(' · ')}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Clean Viewport Info & Utility Bar */}
@@ -3909,7 +4060,7 @@ export function App() {
                 }`}
               >
                 <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 flex-1 overflow-hidden font-mono text-[11px] text-[#8a8a93] tabular-nums">
-                  <span className="truncate text-[#d4d4d8] max-w-[105px] sm:max-w-[220px]">
+                  <span className="truncate text-[#d4d4d8] max-w-[105px] sm:max-w-[200px]">
                     {activePhoto.name}
                   </span>
                   <span
@@ -3931,6 +4082,33 @@ export function App() {
                   >
                     {activePhoto.width}×{activePhoto.height}
                   </span>
+                  {(() => {
+                    const m = activePhoto.metadata;
+                    const compactExif = [m?.aperture, m?.shutter, m?.iso].filter(Boolean).join(' · ');
+                    if (!compactExif) return null;
+                    return (
+                      <span
+                        className={`text-[#a1a1aa] whitespace-nowrap truncate ${
+                          isFullscreen ? 'hidden min-[480px]:inline' : 'hidden md:inline'
+                        }`}
+                      >
+                        · {compactExif}
+                      </span>
+                    );
+                  })()}
+                  <button
+                    type="button"
+                    onClick={() => setShowPhotoInfo((v) => !v)}
+                    aria-label="Photo details"
+                    title="Photo details & EXIF"
+                    className={`min-h-[26px] min-w-[26px] rounded-md flex items-center justify-center shrink-0 transition-colors ${
+                      showPhotoInfo
+                        ? 'bg-[#e85d2a]/20 text-[#ffb899]'
+                        : 'text-[#8a8a93] hover:text-white hover:bg-white/[0.08]'
+                    }`}
+                  >
+                    <Info className="w-3.5 h-3.5" />
+                  </button>
                   {activePhoto.isRaw && activePhoto.rawSource === 'embedded' && !isFullscreen && (
                     <button
                       type="button"

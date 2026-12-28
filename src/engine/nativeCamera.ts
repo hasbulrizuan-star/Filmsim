@@ -47,7 +47,10 @@ export interface CompPhotoOptions {
   denoise: boolean;
   hdr: boolean;
   detail: boolean;
-  burstCount: BurstCount;
+  burstCount: BurstCount; // legacy fallback kept synced for backward compatibility
+  hdrCount: BurstCount;
+  denoiseCount: BurstCount;
+  antiBlurCount: BurstCount;
 }
 
 export const DEFAULT_MANUAL_SETTINGS: ManualCameraSettings = {
@@ -66,7 +69,89 @@ export const DEFAULT_COMP_OPTIONS: CompPhotoOptions = {
   hdr: false,
   detail: false,
   burstCount: 3,
+  hdrCount: 3,
+  denoiseCount: 3,
+  antiBlurCount: 3,
 };
+
+function clampBurstCount(val: unknown, fallback: BurstCount = 3): BurstCount {
+  return val === 2 || val === 3 || val === 5 || val === 7 ? val : fallback;
+}
+
+export function getCompCounts(comp: Partial<CompPhotoOptions>): {
+  hdrCount: BurstCount;
+  denoiseCount: BurstCount;
+  antiBlurCount: BurstCount;
+} {
+  const fb = clampBurstCount(comp.burstCount, 3);
+  return {
+    hdrCount: clampBurstCount(comp.hdrCount, fb),
+    denoiseCount: clampBurstCount(comp.denoiseCount, fb),
+    antiBlurCount: clampBurstCount(comp.antiBlurCount, fb),
+  };
+}
+
+export interface CompBurstPlan {
+  /** Number of 0 EV frames captured first (shared between Anti-Blur, Denoise, and HDR anchor). */
+  baseFrames: number;
+  /** Additional non-zero EV stops captured for HDR fusion (excludes 0 EV when baseFrames > 0). */
+  hdrStops: number[];
+  /** Total frames actually captured across the combined sequence. */
+  totalFrames: number;
+  /** Naive sum if modes ran separately (used to show saved shots). */
+  naiveFrames: number;
+  /** Ordered pipeline execution stages for display/diagnostics. */
+  pipelineSteps: string[];
+}
+
+/**
+ * Computes the de-duplicated, optimal capture & processing sequence when any
+ * combination of Stabilize, Anti-Blur, Denoise, HDR, and Detail are enabled together.
+ */
+export function planCompBurst(comp: CompPhotoOptions): CompBurstPlan {
+  const { hdrCount, denoiseCount, antiBlurCount } = getCompCounts(comp);
+  const pipelineSteps: string[] = [];
+  if (comp.stabilize) pipelineSteps.push('Stabilize');
+  if (comp.antiBlur) pipelineSteps.push('Anti-Blur');
+  if (comp.denoise) pipelineSteps.push('Denoise');
+  if (comp.hdr) pipelineSteps.push('HDR');
+  if (comp.detail) pipelineSteps.push('Detail');
+
+  const hasBaseBurst = comp.antiBlur || comp.denoise;
+  let baseFrames = 0;
+  if (hasBaseBurst) {
+    baseFrames = Math.max(
+      comp.antiBlur ? antiBlurCount : 0,
+      comp.denoise ? denoiseCount : 0,
+    );
+  } else if (comp.hdr && hdrCount % 2 === 1) {
+    baseFrames = 1;
+  }
+
+  const hdrStops: number[] = [];
+  if (comp.hdr) {
+    for (let i = 0; i < hdrCount; i++) {
+      const stop = hdrCount <= 1 ? 0 : -1.6 + (3.2 * i) / (hdrCount - 1);
+      if (baseFrames > 0 && Math.abs(stop) < 0.08) continue;
+      hdrStops.push(Number(stop.toFixed(2)));
+    }
+  }
+
+  const naiveFrames =
+    (comp.antiBlur ? antiBlurCount : 0) +
+    (comp.denoise ? denoiseCount : 0) +
+    (comp.hdr ? hdrCount : 0);
+
+  const totalFrames = hasBaseBurst || comp.hdr ? baseFrames + hdrStops.length : 1;
+
+  return {
+    baseFrames,
+    hdrStops,
+    totalFrames,
+    naiveFrames: Math.max(totalFrames, naiveFrames),
+    pipelineSteps,
+  };
+}
 
 export function hasAnyCompEnabled(comp: CompPhotoOptions): boolean {
   return comp.stabilize || comp.antiBlur || comp.denoise || comp.hdr || comp.detail;
@@ -653,7 +738,8 @@ export async function captureNativeLiveStill(
     settings.mode === 'manual' && settings.exposureTimeNs && settings.exposureTimeNs > 0
       ? Math.ceil(settings.exposureTimeNs / 1_000_000)
       : 0;
-  const burstMult = comp.hdr || comp.denoise || comp.antiBlur ? Math.max(2, comp.burstCount || 3) : 1;
+  const burstPlan = planCompBurst(comp);
+  const burstMult = Math.max(1, burstPlan.totalFrames);
   const timeoutMs = Math.max(needsLongTimeout ? 40000 : 18000, expMs * burstMult + 25000);
 
   ensureNativeCaptureDispatchers();

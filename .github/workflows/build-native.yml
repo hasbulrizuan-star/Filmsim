@@ -429,7 +429,7 @@ jobs:
                   // Concurrent FIFO capture job queue so users can shoot rapidly without blocking (guarded by camLock)
                   private static class CaptureJob {
                       final String requestId;
-                      final String mode; // null | "hdr" | "denoise" | "antiblur" | "raw"
+                      final String mode; // null | "combo" | "hdr" | "denoise" | "antiblur" | "raw" | "raw_combo"
                       final int expectedFrames;
                       final boolean wantDetail;
                       final boolean wantPortrait;
@@ -438,6 +438,11 @@ jobs:
                       final String rawFormat;
                       final int rawOrientation;
                       final CameraCharacteristics rawCc;
+                      final boolean wantAntiBlur;
+                      final boolean wantDenoise;
+                      final boolean wantHdr;
+                      final int baseCount;
+                      final int hdrExtraCount;
                       final List<byte[]> frames = new ArrayList<>();
                       final List<RawFrameSnapshot> rawFrames = new ArrayList<>();
                       final List<TotalCaptureResult> rawResults = new ArrayList<>();
@@ -448,12 +453,22 @@ jobs:
                       CaptureJob(String requestId, String mode, int expectedFrames, boolean wantDetail,
                                  boolean isSelfie, int equiv35mm, String rawFormat, int rawOrientation,
                                  CameraCharacteristics rawCc) {
-                          this(requestId, mode, expectedFrames, wantDetail, false, isSelfie, equiv35mm, rawFormat, rawOrientation, rawCc);
+                          this(requestId, mode, expectedFrames, wantDetail, false, isSelfie, equiv35mm, rawFormat, rawOrientation, rawCc,
+                               false, false, false, 0, 0);
                       }
 
                       CaptureJob(String requestId, String mode, int expectedFrames, boolean wantDetail,
                                  boolean wantPortrait, boolean isSelfie, int equiv35mm, String rawFormat,
                                  int rawOrientation, CameraCharacteristics rawCc) {
+                          this(requestId, mode, expectedFrames, wantDetail, wantPortrait, isSelfie, equiv35mm, rawFormat, rawOrientation, rawCc,
+                               false, false, false, 0, 0);
+                      }
+
+                      CaptureJob(String requestId, String mode, int expectedFrames, boolean wantDetail,
+                                 boolean wantPortrait, boolean isSelfie, int equiv35mm, String rawFormat,
+                                 int rawOrientation, CameraCharacteristics rawCc,
+                                 boolean wantAntiBlur, boolean wantDenoise, boolean wantHdr,
+                                 int baseCount, int hdrExtraCount) {
                           this.requestId = requestId;
                           this.mode = mode;
                           this.expectedFrames = expectedFrames;
@@ -464,6 +479,11 @@ jobs:
                           this.rawFormat = rawFormat;
                           this.rawOrientation = rawOrientation;
                           this.rawCc = rawCc;
+                          this.wantAntiBlur = wantAntiBlur;
+                          this.wantDenoise = wantDenoise;
+                          this.wantHdr = wantHdr;
+                          this.baseCount = baseCount;
+                          this.hdrExtraCount = hdrExtraCount;
                       }
                   }
                   private final ArrayDeque<CaptureJob> pendingJobs = new ArrayDeque<>();
@@ -535,6 +555,7 @@ jobs:
 
                   private static boolean isRawToJpgMode(String mode) {
                       return "raw_jpg".equals(mode)
+                          || "raw_combo".equals(mode)
                           || "raw_hdr".equals(mode)
                           || "raw_denoise".equals(mode)
                           || "raw_antiblur".equals(mode);
@@ -1889,6 +1910,10 @@ jobs:
                    * on ultra-high-res 50-108MP bursts. Multi-threaded + LUT accelerated.
                    */
                   private byte[] mergeHdrFrames(List<byte[]> frames, boolean applyDetail, boolean mirrorSelfie) throws Exception {
+                      return mergeHdrFrames(frames, applyDetail, mirrorSelfie, -1);
+                  }
+
+                  private byte[] mergeHdrFrames(List<byte[]> frames, boolean applyDetail, boolean mirrorSelfie, int forcedRefIdx) throws Exception {
                       int n = frames.size();
                       if (n == 0) throw new Exception("No valid HDR frames");
                       if (n == 1) return processSingleJpegBytes(frames.get(0), applyDetail, mirrorSelfie);
@@ -1899,7 +1924,7 @@ jobs:
                       for (int i = 0; i < n; i++) {
                           FrameProxy fp = analyzeFrameProxy(frames.get(i));
                           proxies.add(fp);
-                          if (fp != null) {
+                          if (forcedRefIdx < 0 && fp != null) {
                               double expScore = Math.exp(-Math.pow((fp.mean - 122.0) / 68.0, 2.0));
                               double score = fp.sharpness * (0.35 + 0.65 * expScore);
                               if (score > bestAnchor) {
@@ -1907,6 +1932,9 @@ jobs:
                                   refIdx = i;
                               }
                           }
+                      }
+                      if (forcedRefIdx >= 0 && forcedRefIdx < n) {
+                          refIdx = forcedRefIdx;
                       }
 
                       int oriTag = readExifOrientation(frames.get(refIdx));
@@ -2333,9 +2361,13 @@ jobs:
                    * on ultra-high-res 50-108MP bursts. Multi-threaded + conditional daylight chroma pass.
                    */
                   private byte[] mergeDenoiseFrames(List<byte[]> frames, boolean applyDetail, boolean mirrorSelfie) throws Exception {
+                      return mergeDenoiseFrames(frames, applyDetail, mirrorSelfie, false);
+                  }
+
+                  private byte[] mergeDenoiseFrames(List<byte[]> frames, boolean applyDetail, boolean mirrorSelfie, boolean isIntermediate) throws Exception {
                       int n = frames.size();
                       if (n == 0) throw new Exception("No valid denoise frames");
-                      if (n == 1) return processSingleJpegBytes(frames.get(0), applyDetail, mirrorSelfie);
+                      if (n == 1) return isIntermediate ? frames.get(0) : processSingleJpegBytes(frames.get(0), applyDetail, mirrorSelfie);
 
                       List<FrameProxy> proxies = new ArrayList<>(n);
                       int refIdx = 0;
@@ -2350,7 +2382,8 @@ jobs:
                       }
 
                       int oriTag = readExifOrientation(frames.get(refIdx));
-                      int rotDeg = rotationDegreesFromExif(oriTag);
+                      int rotDeg = isIntermediate ? 0 : rotationDegreesFromExif(oriTag);
+                      boolean effMirror = isIntermediate ? false : mirrorSelfie;
                       FrameProxy refProxy = proxies.get(refIdx);
                       final float baseSigma = Math.max(6.2f, (refProxy != null ? refProxy.noiseSigma : 4.5f) * 1.85f);
                       final boolean needChromaClean = true;
@@ -2369,7 +2402,7 @@ jobs:
 
                       final int fw = w;
                       final int fh = h;
-                      final float sharpenStrength = applyDetail ? 0.68f : 0.38f;
+                      final float sharpenStrength = isIntermediate ? 0f : (applyDetail ? 0.68f : 0.38f);
                       FullResStripWriter writer = null;
 
                       if (canDecodeBurstInMemory(fw, fh, n)) {
@@ -2479,11 +2512,16 @@ jobs:
 
                               framePx = null;
                               if (needChromaClean) cleanShadowChromaInPlace(merged, fw, fh);
-                              sharpenStripLumaInPlace(merged, fw, fh, sharpenStrength);
-                              int[] outWH = new int[2];
-                              int[] cropped = cropPixelsToAspect(merged, fw, fh, curAspectRatio, outWH);
-                              writer = new FullResStripWriter(outWH[0], outWH[1], mirrorSelfie, rotDeg);
-                              writer.writeStrip(0, cropped, 0, outWH[1]);
+                              if (!isIntermediate) {
+                                  sharpenStripLumaInPlace(merged, fw, fh, sharpenStrength);
+                                  int[] outWH = new int[2];
+                                  int[] cropped = cropPixelsToAspect(merged, fw, fh, curAspectRatio, outWH);
+                                  writer = new FullResStripWriter(outWH[0], outWH[1], effMirror, rotDeg);
+                                  writer.writeStrip(0, cropped, 0, outWH[1]);
+                              } else {
+                                  writer = new FullResStripWriter(fw, fh, false, 0);
+                                  writer.writeStrip(0, merged, 0, fh);
+                              }
                               byte[] rawOut = writer.compressJpeg(99);
                               return copyExifTags(frames.get(refIdx), rawOut, oriTag);
                           } catch (OutOfMemoryError oom) {
@@ -2508,10 +2546,10 @@ jobs:
                               shifts[i] = estimateFullShift(refProxy, fp, fw, fh, false);
                           }
 
-                          final int[] cr = computeAspectCropRect(fw, fh, curAspectRatio);
+                          final int[] cr = isIntermediate ? new int[]{ 0, 0, fw, fh } : computeAspectCropRect(fw, fh, curAspectRatio);
                           final int cropX = cr[0], cropY = cr[1], cropW = cr[2], cropH = cr[3];
-                          final boolean needsCrop = (cropX != 0 || cropY != 0 || cropW != fw || cropH != fh);
-                          writer = new FullResStripWriter(cropW, cropH, mirrorSelfie, rotDeg);
+                          final boolean needsCrop = (!isIntermediate) && (cropX != 0 || cropY != 0 || cropW != fw || cropH != fh);
+                          writer = new FullResStripWriter(cropW, cropH, effMirror, rotDeg);
                           final int stripH = Math.max(1024, (fh + 2) / 3);
                           final int pad = 3;
                           BitmapFactory.Options opts = new BitmapFactory.Options();
@@ -2638,7 +2676,9 @@ jobs:
                               });
 
                               if (needChromaClean) cleanShadowChromaInPlace(merged, fw, ph);
-                              sharpenStripLumaInPlace(merged, fw, ph, sharpenStrength);
+                              if (!isIntermediate) {
+                                  sharpenStripLumaInPlace(merged, fw, ph, sharpenStrength);
+                              }
                               int stripRows = y1 - y0;
                               int dstY0 = y0 - cropY;
                               if (!needsCrop) {
@@ -2661,6 +2701,80 @@ jobs:
                           }
                           if (writer != null) writer.recycle();
                       }
+                  }
+
+                  /**
+                   * Optimal unified JPEG pipeline when any combination of Anti-Blur, Denoise, HDR, and Detail
+                   * are active together:
+                   *   1. Anti-Blur ranks 0 EV base frames once and drops blurry duplicates / outliers
+                   *   2. Denoise fuses clean 0 EV frames onto the #1 sharpest anchor (skipping sharpen/crop if HDR follows)
+                   *   3. HDR fuses [cleanAnchor, ...extraEvFrames] anchored on index 0
+                   *   4. Detail sharpening runs exactly once at the final stage (never double-sharpened)
+                   *   5. Portrait bokeh runs once at the very end
+                   */
+                  private byte[] processCombinedJpegBurst(CaptureJob job, List<byte[]> readyFrames) throws Exception {
+                      int n = readyFrames.size();
+                      if (n == 0) throw new Exception("No burst frames captured");
+                      int bCount = Math.max(0, Math.min(n, job.baseCount));
+                      List<byte[]> baseFrames = new ArrayList<>();
+                      List<byte[]> hdrFrames = new ArrayList<>();
+                      for (int i = 0; i < n; i++) {
+                          if (i < bCount) baseFrames.add(readyFrames.get(i));
+                          else hdrFrames.add(readyFrames.get(i));
+                      }
+
+                      List<byte[]> cleanBase = baseFrames;
+                      if (job.wantAntiBlur && baseFrames.size() > 1) {
+                          double[] scores = new double[baseFrames.size()];
+                          int bestIdx = 0;
+                          double bestScore = -1.0;
+                          for (int i = 0; i < baseFrames.size(); i++) {
+                              double s = scoreJpegSharpness(baseFrames.get(i));
+                              scores[i] = s;
+                              if (s > bestScore) {
+                                  bestScore = s;
+                                  bestIdx = i;
+                              }
+                          }
+                          cleanBase = new ArrayList<>();
+                          cleanBase.add(baseFrames.get(bestIdx));
+                          if (job.wantDenoise) {
+                              double minKeep = bestScore * 0.42;
+                              for (int i = 0; i < baseFrames.size(); i++) {
+                                  if (i != bestIdx && scores[i] >= minKeep) {
+                                      cleanBase.add(baseFrames.get(i));
+                                  }
+                              }
+                          }
+                      }
+
+                      byte[] resultBytes;
+                      if (job.wantHdr && hdrFrames.size() > 0) {
+                          byte[] anchorBytes = null;
+                          if (!cleanBase.isEmpty()) {
+                              if (job.wantDenoise && cleanBase.size() > 1) {
+                                  anchorBytes = mergeDenoiseFrames(cleanBase, false, false, true);
+                              } else {
+                                  anchorBytes = cleanBase.get(0);
+                              }
+                          }
+                          List<byte[]> hdrInputs = new ArrayList<>();
+                          int forcedAnchor = -1;
+                          if (anchorBytes != null) {
+                              hdrInputs.add(anchorBytes);
+                              forcedAnchor = 0;
+                          }
+                          hdrInputs.addAll(hdrFrames);
+                          resultBytes = mergeHdrFrames(hdrInputs, job.wantDetail, job.isSelfie, forcedAnchor);
+                      } else if (job.wantDenoise && cleanBase.size() > 1) {
+                          resultBytes = mergeDenoiseFrames(cleanBase, job.wantDetail, job.isSelfie, false);
+                      } else if (!cleanBase.isEmpty()) {
+                          return processSingleJpegBytes(cleanBase.get(0), job.wantDetail, job.isSelfie, job.wantPortrait);
+                      } else {
+                          return processSingleJpegBytes(readyFrames.get(0), job.wantDetail, job.isSelfie, job.wantPortrait);
+                      }
+
+                      return applyPortraitBokehIfEnabled(resultBytes, job.wantPortrait);
                   }
 
                   /** Creamy natural Portrait Mode radial bokeh (downscaled multi-pass Gaussian blur + elliptical subject mask). */
@@ -3256,30 +3370,44 @@ jobs:
                       int orientationDeg,
                       boolean isSelfie,
                       boolean wantDetail,
-                      boolean wantPortrait
+                      boolean wantPortrait,
+                      boolean wantAntiBlur,
+                      boolean wantDenoise,
+                      boolean wantHdr,
+                      int baseCount
                   ) throws Exception {
                       if (frames == null || frames.isEmpty()) throw new Exception("No RAW frames captured");
-                      RawFrameSnapshot refSnap = frames.get(0);
-                      TotalCaptureResult refRes = (results != null && !results.isEmpty()) ? results.get(0) : latestPreviewResult;
+                      final boolean isCombo = "raw_combo".equals(mode);
+                      final boolean doAntiBlur = isCombo ? wantAntiBlur : "raw_antiblur".equals(mode);
+                      final boolean doDenoise = isCombo ? wantDenoise : "raw_denoise".equals(mode);
+                      final boolean doHdr = isCombo ? wantHdr : "raw_hdr".equals(mode);
 
+                      final int totalFrames = frames.size();
+                      final int effBaseCount = isCombo
+                          ? Math.max(0, Math.min(totalFrames, baseCount))
+                          : (doHdr ? 0 : totalFrames);
+
+                      // 1. Score 0 EV base frames (or all frames if pure Anti-Blur) to pick sharpest anchor
                       int bestIdx = 0;
-                      if ("raw_antiblur".equals(mode) && frames.size() > 1) {
-                          float bestSharp = -1f;
-                          for (int i = 0; i < frames.size(); i++) {
+                      float[] baseScores = effBaseCount > 0 ? new float[effBaseCount] : null;
+                      float bestSharp = -1f;
+                      if (effBaseCount > 1 && (doAntiBlur || doDenoise)) {
+                          for (int i = 0; i < effBaseCount; i++) {
                               float sc = scoreRawSharpness(frames.get(i));
+                              baseScores[i] = sc;
                               if (sc > bestSharp) {
                                   bestSharp = sc;
                                   bestIdx = i;
                               }
                           }
-                          refSnap = frames.get(bestIdx);
-                          if (results != null && bestIdx < results.size()) refRes = results.get(bestIdx);
-                      } else if ("raw_hdr".equals(mode) && frames.size() >= 3) {
-                          // Prefer the middle-exposed frame as reference metadata anchor
-                          bestIdx = frames.size() / 2;
-                          refSnap = frames.get(bestIdx);
-                          if (results != null && bestIdx < results.size()) refRes = results.get(bestIdx);
+                      } else if (!isCombo && doHdr && totalFrames >= 3) {
+                          bestIdx = totalFrames / 2;
+                      } else if (isCombo && effBaseCount == 0 && totalFrames >= 3) {
+                          bestIdx = totalFrames / 2;
                       }
+
+                      RawFrameSnapshot refSnap = frames.get(bestIdx);
+                      TotalCaptureResult refRes = (results != null && bestIdx < results.size()) ? results.get(bestIdx) : latestPreviewResult;
 
                       final int w = refSnap.width;
                       final int h = refSnap.height;
@@ -3290,23 +3418,53 @@ jobs:
                       final float[] wbGains = extractWbGains(refRes);
                       final float[] ccm = extractCcm(refRes);
 
+                      // 2. Start from sharpest anchor; temporally denoise 0 EV stack in linear Bayer space first
+                      float[] baseBayer = normalizeRawFrame(refSnap, blackLevel, whiteLevel);
+                      if (doDenoise && effBaseCount > 1) {
+                          final float[] acc = new float[w * h];
+                          final float[] wSum = new float[w * h];
+                          for (int i = 0; i < w * h; i++) {
+                              acc[i] = baseBayer[i];
+                              wSum[i] = 1f;
+                          }
+                          float minKeep = (doAntiBlur && bestSharp > 0f) ? (bestSharp * 0.42f) : -1f;
+                          for (int fi = 0; fi < effBaseCount; fi++) {
+                              if (fi == bestIdx) continue;
+                              if (minKeep > 0f && baseScores != null && baseScores[fi] < minKeep) continue;
+                              RawFrameSnapshot f = frames.get(fi);
+                              if (f.width != w || f.height != h) continue;
+                              TotalCaptureResult r = (results != null && fi < results.size()) ? results.get(fi) : refRes;
+                              float[] fLin = normalizeRawFrame(f, extractBlackLevels(cc, r), whiteLevel);
+                              for (int i = 0; i < w * h; i++) {
+                                  float d = Math.abs(fLin[i] - baseBayer[i]);
+                                  float wt = d < 0.085f ? 1.15f : (d < 0.20f ? 0.52f : 0.06f);
+                                  acc[i] += fLin[i] * wt;
+                                  wSum[i] += wt;
+                              }
+                          }
+                          for (int i = 0; i < w * h; i++) {
+                              baseBayer[i] = acc[i] / Math.max(1f, wSum[i]);
+                          }
+                      }
+
+                      // 3. Fuse clean 0 EV Bayer anchor with non-zero EV HDR brackets in linear radiance space
                       final float[] mergedBayer;
-                      if ("raw_hdr".equals(mode) && frames.size() > 1) {
-                          final float[] refLin = normalizeRawFrame(refSnap, blackLevel, whiteLevel);
+                      int hdrStartIdx = isCombo ? effBaseCount : 0;
+                      if (doHdr && (totalFrames - hdrStartIdx) > 0 && totalFrames > 1) {
                           final Long refExpObj = refRes != null ? refRes.get(CaptureResult.SENSOR_EXPOSURE_TIME) : null;
                           final Integer refIsoObj = refRes != null ? refRes.get(CaptureResult.SENSOR_SENSITIVITY) : null;
                           final double refEv = Math.max(1e-6, (refExpObj != null ? refExpObj : 16_000_000L) * (refIsoObj != null ? refIsoObj : 100));
                           mergedBayer = new float[w * h];
                           final float[] wSum = new float[w * h];
-                          // Base frame weight
+                          float anchorWtBoost = doDenoise ? 1.35f : 1.0f;
                           for (int i = 0; i < w * h; i++) {
-                              float v = refLin[i];
-                              float wt = (v > 0.04f && v < 0.88f) ? 1.0f : 0.35f;
+                              float v = baseBayer[i];
+                              float wt = ((v > 0.04f && v < 0.88f) ? 1.0f : 0.35f) * anchorWtBoost;
                               mergedBayer[i] = v * wt;
                               wSum[i] = wt;
                           }
-                          for (int fi = 0; fi < frames.size(); fi++) {
-                              if (fi == bestIdx) continue;
+                          for (int fi = hdrStartIdx; fi < totalFrames; fi++) {
+                              if (!isCombo && fi == bestIdx) continue;
                               RawFrameSnapshot f = frames.get(fi);
                               if (f.width != w || f.height != h) continue;
                               TotalCaptureResult r = (results != null && fi < results.size()) ? results.get(fi) : refRes;
@@ -3318,11 +3476,9 @@ jobs:
                               float gain = (float) Math.max(0.15, Math.min(6.0, refEv / fEv));
                               for (int i = 0; i < w * h; i++) {
                                   float rawV = fLin[i];
-                                  // Skip clipped highlights or crushed shadows on alternate bracket frames
                                   if (rawV >= 0.96f || (gain > 1.2f && rawV <= 0.01f)) continue;
                                   float aligned = rawV * gain;
-                                  float refV = refLin[i];
-                                  // Simple anti-ghost weight when scene moved dramatically relative to base
+                                  float refV = baseBayer[i];
                                   float diff = Math.abs(aligned - refV);
                                   float ghost = (refV < 0.85f && refV > 0.05f) ? Math.max(0.08f, 1f - diff * 3.5f) : 1.0f;
                                   float wt = (rawV > 0.08f && rawV < 0.82f ? 0.9f : 0.4f) * ghost;
@@ -3331,33 +3487,10 @@ jobs:
                               }
                           }
                           for (int i = 0; i < w * h; i++) {
-                              mergedBayer[i] = wSum[i] > 0f ? (mergedBayer[i] / wSum[i]) : refLin[i];
-                          }
-                      } else if ("raw_denoise".equals(mode) && frames.size() > 1) {
-                          final float[] refLin = normalizeRawFrame(refSnap, blackLevel, whiteLevel);
-                          mergedBayer = new float[w * h];
-                          final float[] wSum = new float[w * h];
-                          for (int i = 0; i < w * h; i++) {
-                              mergedBayer[i] = refLin[i];
-                              wSum[i] = 1f;
-                          }
-                          for (int fi = 1; fi < frames.size(); fi++) {
-                              RawFrameSnapshot f = frames.get(fi);
-                              if (f.width != w || f.height != h) continue;
-                              TotalCaptureResult r = (results != null && fi < results.size()) ? results.get(fi) : refRes;
-                              float[] fLin = normalizeRawFrame(f, extractBlackLevels(cc, r), whiteLevel);
-                              for (int i = 0; i < w * h; i++) {
-                                  float d = Math.abs(fLin[i] - refLin[i]);
-                                  float wt = d < 0.085f ? 1.15f : (d < 0.20f ? 0.52f : 0.06f);
-                                  mergedBayer[i] += fLin[i] * wt;
-                                  wSum[i] += wt;
-                              }
-                          }
-                          for (int i = 0; i < w * h; i++) {
-                              mergedBayer[i] /= Math.max(1f, wSum[i]);
+                              mergedBayer[i] = wSum[i] > 0f ? (mergedBayer[i] / wSum[i]) : baseBayer[i];
                           }
                       } else {
-                          mergedBayer = normalizeRawFrame(refSnap, blackLevel, whiteLevel);
+                          mergedBayer = baseBayer;
                       }
 
                       final int[] pixels = new int[w * h];
@@ -3407,7 +3540,6 @@ jobs:
                                       float rawMin = Math.min(rVal, Math.min(gVal, bVal));
                                       rVal *= gR;
                                       bVal *= gB;
-                                      // Prevent red/magenta clipped highlights when green saturates before R/B under WB gains
                                       if (rawMax >= 0.92f) {
                                           float satPeak = Math.max(rVal, Math.max(gVal, bVal));
                                           if (gVal >= 0.94f && gVal < satPeak && rawMin > 0.35f) {
@@ -3432,8 +3564,17 @@ jobs:
                           }
                       });
 
-                      if ("raw_denoise".equals(mode)) {
+                      if (doDenoise) {
                           cleanShadowChromaInPlace(pixels, w, h);
+                      }
+                      // 4. Single final Detail sharpening pass in RAM BEFORE JPEG compression
+                      if (wantDetail) {
+                          sharpenStripLumaInPlace(pixels, w, h, 0.72f);
+                      } else if (doDenoise || doHdr) {
+                          sharpenStripLumaInPlace(pixels, w, h, 0.36f);
+                      }
+                      if (wantPortrait) {
+                          applyPortraitBokehInPlace(pixels, w, h, 0.88f);
                       }
                       Bitmap bmp = Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888);
                       Matrix mat = new Matrix();
@@ -3447,11 +3588,7 @@ jobs:
                       ByteArrayOutputStream out = new ByteArrayOutputStream(2 * 1024 * 1024);
                       finalBmp.compress(Bitmap.CompressFormat.JPEG, 98, out);
                       finalBmp.recycle();
-                      byte[] jpgBytes = out.toByteArray();
-                      if (wantDetail || wantPortrait) {
-                          jpgBytes = applyPortraitBokehIfEnabled(jpgBytes, wantPortrait);
-                      }
-                      return jpgBytes;
+                      return out.toByteArray();
                   }
 
                   private void tryFinalizeRawToJpeg(final CaptureJob job) {
@@ -3472,10 +3609,16 @@ jobs:
                           @Override
                           public void run() {
                               try {
-                                  notifyCaptureStatus(job.requestId,
-                                      "raw_hdr".equals(job.mode) ? "Merging RAW HDR in RAM…"
-                                      : "raw_denoise".equals(job.mode) ? "Merging RAW denoise in RAM…"
-                                      : "Developing RAW in RAM…");
+                                  String statusMsg = "Developing RAW in RAM…";
+                                  if ("raw_combo".equals(job.mode) || "raw_hdr".equals(job.mode) || "raw_denoise".equals(job.mode)) {
+                                      StringBuilder sb = new StringBuilder("RAW");
+                                      if (job.wantAntiBlur || "raw_antiblur".equals(job.mode)) sb.append(" sharp");
+                                      if (job.wantDenoise || "raw_denoise".equals(job.mode)) sb.append(" + denoise");
+                                      if (job.wantHdr || "raw_hdr".equals(job.mode)) sb.append(" + HDR");
+                                      sb.append(" in RAM…");
+                                      statusMsg = sb.toString();
+                                  }
+                                  notifyCaptureStatus(job.requestId, statusMsg);
                                   byte[] jpg = developRawFramesToJpeg(
                                       readySnaps,
                                       readyRes,
@@ -3484,7 +3627,11 @@ jobs:
                                       job.rawOrientation,
                                       job.isSelfie,
                                       job.wantDetail,
-                                      job.wantPortrait
+                                      job.wantPortrait,
+                                      job.wantAntiBlur,
+                                      job.wantDenoise,
+                                      job.wantHdr,
+                                      job.baseCount
                                   );
                                   String stamp = new SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(new Date());
                                   String name = "IMG_" + stamp + "_" + job.equiv35mm + "mm_RAW.jpg";
@@ -4043,7 +4190,9 @@ jobs:
                                               public void run() {
                                                   try {
                                                       byte[] outBytes;
-                                                      if ("hdr".equals(procMode)) {
+                                                      if ("combo".equals(procMode)) {
+                                                          outBytes = processCombinedJpegBurst(job, readyFrames);
+                                                      } else if ("hdr".equals(procMode)) {
                                                           outBytes = applyPortraitBokehIfEnabled(mergeHdrFrames(readyFrames, job.wantDetail, job.isSelfie), job.wantPortrait);
                                                       } else if ("denoise".equals(procMode)) {
                                                           outBytes = applyPortraitBokehIfEnabled(mergeDenoiseFrames(readyFrames, job.wantDetail, job.isSelfie), job.wantPortrait);
@@ -5530,17 +5679,36 @@ jobs:
                                                       return;
                                                   }
 
-                                                  final int burstCount = Math.max(2, Math.min(7, cJson.optInt("burstCount", 3)));
+                                                  final int legacyBurst = Math.max(2, Math.min(7, cJson.optInt("burstCount", 3)));
+                                                  final int hdrCount = Math.max(2, Math.min(7, cJson.optInt("hdrCount", legacyBurst)));
+                                                  final int denoiseCount = Math.max(2, Math.min(7, cJson.optInt("denoiseCount", legacyBurst)));
+                                                  final int antiBlurCount = Math.max(2, Math.min(7, cJson.optInt("antiBlurCount", legacyBurst)));
 
-                                                  // In-RAM RAW_SENSOR -> JPEG & fast RAM linear bracketing pipeline (skips OEM JPEG compression/sharpening)
+                                                  // Build unified de-duplicated optimal capture plan:
+                                                  // Share 0 EV base frames across Anti-Blur & Denoise, and exclude duplicate 0 EV stop from HDR brackets.
+                                                  final boolean hasBaseBurst = wantAntiBlur || wantDenoise;
+                                                  final int plannedBase = hasBaseBurst
+                                                      ? Math.max(wantAntiBlur ? antiBlurCount : 0, wantDenoise ? denoiseCount : 0)
+                                                      : (wantHdr && (hdrCount % 2 == 1) ? 1 : 0);
+                                                  final List<Float> plannedHdrStops = new ArrayList<>();
+                                                  if (wantHdr) {
+                                                      for (int i = 0; i < hdrCount; i++) {
+                                                          float stop = (hdrCount <= 1) ? 0f : (-1.6f + (3.2f * i) / (hdrCount - 1));
+                                                          if (plannedBase > 0 && Math.abs(stop) < 0.08f) continue;
+                                                          plannedHdrStops.add(stop);
+                                                      }
+                                                  }
+                                                  final int plannedTotal = (hasBaseBurst || wantHdr) ? (plannedBase + plannedHdrStops.size()) : 1;
+
+                                                  // In-RAM RAW_SENSOR -> JPEG & fast RAM linear combined pipeline (skips OEM JPEG compression/sharpening)
                                                   if (wantRawInRam && "jpg".equals(reqFormat) && curSessionHasRaw && activeRawReader != null && curRawSize != null) {
                                                       final CameraCharacteristics rawCcNow = curTargetChars != null ? curTargetChars : curOpenChars;
-                                                      final int rawBurstCount = wantDenoise ? Math.min(5, burstCount) : ((wantHdr || wantAntiBlur) ? Math.min(3, burstCount) : 1);
-                                                      if (isRawInRamSupported(rawCcNow) && hasRamBudgetForRaw(curRawSize, rawBurstCount)) {
-                                                          final String rMode = wantHdr ? "raw_hdr" : (wantDenoise ? "raw_denoise" : (wantAntiBlur ? "raw_antiblur" : "raw_jpg"));
+                                                      if (isRawInRamSupported(rawCcNow) && hasRamBudgetForRaw(curRawSize, plannedTotal)) {
+                                                          final String rMode = (hasBaseBurst || wantHdr) ? "raw_combo" : "raw_jpg";
                                                           final int rawOriNow = computeJpegOrientation(curTargetChars);
                                                           final CaptureJob rJob = new CaptureJob(
-                                                              requestId, rMode, rawBurstCount, wantDetail, wantPortraitNow, isSelfieNow, mmNow, "jpg", rawOriNow, rawCcNow
+                                                              requestId, rMode, plannedTotal, wantDetail, wantPortraitNow, isSelfieNow, mmNow, "jpg", rawOriNow, rawCcNow,
+                                                              wantAntiBlur, wantDenoise, wantHdr, plannedBase, plannedHdrStops.size()
                                                           );
                                                           pendingJobs.addLast(rJob);
                                                           enqueuedJob = rJob;
@@ -5559,7 +5727,7 @@ jobs:
                                                               }
                                                           };
 
-                                                          if (rawBurstCount == 1) {
+                                                          if (plannedTotal == 1) {
                                                               notifyCaptureStatus(requestId, "Shooting RAW in RAM…");
                                                               CaptureRequest.Builder rawReq = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
                                                               rawReq.addTarget(activeRawReader.getSurface());
@@ -5569,22 +5737,27 @@ jobs:
                                                               }
                                                               activeSession.capture(rawReq.build(), rawCb, camHandler);
                                                           } else {
-                                                              notifyCaptureStatus(requestId, wantHdr ? "RAW HDR bracket in RAM…" : "RAW burst in RAM…");
+                                                              notifyCaptureStatus(requestId, wantHdr ? "RAW combined bracket (" + plannedTotal + ")…" : "RAW burst (" + plannedTotal + ") in RAM…");
                                                               Rational evStepRat = rawCcNow != null ? rawCcNow.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP) : null;
                                                               float evStep = (evStepRat != null && evStepRat.floatValue() > 0f) ? evStepRat.floatValue() : (1f / 3f);
                                                               float baseEv = (float) sJson.optDouble("evComp", 0.0);
                                                               List<CaptureRequest> rawBurst = new ArrayList<>();
-                                                              for (int i = 0; i < rawBurstCount; i++) {
+                                                              String baseFlash = wantHdr ? "off" : resolvedFlash;
+                                                              for (int i = 0; i < plannedBase; i++) {
                                                                   CaptureRequest.Builder rb = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
                                                                   rb.addTarget(activeRawReader.getSurface());
-                                                                  if (wantHdr) {
-                                                                      float stop = (rawBurstCount == 2) ? (i == 0 ? -1.0f : 1.0f) : (-1.2f + 1.2f * i);
-                                                                      float mult = (float) Math.pow(2.0, stop);
-                                                                      int evSteps = Math.round((baseEv + stop) / evStep);
-                                                                      applyControlsToBuilder(rb, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, "off", evSteps, mult);
-                                                                  } else {
-                                                                      applyControlsToBuilder(rb, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, resolvedFlash, null, null);
+                                                                  applyControlsToBuilder(rb, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, baseFlash, null, null);
+                                                                  if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
+                                                                      applyZoomOnBuilder(rb, curOpenChars, curZoomRatio);
                                                                   }
+                                                                  rawBurst.add(rb.build());
+                                                              }
+                                                              for (float stop : plannedHdrStops) {
+                                                                  CaptureRequest.Builder rb = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                                                                  rb.addTarget(activeRawReader.getSurface());
+                                                                  float mult = (float) Math.pow(2.0, stop);
+                                                                  int evSteps = Math.round((baseEv + stop) / evStep);
+                                                                  applyControlsToBuilder(rb, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, "off", evSteps, mult);
                                                                   if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
                                                                       applyZoomOnBuilder(rb, curOpenChars, curZoomRatio);
                                                                   }
@@ -5598,12 +5771,13 @@ jobs:
                                                       }
                                                   }
 
-                                                  if (wantHdr) {
-                                                      CaptureJob hdrJob = new CaptureJob(
-                                                          requestId, "hdr", burstCount, wantDetail, wantPortraitNow, isSelfieNow, mmNow, "jpg", 0, null
+                                                  if (hasBaseBurst || wantHdr) {
+                                                      CaptureJob comboJob = new CaptureJob(
+                                                          requestId, "combo", plannedTotal, wantDetail, wantPortraitNow, isSelfieNow, mmNow, "jpg", 0, null,
+                                                          wantAntiBlur, wantDenoise, wantHdr, plannedBase, plannedHdrStops.size()
                                                       );
-                                                      pendingJobs.addLast(hdrJob);
-                                                      enqueuedJob = hdrJob;
+                                                      pendingJobs.addLast(comboJob);
+                                                      enqueuedJob = comboJob;
                                                       CameraCharacteristics cc = curTargetChars != null ? curTargetChars : curOpenChars;
                                                       Rational evStepRat = cc != null ? cc.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP) : null;
                                                       float evStep = (evStepRat != null && evStepRat.floatValue() > 0f) ? evStepRat.floatValue() : (1f / 3f);
@@ -5611,8 +5785,27 @@ jobs:
                                                       int[] nrModes = cc != null ? cc.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) : null;
                                                       int[] edgeModes = cc != null ? cc.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) : null;
                                                       List<CaptureRequest> burst = new ArrayList<>();
-                                                      for (int i = 0; i < burstCount; i++) {
-                                                          float stop = (burstCount == 1) ? 0f : (-1.6f + (3.2f * i) / (burstCount - 1));
+                                                      String baseFlash = wantHdr ? "off" : resolvedFlash;
+                                                      for (int i = 0; i < plannedBase; i++) {
+                                                          CaptureRequest.Builder b = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
+                                                          b.addTarget(activeImageReader.getSurface());
+                                                          b.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(curTargetChars));
+                                                          b.set(CaptureRequest.JPEG_QUALITY, (byte) 100);
+                                                          applyControlsToBuilder(b, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, baseFlash, null, null);
+                                                          if (wantDenoise || wantHdr) {
+                                                              if (intArrayContains(nrModes, CameraMetadata.NOISE_REDUCTION_MODE_FAST)) {
+                                                                  b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST);
+                                                              }
+                                                              if (intArrayContains(edgeModes, CameraMetadata.EDGE_MODE_FAST)) {
+                                                                  b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST);
+                                                              }
+                                                          }
+                                                          if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
+                                                              applyZoomOnBuilder(b, curOpenChars, curZoomRatio);
+                                                          }
+                                                          burst.add(b.build());
+                                                      }
+                                                      for (float stop : plannedHdrStops) {
                                                           float mult = (float) Math.pow(2.0, stop);
                                                           CaptureRequest.Builder b = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
                                                           b.addTarget(activeImageReader.getSurface());
@@ -5625,40 +5818,6 @@ jobs:
                                                           }
                                                           if (intArrayContains(edgeModes, CameraMetadata.EDGE_MODE_FAST)) {
                                                               b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST);
-                                                          }
-                                                          if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
-                                                              applyZoomOnBuilder(b, curOpenChars, curZoomRatio);
-                                                          }
-                                                          burst.add(b.build());
-                                                      }
-                                                      activeSession.captureBurst(burst, null, camHandler);
-                                                      return;
-                                                  }
-
-                                                  if (wantDenoise || wantAntiBlur) {
-                                                      String bMode = wantDenoise ? "denoise" : "antiblur";
-                                                      CaptureJob bJob = new CaptureJob(
-                                                          requestId, bMode, burstCount, wantDetail, wantPortraitNow, isSelfieNow, mmNow, "jpg", 0, null
-                                                      );
-                                                      pendingJobs.addLast(bJob);
-                                                      enqueuedJob = bJob;
-                                                      CameraCharacteristics cc = curTargetChars != null ? curTargetChars : curOpenChars;
-                                                      int[] nrModes = cc != null ? cc.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) : null;
-                                                      int[] edgeModes = cc != null ? cc.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) : null;
-                                                      List<CaptureRequest> burst = new ArrayList<>();
-                                                      for (int i = 0; i < burstCount; i++) {
-                                                          CaptureRequest.Builder b = activeDevice.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE);
-                                                          b.addTarget(activeImageReader.getSurface());
-                                                          b.set(CaptureRequest.JPEG_ORIENTATION, computeJpegOrientation(curTargetChars));
-                                                          b.set(CaptureRequest.JPEG_QUALITY, (byte) 100);
-                                                          applyControlsToBuilder(b, curOpenChars, curTargetChars, curFacing, sJson, cJson, true, resolvedFlash, null, null);
-                                                          if (wantDenoise) {
-                                                              if (intArrayContains(nrModes, CameraMetadata.NOISE_REDUCTION_MODE_FAST)) {
-                                                                  b.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST);
-                                                              }
-                                                              if (intArrayContains(edgeModes, CameraMetadata.EDGE_MODE_FAST)) {
-                                                                  b.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST);
-                                                              }
                                                           }
                                                           if ("zoom".equals(curMode) || curZoomRatio > 1.02f || curZoomRatio < 0.98f) {
                                                               applyZoomOnBuilder(b, curOpenChars, curZoomRatio);

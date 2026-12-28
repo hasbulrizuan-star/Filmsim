@@ -8,6 +8,7 @@ import {
   getMaxEdgePx,
   getPreviewMaxEdgePx,
   LinearHdrBuffer,
+  PhotoMetadata,
   RawSourceKind,
   SceneAnalysis,
   THUMB_MAX_EDGE_PX,
@@ -192,6 +193,169 @@ function readTiffOrientation(view: DataView, tiffStart: number): number {
     }
   }
   return 1;
+}
+
+function readTiffAscii(view: DataView, tiffStart: number, entry: number, little: boolean): string {
+  const count = view.getUint32(entry + 4, little);
+  if (count <= 0 || count > 256) return '';
+  const pos = count <= 4 ? entry + 8 : tiffStart + view.getUint32(entry + 8, little);
+  if (pos < 0 || pos + count > view.byteLength) return '';
+  let out = '';
+  for (let i = 0; i < count; i++) {
+    const ch = view.getUint8(pos + i);
+    if (ch === 0) break;
+    if (ch >= 32 && ch <= 126) out += String.fromCharCode(ch);
+  }
+  return out.trim();
+}
+
+function readTiffRational(view: DataView, tiffStart: number, entry: number, little: boolean): number | null {
+  const offset = tiffStart + view.getUint32(entry + 8, little);
+  if (offset < 0 || offset + 8 > view.byteLength) return null;
+  const num = view.getUint32(offset, little);
+  const den = view.getUint32(offset + 4, little);
+  if (!den) return null;
+  return num / den;
+}
+
+function readTiffShort(view: DataView, entry: number, little: boolean): number {
+  return view.getUint16(entry + 8, little);
+}
+
+function formatShutterSpeed(sec: number): string {
+  if (!Number.isFinite(sec) || sec <= 0) return '';
+  if (sec >= 0.5) {
+    return sec >= 10 ? `${Math.round(sec)}s` : `${Number(sec.toFixed(1))}s`;
+  }
+  const denom = Math.round(1 / sec);
+  return denom > 0 ? `1/${denom}s` : `${sec.toFixed(2)}s`;
+}
+
+function formatExifDate(raw: string): string {
+  const m = raw.match(/^(\d{4}):(\d{2}):(\d{2})\s+(\d{2}):(\d{2})/);
+  if (!m) return raw;
+  const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const mo = Number(m[2]);
+  const monLabel = mo >= 1 && mo <= 12 ? months[mo - 1] : m[2];
+  return `${monLabel} ${Number(m[3])}, ${m[1]} · ${m[4]}:${m[5]}`;
+}
+
+function readExifMetadataFromTiff(view: DataView, tiffStart: number, out: PhotoMetadata): void {
+  if (tiffStart + 8 > view.byteLength) return;
+  const byteOrder = view.getUint16(tiffStart, false);
+  const little = byteOrder === 0x4949;
+  if (!little && byteOrder !== 0x4d4d) return;
+
+  const firstIfdOffset = view.getUint32(tiffStart + 4, little);
+  const ifdStart = tiffStart + firstIfdOffset;
+  if (ifdStart + 2 > view.byteLength) return;
+
+  let make = '';
+  let model = '';
+  let exifIfdOffset = 0;
+  let fallbackDate = '';
+
+  const entries = Math.min(256, view.getUint16(ifdStart, little));
+  for (let i = 0; i < entries; i++) {
+    const entry = ifdStart + 2 + i * 12;
+    if (entry + 12 > view.byteLength) break;
+    const tag = view.getUint16(entry, little);
+    if (tag === 0x010f) make = readTiffAscii(view, tiffStart, entry, little);
+    else if (tag === 0x0110) model = readTiffAscii(view, tiffStart, entry, little);
+    else if (tag === 0x0132) fallbackDate = readTiffAscii(view, tiffStart, entry, little);
+    else if (tag === 0x8769) exifIfdOffset = view.getUint32(entry + 8, little);
+  }
+
+  if (model && make) {
+    out.camera = model.toLowerCase().startsWith(make.toLowerCase()) ? model : `${make} ${model}`;
+  } else if (model || make) {
+    out.camera = model || make;
+  }
+
+  if (exifIfdOffset > 0) {
+    const exStart = tiffStart + exifIfdOffset;
+    if (exStart + 2 <= view.byteLength) {
+      const exEntries = Math.min(256, view.getUint16(exStart, little));
+      for (let i = 0; i < exEntries; i++) {
+        const entry = exStart + 2 + i * 12;
+        if (entry + 12 > view.byteLength) break;
+        const tag = view.getUint16(entry, little);
+        const type = view.getUint16(entry + 2, little);
+        if (tag === 0x829a && type === 5) {
+          const val = readTiffRational(view, tiffStart, entry, little);
+          if (val !== null) out.shutter = formatShutterSpeed(val);
+        } else if (tag === 0x829d && type === 5) {
+          const val = readTiffRational(view, tiffStart, entry, little);
+          if (val !== null && val > 0 && val < 64) {
+            out.aperture = `f/${val >= 10 ? val.toFixed(0) : Number(val.toFixed(1))}`;
+          }
+        } else if (tag === 0x8827 && (type === 3 || type === 4)) {
+          const val = type === 3 ? readTiffShort(view, entry, little) : view.getUint32(entry + 8, little);
+          if (val > 0 && val < 1000000) out.iso = `ISO ${val}`;
+        } else if (tag === 0x920a && type === 5) {
+          const val = readTiffRational(view, tiffStart, entry, little);
+          if (val !== null && val > 0 && val < 2000) {
+            out.focalLength = `${val >= 10 ? Math.round(val) : Number(val.toFixed(1))}mm`;
+          }
+        } else if (tag === 0x9003 && type === 2) {
+          const dt = readTiffAscii(view, tiffStart, entry, little);
+          if (dt) out.dateTaken = formatExifDate(dt);
+        } else if (tag === 0xa434 && type === 2) {
+          const lens = readTiffAscii(view, tiffStart, entry, little);
+          if (lens) out.lens = lens;
+        }
+      }
+    }
+  }
+
+  if (!out.dateTaken && fallbackDate) {
+    out.dateTaken = formatExifDate(fallbackDate);
+  }
+}
+
+export function readExifMetadata(
+  buffer: ArrayBuffer,
+  fileName: string,
+  fileSizeBytes: number,
+): PhotoMetadata {
+  const dotIdx = fileName.lastIndexOf('.');
+  const ext = dotIdx >= 0 ? fileName.slice(dotIdx + 1).toUpperCase() : '';
+  const meta: PhotoMetadata = {
+    format: ext === 'JPEG' ? 'JPG' : ext || undefined,
+    fileSizeBytes: fileSizeBytes > 0 ? fileSizeBytes : undefined,
+  };
+
+  try {
+    const view = new DataView(buffer);
+    if (view.byteLength < 12) return meta;
+    const firstTwo = view.getUint16(0, false);
+    if (firstTwo === 0x4949 || firstTwo === 0x4d4d) {
+      readExifMetadataFromTiff(view, 0, meta);
+      return meta;
+    }
+    if (firstTwo !== 0xffd8) return meta;
+    let offset = 2;
+    while (offset + 4 < view.byteLength) {
+      const marker = view.getUint16(offset, false);
+      offset += 2;
+      if (marker === 0xffe1) {
+        if (offset + 8 > view.byteLength) break;
+        const header = view.getUint32(offset + 2, false);
+        if (header === 0x45786966) {
+          readExifMetadataFromTiff(view, offset + 8, meta);
+          break;
+        }
+      } else if ((marker & 0xff00) !== 0xff00 || marker === 0xffda || marker === 0xffd9) {
+        break;
+      }
+      const size = view.getUint16(offset, false);
+      if (size < 2) break;
+      offset += size;
+    }
+  } catch {
+    // Ignore malformed EXIF metadata
+  }
+  return meta;
 }
 
 interface JpegCandidate {
@@ -716,6 +880,7 @@ export interface DecodedPhotoResult {
   isBelowHd: boolean;
   thumbUrl: string;
   previewCanvas: HTMLCanvasElement;
+  metadata?: PhotoMetadata;
   autoBase: AutoBase;
   sceneAnalysis: SceneAnalysis;
 }
@@ -1080,6 +1245,7 @@ export async function decodeImageFile(file: File): Promise<DecodedPhotoResult> {
   let dngSourceW = 0;
   let dngSourceH = 0;
   let orientation = 1;
+  let metadata: PhotoMetadata | undefined;
 
   let decoded: {
     source: CanvasImageSource;
@@ -1092,6 +1258,7 @@ export async function decodeImageFile(file: File): Promise<DecodedPhotoResult> {
   if (rawFlag) {
     const buffer = await file.arrayBuffer();
     orientation = readExifOrientation(buffer);
+    metadata = readExifMetadata(buffer, file.name, file.size);
     let dngDiagnostic: string | null = null;
 
     // 1. Native browser RAW decode (Safari / Edge with Raw Image Extension)
@@ -1230,6 +1397,7 @@ export async function decodeImageFile(file: File): Promise<DecodedPhotoResult> {
   } else {
     const headBuf = await file.slice(0, 131072).arrayBuffer();
     orientation = readExifOrientation(headBuf);
+    metadata = readExifMetadata(headBuf, file.name, file.size);
     decoded = await decodeBlobToSource(file);
   }
 
@@ -1296,6 +1464,7 @@ export async function decodeImageFile(file: File): Promise<DecodedPhotoResult> {
       isBelowHd,
       thumbUrl,
       previewCanvas,
+      metadata,
       autoBase,
       sceneAnalysis,
     };
