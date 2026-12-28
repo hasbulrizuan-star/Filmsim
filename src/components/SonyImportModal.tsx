@@ -43,6 +43,9 @@ type BrowseSource = 'wifi' | 'usb' | 'sd';
 interface SonyImportModalProps {
   open: boolean;
   onClose: () => void;
+  variant?: 'modal' | 'page';
+  photoCount?: number;
+  onOpenEditor?: () => void;
   settings: SonySettings;
   onChangeSettings: (next: SonySettings) => void;
   status: SonyConnectionStatus;
@@ -76,6 +79,9 @@ function activeLinkLabel(link: SonyConnectionStatus['activeLink']): string {
 export const SonyImportModal: React.FC<SonyImportModalProps> = ({
   open,
   onClose,
+  variant = 'modal',
+  photoCount = 0,
+  onOpenEditor,
   settings,
   onChangeSettings,
   status,
@@ -283,81 +289,162 @@ export const SonyImportModal: React.FC<SonyImportModalProps> = ({
     { id: 'jpg', label: 'JPEG' },
   ];
 
+  const isPage = variant === 'page';
+
+  const statusDot = (
+    <span
+      className={`w-2 h-2 rounded-full shrink-0 ${
+        status.connected
+          ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]'
+          : status.running
+          ? 'bg-[#e85d2a] animate-pulse'
+          : 'bg-white/25'
+      }`}
+    />
+  );
+
+  const tabStrip = (
+    <div className="px-4 pt-2.5 pb-2 border-b border-white/[0.06] flex gap-1.5 shrink-0">
+      <div className={`${isPage ? 'max-w-xl mx-auto w-full' : 'w-full'} flex gap-1.5`}>
+        {(
+          [
+            { id: 'auto', label: 'Auto-Pull' },
+            { id: 'browse', label: 'Browse Card' },
+            { id: 'remote', label: 'Remote' },
+          ] as Array<{ id: SonyModalTab; label: string }>
+        ).map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => setTab(t.id)}
+            className={`flex-1 py-2 rounded-xl text-xs font-medium transition-colors ${
+              tab === t.id
+                ? 'bg-[#e85d2a] text-white'
+                : 'bg-white/[0.04] text-[#a1a1aa] hover:text-white hover:bg-white/[0.08]'
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+
   return (
     <div
-      className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4"
-      onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
-      role="dialog"
-      aria-modal="true"
+      className={
+        isPage
+          ? 'h-[100dvh] w-full bg-[#0b0b0c] text-[#f4f4f5] flex flex-col overflow-hidden'
+          : 'fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4'
+      }
+      onClick={
+        isPage
+          ? undefined
+          : (e) => {
+              if (e.target === e.currentTarget) onClose();
+            }
+      }
+      role={isPage ? 'main' : 'dialog'}
+      aria-modal={isPage ? undefined : true}
       aria-label="Sony a6400 Import and Live Sync"
     >
-      <div className="w-full sm:max-w-lg max-h-[92dvh] bg-[#111114] border border-white/10 rounded-t-3xl sm:rounded-2xl shadow-2xl flex flex-col overflow-hidden text-[#f4f4f5]">
+      <div
+        className={
+          isPage
+            ? 'w-full flex-1 min-h-0 flex flex-col overflow-hidden bg-[#0b0b0c]'
+            : 'w-full sm:max-w-lg max-h-[92dvh] bg-[#111114] border border-white/10 rounded-t-3xl sm:rounded-2xl shadow-2xl flex flex-col overflow-hidden text-[#f4f4f5]'
+        }
+      >
         {/* Header */}
-        <div className="px-4 py-3.5 border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span
-                className={`w-2 h-2 rounded-full shrink-0 ${
-                  status.connected
-                    ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]'
-                    : status.running
-                    ? 'bg-[#e85d2a] animate-pulse'
-                    : 'bg-white/25'
-                }`}
-              />
-              <h2 className="text-sm font-semibold tracking-tight truncate">
-                Sony a6400 Sync
-              </h2>
-              {status.running && (
-                <span className="text-[10px] font-mono uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/[0.07] text-white/75 shrink-0">
-                  {activeLinkLabel(status.activeLink)}
-                </span>
+        {isPage ? (
+          <header className="pt-safe px-3 sm:px-5 border-b border-white/[0.08] bg-[#111114] shrink-0">
+            <div className="h-14 max-w-xl mx-auto w-full flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={onClose}
+                className="min-h-[38px] px-2.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-[#f4f4f5] flex items-center gap-1.5 shrink-0 transition-colors"
+              >
+                <Camera className="w-3.5 h-3.5 text-[#e85d2a]" />
+                <span>Camera</span>
+              </button>
+
+              <div className="min-w-0 flex-1 text-center">
+                <div className="flex items-center justify-center gap-1.5">
+                  {statusDot}
+                  <h1 className="text-sm font-semibold tracking-tight truncate">
+                    Sony a6400 Sync
+                  </h1>
+                  {status.running && (
+                    <span className="hidden sm:inline text-[10px] font-mono uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/[0.07] text-white/75 shrink-0">
+                      {activeLinkLabel(status.activeLink)}
+                    </span>
+                  )}
+                </div>
+                <p className="text-[10px] text-[#a1a1aa] truncate mt-0.5">
+                  {status.cameraName
+                    ? `${status.cameraName} · ${status.message}`
+                    : status.message || (isNative ? 'Phone camera sensor off' : 'Android APK required for live link')}
+                </p>
+              </div>
+
+              {onOpenEditor ? (
+                <button
+                  type="button"
+                  onClick={onOpenEditor}
+                  className="min-h-[38px] px-2.5 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-xs font-medium text-[#f4f4f5] flex items-center gap-1.5 shrink-0 transition-colors"
+                >
+                  <span>Editor</span>
+                  {photoCount > 0 && (
+                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded-md bg-[#e85d2a] text-white">
+                      {photoCount}
+                    </span>
+                  )}
+                </button>
+              ) : (
+                <span className="w-[70px] shrink-0" aria-hidden="true" />
               )}
             </div>
-            <p className="text-[11px] text-[#a1a1aa] truncate mt-0.5">
-              {status.cameraName
-                ? `${status.cameraName} · ${status.message}`
-                : status.message || (isNative ? 'Ready to connect' : 'Android APK required for live camera link')}
-            </p>
+            <div className="max-w-xl mx-auto pb-2 text-center text-[10px] text-emerald-300/85">
+              Phone camera sensor is off while on this page to save battery.
+            </div>
+          </header>
+        ) : (
+          <div className="px-4 py-3.5 border-b border-white/[0.08] flex items-center justify-between gap-2 shrink-0">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                {statusDot}
+                <h2 className="text-sm font-semibold tracking-tight truncate">
+                  Sony a6400 Sync
+                </h2>
+                {status.running && (
+                  <span className="text-[10px] font-mono uppercase tracking-wider px-1.5 py-0.5 rounded bg-white/[0.07] text-white/75 shrink-0">
+                    {activeLinkLabel(status.activeLink)}
+                  </span>
+                )}
+              </div>
+              <p className="text-[11px] text-[#a1a1aa] truncate mt-0.5">
+                {status.cameraName
+                  ? `${status.cameraName} · ${status.message}`
+                  : status.message || (isNative ? 'Ready to connect' : 'Android APK required for live camera link')}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Close Sony sync"
+              className="w-9 h-9 rounded-xl text-[#a1a1aa] hover:text-white hover:bg-white/[0.08] flex items-center justify-center shrink-0 transition-colors"
+            >
+              <X className="w-4 h-4" />
+            </button>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Close Sony sync"
-            className="w-9 h-9 rounded-xl text-[#a1a1aa] hover:text-white hover:bg-white/[0.08] flex items-center justify-center shrink-0 transition-colors"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+        )}
 
         {/* Tab Strip */}
-        <div className="px-4 pt-2.5 pb-2 border-b border-white/[0.06] flex gap-1.5 shrink-0">
-          {(
-            [
-              { id: 'auto', label: 'Auto-Pull' },
-              { id: 'browse', label: 'Browse Card' },
-              { id: 'remote', label: 'Remote' },
-            ] as Array<{ id: SonyModalTab; label: string }>
-          ).map((t) => (
-            <button
-              key={t.id}
-              type="button"
-              onClick={() => setTab(t.id)}
-              className={`flex-1 py-2 rounded-xl text-xs font-medium transition-colors ${
-                tab === t.id
-                  ? 'bg-[#e85d2a] text-white'
-                  : 'bg-white/[0.04] text-[#a1a1aa] hover:text-white hover:bg-white/[0.08]'
-              }`}
-            >
-              {t.label}
-            </button>
-          ))}
-        </div>
+        {tabStrip}
 
         {/* Body */}
-        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3.5 space-y-4">
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3.5">
+          <div className={`${isPage ? 'max-w-xl mx-auto w-full pb-8' : 'w-full'} space-y-4`}>
           {!isNative && (
             <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3 flex items-start gap-2.5 text-xs text-amber-200">
               <Info className="w-4 h-4 shrink-0 mt-0.5 text-amber-300" />
@@ -483,6 +570,9 @@ export const SonyImportModal: React.FC<SonyImportModalProps> = ({
                       </button>
                     ))}
                   </div>
+                  <p className="text-[10px] text-[#a1a1aa] leading-snug">
+                    Set a6400 menu → <span className="text-white/80">Send to Smartphone → Size of Sending Image → Original</span> for full 24 MP.
+                  </p>
                 </div>
 
                 <div className="rounded-xl border border-white/[0.08] bg-white/[0.02] p-3 flex flex-col justify-between gap-2">
@@ -800,27 +890,30 @@ export const SonyImportModal: React.FC<SonyImportModalProps> = ({
               </div>
             </div>
           )}
+          </div>
         </div>
 
         {/* Footer Action Bar for Browse Tab */}
         {tab === 'browse' && selectedIds.size > 0 && (
           <div className="px-4 py-3 border-t border-white/[0.08] bg-[#0e0e11] shrink-0">
-            <button
-              type="button"
-              onClick={handleImportSelected}
-              disabled={importing}
-              className="w-full h-11 rounded-xl bg-[#e85d2a] hover:bg-[#f06d3d] text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-50"
-            >
-              {importing ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Check className="w-4 h-4" />
-              )}
-              <span>
-                Import {selectedIds.size} Selected
-                {settings.autoProcess ? ' & Auto-Process' : ''}
-              </span>
-            </button>
+            <div className={isPage ? 'max-w-xl mx-auto w-full' : 'w-full'}>
+              <button
+                type="button"
+                onClick={handleImportSelected}
+                disabled={importing}
+                className="w-full h-11 rounded-xl bg-[#e85d2a] hover:bg-[#f06d3d] text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-50"
+              >
+                {importing ? (
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Check className="w-4 h-4" />
+                )}
+                <span>
+                  Import {selectedIds.size} Selected
+                  {settings.autoProcess ? ' & Auto-Process' : ''}
+                </span>
+              </button>
+            </div>
           </div>
         )}
       </div>

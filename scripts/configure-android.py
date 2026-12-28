@@ -6783,7 +6783,10 @@ sony_service_code = textwrap.dedent("""\
             String json = obj.toString();
             Listener l = listener;
             if (l != null) l.onPhotoQueued(json);
-            emitStatus(ctx, "Imported " + filename);
+            String szLabel = sizeBytes >= (1024L * 1024L)
+                ? String.format(Locale.US, " (%.1f MB)", sizeBytes / (1024.0 * 1024.0))
+                : (sizeBytes >= 1024L ? (" (" + (sizeBytes / 1024L) + " KB)") : "");
+            emitStatus(ctx, "Imported " + filename + szLabel);
             return id;
         }
 
@@ -7080,6 +7083,8 @@ sony_service_code = textwrap.dedent("""\
                     }
                     try {
                         sonyJsonRpc(wifiCameraEndpoint, "startRecMode", new JSONArray());
+                        JSONObject cfgSh = loadConfig(ctx);
+                        ensurePostviewImageSize(wifiCameraEndpoint, cfgSh.optString("wifiPostviewSize", "Original"));
                         JSONObject res = sonyJsonRpc(wifiCameraEndpoint, "actTakePicture", new JSONArray());
                         if (res != null && res.has("result")) {
                             JSONArray resArr = res.optJSONArray("result");
@@ -7088,7 +7093,7 @@ sony_service_code = textwrap.dedent("""\
                                 for (int i = 0; i < urls.length(); i++) {
                                     String u = urls.optString(i, "");
                                     if (!u.isEmpty()) {
-                                        byte[] jpg = httpGetBytes(u, 15000);
+                                        byte[] jpg = httpGetBytes(u, 45000);
                                         if (jpg != null && jpg.length > 0) {
                                             String fname = "A6400_" + System.currentTimeMillis() + ".JPG";
                                             queueSpoolBytes(ctx, fname, "image/jpeg", "wifi", jpg, "wifi:" + u);
@@ -7517,9 +7522,32 @@ sony_service_code = textwrap.dedent("""\
                             continue;
                         }
                         JSONArray orig = content.optJSONArray("original");
-                        String url = (orig != null && orig.length() > 0 && orig.optJSONObject(0) != null)
-                            ? orig.optJSONObject(0).optString("url", "")
-                            : "";
+                        String url = "";
+                        long bestOrigScore = -1L;
+                        long bestOrigBytes = 0L;
+                        if (orig != null) {
+                            for (int oIdx = 0; oIdx < orig.length(); oIdx++) {
+                                JSONObject oe = orig.optJSONObject(oIdx);
+                                if (oe == null) continue;
+                                String candUrl = oe.optString("url", "");
+                                if (candUrl.isEmpty()) continue;
+                                String lowU = candUrl.toLowerCase(Locale.US);
+                                long sz = oe.optLong("size", 0L);
+                                String stObj = oe.optString("stillObject", "").toLowerCase(Locale.US);
+                                long score = 100L;
+                                if (lowU.contains("thumb") || lowU.contains("_tn.") || lowU.contains("/tn_")) score = 1L;
+                                else if (lowU.contains("size=org") || lowU.contains("size=original") || lowU.contains("/org_") || lowU.contains("org_")) score = 500L;
+                                else if (lowU.contains("size=2m") || lowU.contains("size=scn") || lowU.contains("size=medium") || lowU.contains("size=small")) score = 40L;
+                                else if (lowU.contains("size=lrg") || lowU.contains("size=large") || lowU.contains("/lrg_")) score = 200L;
+                                if (stObj.contains("jpeg")) score += 20L;
+                                if (sz > 0) score += Math.min(200L, sz / 200_000L);
+                                if (score > bestOrigScore || (score == bestOrigScore && sz > bestOrigBytes)) {
+                                    bestOrigScore = score;
+                                    bestOrigBytes = sz;
+                                    url = candUrl;
+                                }
+                            }
+                        }
                         if (url.isEmpty()) continue;
                         resolvedStorageUri = rootUri;
                         String fileNo = c.optString("fileNo", "DSC" + (out.size() + 1));
@@ -7530,7 +7558,7 @@ sony_service_code = textwrap.dedent("""\
                         it.put("name", name);
                         it.put("source", "wifi");
                         it.put("isRaw", false);
-                        it.put("sizeBytes", 0);
+                        it.put("sizeBytes", bestOrigBytes);
                         it.put("url", url);
                         it.put("imported", seen.contains(id));
                         if (includeThumbs) {
@@ -7593,6 +7621,7 @@ sony_service_code = textwrap.dedent("""\
                     String bestUrl = null;
                     String thumbUrl = null;
                     int bestRank = -1;
+                    long bestPixels = -1L;
                     long bestSize = 0L;
                     int rPos = 0;
                     while (true) {
@@ -7606,29 +7635,47 @@ sony_service_code = textwrap.dedent("""\
                         rPos = reClose + 6;
                         if (rUrl.isEmpty() || !rUrl.startsWith("http")) continue;
                         String pInfo = rHead.toUpperCase(Locale.US);
-                        int rank = 2;
-                        if (pInfo.contains("JPEG_TN") || pInfo.contains("SM_TN") || pInfo.contains("THUMB")) {
-                            if (thumbUrl == null) thumbUrl = rUrl;
-                            rank = 0;
-                        } else if (pInfo.contains("JPEG_SM") || pInfo.contains("JPEG_MED") || pInfo.contains("LRG_TN")) {
-                            if (thumbUrl == null) thumbUrl = rUrl;
-                            rank = 1;
-                        } else if (pInfo.contains("ARW") || rUrl.toUpperCase(Locale.US).endsWith(".ARW")) {
-                            rank = 4;
-                        } else if (pInfo.contains("JPEG_LRG") || pInfo.contains("JPEG_ORG") || pInfo.contains("IMAGE/JPEG")) {
-                            rank = 3;
+                        String uUp = rUrl.toUpperCase(Locale.US);
+                        long sz = 0L;
+                        String szStr = parseAttr(rHead, "size");
+                        if (szStr != null) {
+                            try { sz = Long.parseLong(szStr); } catch (Exception ignored) {}
                         }
-                        if (rank > bestRank) {
-                            bestRank = rank;
-                            bestUrl = rUrl;
-                            String szStr = parseAttr(rHead, "size");
-                            if (szStr != null) {
-                                try { bestSize = Long.parseLong(szStr); } catch (Exception ignored) {}
+                        long px = parseResolutionPixels(parseAttr(rHead, "resolution"));
+                        int rank = scoreSonyResRank(pInfo, uUp, sz, px);
+                        if (rank <= 1 && thumbUrl == null) {
+                            thumbUrl = rUrl;
+                        }
+                        boolean better = false;
+                        if (bestUrl == null) {
+                            better = true;
+                        } else if (rank >= 2 && bestRank < 2) {
+                            better = true;
+                        } else if (rank == 5 && bestRank < 5) {
+                            better = true;
+                        } else if (bestRank == 5 && rank < 5) {
+                            better = false;
+                        } else if (rank >= 2 && bestRank >= 2) {
+                            // Among non-thumbnail candidates, ALWAYS prefer higher pixel resolution, then larger file size, then higher URL/PN tier
+                            if (px > 0 && bestPixels > 0 && px != bestPixels) {
+                                better = px > bestPixels;
+                            } else if (sz > 0 && bestSize > 0 && sz != bestSize) {
+                                better = sz > bestSize;
+                            } else {
+                                better = rank > bestRank || (rank == bestRank && sz > bestSize);
                             }
+                        } else {
+                            better = rank > bestRank;
+                        }
+                        if (better) {
+                            bestRank = rank;
+                            bestPixels = px;
+                            bestSize = sz;
+                            bestUrl = rUrl;
                         }
                     }
                     if (bestUrl == null || bestRank <= 0) continue;
-                    boolean isRaw = bestRank == 4 || bestUrl.toUpperCase(Locale.US).endsWith(".ARW");
+                    boolean isRaw = bestRank == 5 || bestUrl.toUpperCase(Locale.US).endsWith(".ARW");
                     String name = (title != null && !title.isEmpty()) ? title : ("A6400_" + (out.size() + 1) + (isRaw ? ".ARW" : ".JPG"));
                     String low = name.toLowerCase(Locale.US);
                     if (!low.endsWith(".jpg") && !low.endsWith(".jpeg") && !low.endsWith(".arw")) {
@@ -7652,6 +7699,67 @@ sony_service_code = textwrap.dedent("""\
                     out.add(it);
                 }
             }
+        }
+
+        private static long parseResolutionPixels(String resAttr) {
+            if (resAttr == null || resAttr.isEmpty()) return -1L;
+            String low = resAttr.trim().toLowerCase(Locale.US);
+            int x = low.indexOf('x');
+            if (x <= 0 || x >= low.length() - 1) return -1L;
+            try {
+                long w = Long.parseLong(low.substring(0, x).trim());
+                long h = Long.parseLong(low.substring(x + 1).trim());
+                return (w > 0 && h > 0) ? (w * h) : -1L;
+            } catch (Exception ignored) {
+                return -1L;
+            }
+        }
+
+        private static int scoreSonyResRank(String pInfo, String uUp, long size, long pixels) {
+            if (pInfo.contains("ARW") || uUp.endsWith(".ARW")) return 5;
+            if (pInfo.contains("JPEG_TN") || pInfo.contains("SM_TN") || pInfo.contains("THUMB")
+                || uUp.contains("/TN_") || uUp.contains("_TN.") || uUp.contains("SIZE=TN")) {
+                return 0;
+            }
+            if (pInfo.contains("JPEG_SM") || pInfo.contains("LRG_TN") || uUp.contains("/SM_")
+                || uUp.contains("SIZE=SMALL") || uUp.contains("SIZE=SM")) {
+                return 1;
+            }
+            if (pInfo.contains("JPEG_ORG") || uUp.contains("/ORG_") || uUp.contains("ORG_")
+                || uUp.contains("SIZE=ORG") || uUp.contains("SIZE=ORIGINAL") || uUp.contains("ORIGINAL")) {
+                return 4;
+            }
+            if (pixels >= 8_000_000L || size >= 3_000_000L) return 4;
+            if (pInfo.contains("JPEG_MED") || uUp.contains("/MED_") || uUp.contains("SIZE=MEDIUM")
+                || uUp.contains("SIZE=2M") || uUp.contains("SIZE=SCN") || uUp.contains("POSTVIEW")) {
+                return 2;
+            }
+            if (pInfo.contains("JPEG_LRG") || uUp.contains("/LRG_") || uUp.contains("SIZE=LARGE") || uUp.contains("SIZE=LRG")) {
+                // On Sony a6400, LRG_ without big resolution can be 2M (1616x1080)
+                return (pixels > 0 && pixels < 3_500_000L) ? 2 : 3;
+            }
+            if (pInfo.contains("IMAGE/JPEG")) {
+                if (pixels > 0 && pixels < 3_500_000L) return 2;
+                return 3;
+            }
+            return 2;
+        }
+
+        private static void ensurePostviewImageSize(String camEp, String desiredSize) {
+            if (camEp == null || desiredSize == null || desiredSize.isEmpty()) return;
+            try {
+                JSONObject cur = sonyJsonRpc(camEp, "getPostviewImageSize", new JSONArray());
+                if (cur != null && cur.has("result")) {
+                    JSONArray r = cur.optJSONArray("result");
+                    String curVal = r != null ? r.optString(0, "") : "";
+                    if (desiredSize.equalsIgnoreCase(curVal)) return;
+                }
+                JSONObject setRes = sonyJsonRpc(camEp, "setPostviewImageSize", new JSONArray().put(desiredSize));
+                if (setRes == null || setRes.has("error")) {
+                    Thread.sleep(300L);
+                    sonyJsonRpc(camEp, "setPostviewImageSize", new JSONArray().put(desiredSize));
+                }
+            } catch (Exception ignored) {}
         }
 
         private static String parseAttr(String tagHeader, String attr) {
@@ -7936,7 +8044,8 @@ sony_service_code = textwrap.dedent("""\
                                 if (wifiCameraEndpoint != null) {
                                     String pSize = cfg.optString("wifiPostviewSize", "Original");
                                     sonyJsonRpc(wifiCameraEndpoint, "startRecMode", new JSONArray());
-                                    sonyJsonRpc(wifiCameraEndpoint, "setPostviewImageSize", new JSONArray().put(pSize));
+                                    Thread.sleep(300L);
+                                    ensurePostviewImageSize(wifiCameraEndpoint, pSize);
                                 }
                                 emitStatus(this, "Listening via " + wifiModeLabel + "…");
                                 lastWifiListPoll = 0L;
@@ -8015,17 +8124,49 @@ sony_service_code = textwrap.dedent("""\
             }
         }
 
+        private String findReportedPostviewSize(Object node) {
+            if (node == null) return null;
+            if (node instanceof JSONObject) {
+                JSONObject obj = (JSONObject) node;
+                if ("postviewImageSize".equals(obj.optString("type", ""))) {
+                    String cur = obj.optString("currentPostviewImageSize", "");
+                    if (!cur.isEmpty()) return cur;
+                }
+                JSONArray names = obj.names();
+                if (names != null) {
+                    for (int i = 0; i < names.length(); i++) {
+                        String found = findReportedPostviewSize(obj.opt(names.optString(i, "")));
+                        if (found != null) return found;
+                    }
+                }
+            } else if (node instanceof JSONArray) {
+                JSONArray arr = (JSONArray) node;
+                for (int i = 0; i < arr.length(); i++) {
+                    String found = findReportedPostviewSize(arr.opt(i));
+                    if (found != null) return found;
+                }
+            }
+            return null;
+        }
+
         private void pollWifiEventOnce() {
             if (wifiCameraEndpoint == null) return;
             JSONObject ev = sonyJsonRpc(wifiCameraEndpoint, "getEvent", new JSONArray().put(true));
             if (ev == null || !ev.has("result")) return;
+            JSONArray evRes = ev.optJSONArray("result");
+            // Keep postviewImageSize locked to user choice (e.g. Original) if camera reset it to 2M
+            String desired = loadConfig(this).optString("wifiPostviewSize", "Original");
+            String reported = findReportedPostviewSize(evRes);
+            if (reported != null && !desired.equalsIgnoreCase(reported)) {
+                ensurePostviewImageSize(wifiCameraEndpoint, desired);
+            }
             List<String> urls = new ArrayList<>();
-            collectTakePictureUrls(ev.optJSONArray("result"), urls);
+            collectTakePictureUrls(evRes, urls);
             if (urls.isEmpty()) return;
             Set<String> seen = loadSeenIds(this);
             for (String url : urls) {
                 if (url.isEmpty() || seen.contains("wifi:" + url)) continue;
-                byte[] jpg = httpGetBytes(url, 15000);
+                byte[] jpg = httpGetBytes(url, 45000);
                 if (jpg != null && jpg.length > 0) {
                     queueSpoolBytes(this, "A6400_" + System.currentTimeMillis() + ".JPG", "image/jpeg", "wifi", jpg, "wifi:" + url);
                 }
@@ -8043,7 +8184,7 @@ sony_service_code = textwrap.dedent("""\
                     String name = it.optString("name", "A6400_" + System.currentTimeMillis() + ".JPG");
                     boolean isRaw = it.optBoolean("isRaw", false);
                     if (url.isEmpty() || key.isEmpty() || seen.contains(key)) continue;
-                    byte[] data = httpGetBytes(url, 20000);
+                    byte[] data = httpGetBytes(url, 45000);
                     if (data != null && data.length > 0) {
                         queueSpoolBytes(this, name, isRaw ? "image/x-sony-arw" : "image/jpeg", "wifi", data, key);
                     }
@@ -8453,8 +8594,9 @@ sony_service_code = textwrap.dedent("""\
                         if ("wifi".equals(source)) {
                             String url = it.optString("url", "");
                             String id = it.optString("id", "wifi:" + url);
-                            byte[] data = httpGetBytes(url, 20000);
-                            if (data != null && data.length > 0) queueSpoolBytes(this, name, "image/jpeg", "wifi", data, id);
+                            boolean isRaw = it.optBoolean("isRaw", false);
+                            byte[] data = httpGetBytes(url, 45000);
+                            if (data != null && data.length > 0) queueSpoolBytes(this, name, isRaw ? "image/x-sony-arw" : "image/jpeg", "wifi", data, id);
                         } else if ("sd".equals(source)) {
                             String url = it.optString("url", "");
                             long sz = it.optLong("sizeBytes", 0);

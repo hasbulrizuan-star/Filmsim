@@ -295,7 +295,7 @@ async function buildProceduralSampleFiles(): Promise<File[]> {
 
 const MAX_HISTORY = 35;
 
-type AppMode = 'camera' | 'edit';
+type AppMode = 'camera' | 'edit' | 'sony';
 type EditorTool =
   | 'presets'
   | 'light'
@@ -419,7 +419,6 @@ export function App() {
   const bgQueueRunningRef = useRef(false);
 
   // Sony a6400 wireless/USB/SD background import state
-  const [sonyModalOpen, setSonyModalOpen] = useState(false);
   const [sonySettings, setSonySettings] = useState<SonySettings>(() => loadSonySettings());
   const [sonyStatus, setSonyStatus] = useState<SonyConnectionStatus>(DEFAULT_SONY_STATUS);
   const sonySettingsRef = useRef<SonySettings>(sonySettings);
@@ -3786,7 +3785,7 @@ export function App() {
           bgPendingCount={totalBgPending}
           onNativePendingChange={setNativeCapturePending}
           onToast={pushToast}
-          onOpenSony={() => setSonyModalOpen(true)}
+          onOpenSony={() => setAppMode('sony')}
           sonyState={sonyStatus.connected ? 'connected' : sonyStatus.running ? 'running' : 'off'}
         />
       )}
@@ -3815,7 +3814,7 @@ export function App() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => setSonyModalOpen(true)}
+                  onClick={() => setAppMode('sony')}
                   aria-label="Sony a6400 sync"
                   title="Sony a6400 import & live auto-pull"
                   className="relative min-w-[36px] min-h-[36px] sm:min-h-[40px] px-1.5 sm:px-2 rounded-xl text-[#a1a1aa] hover:text-white hover:bg-white/[0.08] flex items-center justify-center gap-1.5 text-xs font-medium transition-colors shrink-0"
@@ -4729,18 +4728,23 @@ export function App() {
         onRestore={() => setExportProgress((p) => ({ ...p, minimized: false }))}
       />
 
-      <SonyImportModal
-        open={sonyModalOpen}
-        onClose={() => setSonyModalOpen(false)}
-        settings={sonySettings}
-        onChangeSettings={handleChangeSonySettings}
-        status={sonyStatus}
-        onRefreshStatus={(next) => {
-          setSonyStatus(next ?? getSonyStatus());
-        }}
-        presets={userPresets}
-        onNotify={pushToast}
-      />
+      {appMode === 'sony' && (
+        <SonyImportModal
+          variant="page"
+          open={true}
+          photoCount={photos.length}
+          onClose={() => setAppMode('camera')}
+          onOpenEditor={photos.length > 0 ? () => setAppMode('edit') : undefined}
+          settings={sonySettings}
+          onChangeSettings={handleChangeSonySettings}
+          status={sonyStatus}
+          onRefreshStatus={(next) => {
+            setSonyStatus(next ?? getSonyStatus());
+          }}
+          presets={userPresets}
+          onNotify={pushToast}
+        />
+      )}
 
       {appMode !== 'camera' && <ToastStack toasts={toasts} onDismiss={dismissToast} />}
     </div>
