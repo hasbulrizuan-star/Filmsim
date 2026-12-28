@@ -202,36 +202,54 @@ vec3 applyWhiteBalance(vec3 lin, float warmth, float tint) {
 vec3 applyToneZones(vec3 lin, float highlights, float shadows) {
   vec3 c = max(lin, vec3(0.0));
   float l = luma709(c);
-
-  float shBase = clamp(1.0 - l / 0.34, 0.0, 1.0);
-  float shMask = shBase * shBase * (3.0 - 2.0 * shBase);
-
-  float hiBase = clamp((l - 0.28) / 0.72, 0.0, 1.0);
-  float hiMask = hiBase * hiBase;
-
-  if (shadows > 0.0) {
-    c *= exp2(clamp(shMask * shadows * 1.85, 0.0, 2.5));
-  } else if (shadows < 0.0) {
-    c *= exp2(clamp(shMask * shadows * 1.5, -2.5, 0.0));
+  if (l <= 1e-5) {
+    return c;
   }
 
-  if (highlights < 0.0) {
-    float rec = -highlights;
-    float hiEV = -hiMask * rec * 1.65;
-    c *= exp2(clamp(hiEV, -2.5, 0.0));
-    float peak = max(c.r, max(c.g, c.b));
-    if (peak > 0.48) {
-      float roll = 1.0 / (1.0 + (peak - 0.48) * rec * 1.15);
-      c = mix(c, c * roll, hiMask * 0.75);
+  float lOut = l;
+
+  // Strictly monotonic, C1-smooth SHADOW curve isolated to [0, 0.19] linear (below middle grey / skin).
+  // Uses g(u) = u + k*u*(1-u)^2 with g(0)=0, g(1)=1, g'(1)=1, g'(u) > 0 everywhere for k in (-1, 3).
+  // Shadows can NEVER overtake midtones no matter how far the slider is pushed.
+  const float S_END = 0.19;
+  if (lOut < S_END && abs(shadows) > 0.001) {
+    float u = clamp(lOut / S_END, 0.0, 1.0);
+    float s = clamp(shadows, -1.0, 1.0);
+    float k = s >= 0.0 ? s * 1.75 : s * 0.85;
+    float uOut = u + k * u * (1.0 - u) * (1.0 - u);
+    lOut = clamp(uOut * S_END, 0.0, S_END);
+  }
+
+  // Strictly monotonic, C1-smooth HIGHLIGHT curve isolated to (0.36, inf) linear (above skin midtones).
+  // Recovery uses d/(1 + k*d) -> g(0)=0, g'(0)=1, g'(d)=1/(1+k*d)^2 > 0 everywhere.
+  // Highlights can NEVER drop below midtones or invert brighter tones below darker ones.
+  const float H_START = 0.36;
+  if (lOut > H_START && abs(highlights) > 0.001) {
+    float d = lOut - H_START;
+    float h = clamp(highlights, -1.0, 1.0);
+    float dOut = d;
+    if (h < 0.0) {
+      float rec = -h;
+      dOut = d / (1.0 + rec * 1.85 * d);
+    } else {
+      dOut = d * (1.0 + h * 1.15 * (d / (d + 0.35)));
     }
-    // Gently neutralize clipped/unbalanced HDR channel spikes (prevents red/magenta clouds & glare)
+    lOut = H_START + max(dOut, 0.0);
+  }
+
+  // Scale RGB by luminance ratio to preserve natural hue & skin chromaticity without plastic shifts
+  float prePeak = max(c.r, max(c.g, c.b));
+  float ratio = clamp(lOut / l, 0.0, 6.0);
+  c *= ratio;
+
+  // Only soften extreme clipped HDR channel spikes (never desaturate normal skin highlights)
+  if (highlights < -0.001 && prePeak > 1.0 && l > 0.52) {
+    float rec = clamp(-highlights, 0.0, 1.0);
     float lPost = luma709(c);
     float peakPost = max(c.r, max(c.g, c.b));
     float chroma = peakPost - min(c.r, min(c.g, c.b));
-    float desat = smoothstep(0.75, 1.45, max(peak, peakPost * 1.15)) * smoothstep(0.18, 0.75, lPost) * smoothstep(0.08, 0.55, chroma) * clamp(rec, 0.0, 1.0) * 0.62;
+    float desat = smoothstep(1.0, 1.85, prePeak) * smoothstep(0.08, 0.55, chroma) * rec * 0.28;
     c = mix(c, vec3(lPost), desat);
-  } else if (highlights > 0.0) {
-    c *= exp2(clamp(hiMask * highlights * 1.35, 0.0, 2.0));
   }
 
   return clamp(c, 0.0, 16.0);
@@ -240,18 +258,43 @@ vec3 applyToneZones(vec3 lin, float highlights, float shadows) {
 vec3 applyWhitesBlacks(vec3 lin, float whites, float blacks) {
   vec3 c = max(lin, vec3(0.0));
   float l = luma709(c);
-  if (abs(whites) > 0.001) {
-    float wm = smoothstep(0.45, 1.0, l);
-    c *= exp2(clamp(wm * whites * 0.95, -1.5, 1.5));
+  if (l <= 1e-5 && blacks <= 0.001) {
+    return c;
   }
-  if (abs(blacks) > 0.001) {
-    float bm = 1.0 - smoothstep(0.0, 0.24, l);
-    if (blacks < 0.0) {
-      c = max(c + vec3(bm * blacks * 0.055), vec3(0.0));
+
+  float lOut = l;
+
+  // Strictly monotonic BLACKS curve isolated to [0, 0.08] linear (deep toe only)
+  const float B_END = 0.08;
+  if (lOut < B_END && abs(blacks) > 0.001) {
+    float u = clamp(lOut / B_END, 0.0, 1.0);
+    float b = clamp(blacks, -1.0, 1.0);
+    float k = b >= 0.0 ? b * 1.55 : b * 0.88;
+    float uOut = u + k * u * (1.0 - u) * (1.0 - u);
+    float toeLift = b > 0.0 ? b * 0.01 * (1.0 - u) * (1.0 - u) * (1.0 - u) : 0.0;
+    lOut = clamp(uOut * B_END + toeLift, 0.0, B_END);
+  }
+
+  // Strictly monotonic WHITES curve isolated to (0.52, inf) linear (specular/bright whites only)
+  const float W_START = 0.52;
+  if (lOut > W_START && abs(whites) > 0.001) {
+    float d = lOut - W_START;
+    float w = clamp(whites, -1.0, 1.0);
+    float dOut = d;
+    if (w < 0.0) {
+      dOut = d / (1.0 + (-w) * 1.65 * d);
     } else {
-      c += vec3(bm * blacks * 0.065);
+      dOut = d * (1.0 + w * 1.35 * (d / (d + 0.30)));
     }
+    lOut = W_START + max(dOut, 0.0);
   }
+
+  if (l > 1e-5) {
+    c *= clamp(lOut / l, 0.0, 6.0);
+  } else {
+    c = vec3(lOut);
+  }
+
   return clamp(c, 0.0, 16.0);
 }
 
@@ -2265,47 +2308,69 @@ export function renderFallback2D(
       }
 
       const l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-      const shBase = Math.max(0, Math.min(1, 1 - l / 0.34));
-      const shMask = shBase * shBase * (3 - 2 * shBase);
-      const hiBase = Math.max(0, Math.min(1, (l - 0.28) / 0.72));
-      const hiMask = hiBase * hiBase;
+      const prePeak = Math.max(r, g, b);
+      let lOut = l;
 
-      const shMul = sh >= 0 ? Math.pow(2, shMask * sh * 1.85) : Math.pow(2, shMask * sh * 1.5);
-      r *= shMul; g *= shMul; b *= shMul;
+      // Strictly monotonic, C1-smooth SHADOW curve isolated to [0, 0.19] linear
+      if (lOut > 1e-5 && lOut < 0.19 && Math.abs(sh) > 0.001) {
+        const u = Math.max(0, Math.min(1, lOut / 0.19));
+        const s = Math.max(-1, Math.min(1, sh));
+        const k = s >= 0 ? s * 1.75 : s * 0.85;
+        lOut = Math.max(0, Math.min(0.19, (u + k * u * (1 - u) * (1 - u)) * 0.19));
+      }
 
-      if (hi < 0) {
-        const rec = -hi;
-        const prePeak = Math.max(r, g, b);
-        const hiMul = Math.pow(2, -hiMask * rec * 1.65);
-        r *= hiMul; g *= hiMul; b *= hiMul;
+      // Strictly monotonic, C1-smooth HIGHLIGHT curve isolated to (0.36, inf) linear
+      if (lOut > 0.36 && Math.abs(hi) > 0.001) {
+        const d = lOut - 0.36;
+        const h = Math.max(-1, Math.min(1, hi));
+        const dOut = h < 0 ? d / (1 + -h * 1.85 * d) : d * (1 + h * 1.15 * (d / (d + 0.35)));
+        lOut = 0.36 + Math.max(0, dOut);
+      }
+
+      if (l > 1e-5) {
+        const ratio = Math.min(6, Math.max(0, lOut / l));
+        r *= ratio; g *= ratio; b *= ratio;
+      }
+
+      if (hi < -0.001 && prePeak > 1.0 && l > 0.52) {
+        const rec = Math.min(1, -hi);
         const postPeak = Math.max(r, g, b);
         const postMin = Math.min(r, g, b);
         const lPost = 0.2126 * r + 0.7152 * g + 0.0722 * b;
         const desat =
-          smoothstep(0.75, 1.45, Math.max(prePeak, postPeak * 1.15)) *
-          smoothstep(0.18, 0.75, lPost) *
+          smoothstep(1.0, 1.85, prePeak) *
           smoothstep(0.08, 0.55, postPeak - postMin) *
-          Math.min(1, rec) *
-          0.62;
+          rec *
+          0.28;
         if (desat > 0.001) {
           r += (lPost - r) * desat;
           g += (lPost - g) * desat;
           b += (lPost - b) * desat;
         }
-      } else if (hi > 0) {
-        const hiMul = Math.pow(2, hiMask * hi * 1.35);
-        r *= hiMul; g *= hiMul; b *= hiMul;
       }
 
-      if (Math.abs(whites) > 0.001) {
-        const wm = smoothstep(0.45, 1.0, l);
-        const wMul = Math.pow(2, Math.max(-1.5, Math.min(1.5, wm * whites * 0.95)));
-        r *= wMul; g *= wMul; b *= wMul;
-      }
-      if (Math.abs(blacks) > 0.001) {
-        const bm = 1 - smoothstep(0.0, 0.24, l);
-        const bOff = blacks < 0 ? bm * blacks * 0.055 : bm * blacks * 0.065;
-        r = Math.max(0, r + bOff); g = Math.max(0, g + bOff); b = Math.max(0, b + bOff);
+      if (Math.abs(whites) > 0.001 || Math.abs(blacks) > 0.001) {
+        const lwb = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        let lwbOut = lwb;
+        if (lwbOut < 0.08 && Math.abs(blacks) > 0.001) {
+          const u = Math.max(0, Math.min(1, lwbOut / 0.08));
+          const bl = Math.max(-1, Math.min(1, blacks));
+          const k = bl >= 0 ? bl * 1.55 : bl * 0.88;
+          const toeLift = bl > 0 ? bl * 0.01 * (1 - u) * (1 - u) * (1 - u) : 0;
+          lwbOut = Math.max(0, Math.min(0.08, (u + k * u * (1 - u) * (1 - u)) * 0.08 + toeLift));
+        }
+        if (lwbOut > 0.52 && Math.abs(whites) > 0.001) {
+          const d = lwbOut - 0.52;
+          const wt = Math.max(-1, Math.min(1, whites));
+          const dOut = wt < 0 ? d / (1 + -wt * 1.65 * d) : d * (1 + wt * 1.35 * (d / (d + 0.30)));
+          lwbOut = 0.52 + Math.max(0, dOut);
+        }
+        if (lwb > 1e-5) {
+          const wRatio = Math.min(6, Math.max(0, lwbOut / lwb));
+          r *= wRatio; g *= wRatio; b *= wRatio;
+        } else if (lwbOut > 0) {
+          r = lwbOut; g = lwbOut; b = lwbOut;
+        }
       }
 
       const nr = 0.18 * Math.pow(Math.max(r / 0.18, 1e-5), userGamma);
@@ -2454,18 +2519,46 @@ export function renderFallback2D(
             }
             if (Math.abs(ma.highlights) > 0.5 || Math.abs(ma.shadows) > 0.5) {
               const ml = 0.2126 * mr + 0.7152 * mg + 0.0722 * mb;
-              const shB = Math.max(0, Math.min(1, 1 - ml / 0.45));
-              const hiB = Math.max(0, Math.min(1, (ml - 0.35) / 0.65));
-              const gain = Math.pow(2, (shB * shB * (ma.shadows / 100) + hiB * hiB * (ma.highlights / 100)) * 0.85);
-              mr *= gain; mg *= gain; mb *= gain;
+              let mlOut = ml;
+              const mSh = Math.max(-1, Math.min(1, ma.shadows / 100));
+              const mHi = Math.max(-1, Math.min(1, ma.highlights / 100));
+              if (mlOut > 1e-5 && mlOut < 0.19 && Math.abs(mSh) > 0.005) {
+                const u = Math.max(0, Math.min(1, mlOut / 0.19));
+                const k = mSh >= 0 ? mSh * 1.75 : mSh * 0.85;
+                mlOut = Math.max(0, Math.min(0.19, (u + k * u * (1 - u) * (1 - u)) * 0.19));
+              }
+              if (mlOut > 0.36 && Math.abs(mHi) > 0.005) {
+                const d = mlOut - 0.36;
+                const dOut = mHi < 0 ? d / (1 + -mHi * 1.85 * d) : d * (1 + mHi * 1.15 * (d / (d + 0.35)));
+                mlOut = 0.36 + Math.max(0, dOut);
+              }
+              if (ml > 1e-5) {
+                const gain = Math.min(6, Math.max(0, mlOut / ml));
+                mr *= gain; mg *= gain; mb *= gain;
+              }
             }
             if (Math.abs(ma.whites) > 0.5 || Math.abs(ma.blacks) > 0.5) {
               const ml = 0.2126 * mr + 0.7152 * mg + 0.0722 * mb;
-              const wm = smoothstep(0.45, 1, ml);
-              const bm = 1 - smoothstep(0, 0.28, ml);
-              mr = Math.max(0, mr * Math.pow(2, wm * (ma.whites / 100) * 0.6) + bm * (ma.blacks / 100) * 0.08);
-              mg = Math.max(0, mg * Math.pow(2, wm * (ma.whites / 100) * 0.6) + bm * (ma.blacks / 100) * 0.08);
-              mb = Math.max(0, mb * Math.pow(2, wm * (ma.whites / 100) * 0.6) + bm * (ma.blacks / 100) * 0.08);
+              let mlOut = ml;
+              const mWt = Math.max(-1, Math.min(1, ma.whites / 100));
+              const mBl = Math.max(-1, Math.min(1, ma.blacks / 100));
+              if (mlOut < 0.08 && Math.abs(mBl) > 0.005) {
+                const u = Math.max(0, Math.min(1, mlOut / 0.08));
+                const k = mBl >= 0 ? mBl * 1.55 : mBl * 0.88;
+                const toeLift = mBl > 0 ? mBl * 0.01 * (1 - u) * (1 - u) * (1 - u) : 0;
+                mlOut = Math.max(0, Math.min(0.08, (u + k * u * (1 - u) * (1 - u)) * 0.08 + toeLift));
+              }
+              if (mlOut > 0.52 && Math.abs(mWt) > 0.005) {
+                const d = mlOut - 0.52;
+                const dOut = mWt < 0 ? d / (1 + -mWt * 1.65 * d) : d * (1 + mWt * 1.35 * (d / (d + 0.30)));
+                mlOut = 0.52 + Math.max(0, dOut);
+              }
+              if (ml > 1e-5) {
+                const gain = Math.min(6, Math.max(0, mlOut / ml));
+                mr *= gain; mg *= gain; mb *= gain;
+              } else if (mlOut > 0) {
+                mr = mlOut; mg = mlOut; mb = mlOut;
+              }
             }
             if (Math.abs(ma.warmth) > 0.5 || Math.abs(ma.tint) > 0.5) {
               const wv = ma.warmth / 100;

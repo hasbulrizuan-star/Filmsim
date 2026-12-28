@@ -5,6 +5,7 @@ import {
   Copy,
   Download,
   Images,
+  Pipette,
   RotateCcw,
   Sparkles,
   Trash2,
@@ -56,6 +57,7 @@ interface BatchSheetProps {
   onApplyProfileToIds: (targetIds: string[], profileId: FilmProfileId) => void;
   onApplyUserPresetToIds: (targetIds: string[], preset: UserPreset) => void;
   onAutoBalanceIds: (targetIds: string[]) => void;
+  onAutoWbIds: (targetIds: string[]) => void;
   onResetIds: (targetIds: string[]) => void;
   onRemoveIds: (targetIds: string[]) => void;
   onClearAll: () => void;
@@ -99,6 +101,7 @@ export const BatchSheet: React.FC<BatchSheetProps> = ({
   onApplyProfileToIds,
   onApplyUserPresetToIds,
   onAutoBalanceIds,
+  onAutoWbIds,
   onResetIds,
   onRemoveIds,
   onClearAll,
@@ -331,20 +334,30 @@ export const BatchSheet: React.FC<BatchSheetProps> = ({
             })}
           </div>
 
-          <button
-            type="button"
-            onClick={() => onAutoBalanceIds(photos.map((p) => p.id))}
-            disabled={busy || photos.length === 0}
-            className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#e85d2a]/15 hover:bg-[#e85d2a]/25 active:scale-[0.99] border border-[#e85d2a]/40 text-xs font-semibold text-[#ffd7c7] hover:text-white flex items-center justify-center gap-2 transition-all disabled:opacity-40 whitespace-nowrap tabular-nums"
-          >
-            <Sparkles className="w-4 h-4 text-[#e85d2a] shrink-0" />
-            <span>
-              Auto all {photos.length} {photos.length === 1 ? 'photo' : 'photos'}
-            </span>
-            <span className="text-[10px] font-normal text-white/60 hidden sm:inline">
-              · Color &amp; subject exposure
-            </span>
-          </button>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => onAutoBalanceIds(photos.map((p) => p.id))}
+              disabled={busy || photos.length === 0}
+              className="min-h-[42px] px-3 rounded-xl bg-[#e85d2a]/15 hover:bg-[#e85d2a]/25 active:scale-[0.99] border border-[#e85d2a]/40 text-xs font-semibold text-[#ffd7c7] hover:text-white flex items-center justify-center gap-1.5 transition-all disabled:opacity-40 whitespace-nowrap tabular-nums"
+            >
+              <Sparkles className="w-4 h-4 text-[#e85d2a] shrink-0" />
+              <span>
+                Auto all ({photos.length})
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => onAutoWbIds(photos.map((p) => p.id))}
+              disabled={busy || photos.length === 0}
+              className="min-h-[42px] px-3 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] active:scale-[0.99] border border-white/15 text-xs font-semibold text-[#f4f4f5] hover:text-white flex items-center justify-center gap-1.5 transition-all disabled:opacity-40 whitespace-nowrap tabular-nums"
+            >
+              <Pipette className="w-4 h-4 text-[#d4d4d8] shrink-0" />
+              <span>
+                Auto WB all ({photos.length})
+              </span>
+            </button>
+          </div>
         </div>
 
         {/* Scrollable Body */}
@@ -488,32 +501,41 @@ export const BatchSheet: React.FC<BatchSheetProps> = ({
               )}
 
               {/* Bulk Catalog Actions */}
-              <div className="pt-2 border-t border-white/[0.06] grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <div className="pt-2 border-t border-white/[0.06] grid grid-cols-2 sm:grid-cols-5 gap-2">
                 <button
                   type="button"
                   onClick={() => onAutoBalanceIds(applyTargetIds)}
                   disabled={busy || applyTargetCount === 0}
-                  className="min-h-[44px] px-3 rounded-xl bg-[#1c1c1f] hover:bg-[#252529] border border-white/10 text-xs font-medium text-[#f4f4f5] flex items-center justify-center gap-1.5 disabled:opacity-40 whitespace-nowrap"
+                  className="min-h-[44px] px-2.5 rounded-xl bg-[#1c1c1f] hover:bg-[#252529] border border-white/10 text-xs font-medium text-[#f4f4f5] flex items-center justify-center gap-1.5 disabled:opacity-40 whitespace-nowrap tabular-nums"
                 >
-                  <Sparkles className="w-3.5 h-3.5 text-[#e85d2a]" />
+                  <Sparkles className="w-3.5 h-3.5 text-[#e85d2a] shrink-0" />
                   Auto ({applyTargetCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onAutoWbIds(applyTargetIds)}
+                  disabled={busy || applyTargetCount === 0}
+                  className="min-h-[44px] px-2.5 rounded-xl bg-[#1c1c1f] hover:bg-[#252529] border border-white/10 text-xs font-medium text-[#f4f4f5] flex items-center justify-center gap-1.5 disabled:opacity-40 whitespace-nowrap tabular-nums"
+                >
+                  <Pipette className="w-3.5 h-3.5 text-[#d4d4d8] shrink-0" />
+                  Auto WB ({applyTargetCount})
                 </button>
                 <button
                   type="button"
                   onClick={() => onResetIds(applyTargetIds)}
                   disabled={busy || applyTargetCount === 0}
-                  className="min-h-[44px] px-3 rounded-xl bg-[#1c1c1f] hover:bg-[#252529] border border-white/10 text-xs font-medium text-[#d4d4d8] flex items-center justify-center gap-1.5 disabled:opacity-40 whitespace-nowrap"
+                  className="min-h-[44px] px-2.5 rounded-xl bg-[#1c1c1f] hover:bg-[#252529] border border-white/10 text-xs font-medium text-[#d4d4d8] flex items-center justify-center gap-1.5 disabled:opacity-40 whitespace-nowrap tabular-nums"
                 >
-                  <RotateCcw className="w-3.5 h-3.5" />
+                  <RotateCcw className="w-3.5 h-3.5 shrink-0" />
                   Reset ({applyTargetCount})
                 </button>
                 <button
                   type="button"
                   onClick={() => onRemoveIds(selectedArray)}
                   disabled={busy || selectedArray.length === 0}
-                  className="min-h-[44px] px-3 rounded-xl bg-[#1c1c1f] hover:bg-red-500/20 border border-white/10 hover:border-red-400/40 text-xs font-medium text-red-300 flex items-center justify-center gap-1.5 disabled:opacity-35 whitespace-nowrap"
+                  className="min-h-[44px] px-2.5 rounded-xl bg-[#1c1c1f] hover:bg-red-500/20 border border-white/10 hover:border-red-400/40 text-xs font-medium text-red-300 flex items-center justify-center gap-1.5 disabled:opacity-35 whitespace-nowrap tabular-nums"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
                   Remove ({selectedArray.length})
                 </button>
                 <button
@@ -528,13 +550,13 @@ export const BatchSheet: React.FC<BatchSheetProps> = ({
                     }
                   }}
                   disabled={busy || photos.length === 0}
-                  className={`min-h-[44px] px-3 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 disabled:opacity-40 whitespace-nowrap transition-colors ${
+                  className={`col-span-2 sm:col-span-1 min-h-[44px] px-2.5 rounded-xl border text-xs font-medium flex items-center justify-center gap-1.5 disabled:opacity-40 whitespace-nowrap transition-colors ${
                     confirmClear
                       ? 'bg-red-600 border-red-500 text-white'
                       : 'bg-transparent border-white/10 text-[#a1a1aa] hover:text-red-300 hover:border-red-400/40'
                   }`}
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
                   {confirmClear ? 'Confirm clear' : 'Clear all'}
                 </button>
               </div>

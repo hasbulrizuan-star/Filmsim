@@ -2767,6 +2767,43 @@ export function App() {
     [pushToast],
   );
 
+  const handleAutoWbIds = useCallback(
+    (targetIds: string[]) => {
+      if (targetIds.length === 0) return;
+      const targetSet = new Set(targetIds);
+      setPhotos((prev) =>
+        prev.map((item) => {
+          if (!targetSet.has(item.id)) return item;
+          const est = estimateAutoWhiteBalance(
+            item.previewCanvas,
+            item.autoBase,
+            item.autoBaseEnabled,
+          );
+          const nextRecipe = cloneRecipe(item.recipe);
+          nextRecipe.adjustments = {
+            ...nextRecipe.adjustments,
+            warmth: est.warmth,
+            tint: est.tint,
+          };
+          const sliced = item.history.slice(0, item.historyIndex + 1);
+          const history = [...sliced, cloneRecipe(nextRecipe)].slice(-MAX_HISTORY);
+          return {
+            ...item,
+            recipe: nextRecipe,
+            history,
+            historyIndex: history.length - 1,
+          };
+        }),
+      );
+      pushToast(
+        `Auto WB applied to ${targetIds.length} ${targetIds.length === 1 ? 'photo' : 'photos'}.`,
+        'success',
+        2200,
+      );
+    },
+    [pushToast],
+  );
+
   const handleResetIds = useCallback(
     (targetIds: string[]) => {
       if (targetIds.length === 0) return;
@@ -4709,6 +4746,7 @@ export function App() {
         onApplyProfileToIds={handleApplyProfileToIds}
         onApplyUserPresetToIds={handleApplyUserPresetToIds}
         onAutoBalanceIds={handleAutoBalanceIds}
+        onAutoWbIds={handleAutoWbIds}
         onResetIds={handleResetIds}
         onRemoveIds={handleRemoveBatchIds}
         onClearAll={handleClearAll}
