@@ -1,7 +1,13 @@
-name: Build Android APK & Windows EXE
+name: Build Android APK
 
 on:
   workflow_dispatch:
+    inputs:
+      build_windows:
+        description: 'Also build Windows 11 EXE (uses extra storage)'
+        required: false
+        type: boolean
+        default: false
   push:
     branches: [main, master]
 
@@ -6295,10 +6301,12 @@ jobs:
         with:
           name: FilmSim-Pocket-Android-APK
           path: android/app/build/outputs/apk/debug/app-debug.apk
+          retention-days: 3
           if-no-files-found: error
 
   build-windows-exe:
     name: Windows 11 EXE
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.build_windows == true }}
     runs-on: windows-latest
     env:
       CSC_IDENTITY_AUTO_DISCOVERY: 'false'
@@ -6382,4 +6390,5 @@ jobs:
           name: FilmSim-Pocket-Windows-EXE
           path: |
             release/*.exe
+          retention-days: 3
           if-no-files-found: error
