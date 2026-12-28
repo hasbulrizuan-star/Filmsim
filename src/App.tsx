@@ -2758,7 +2758,11 @@ export function App() {
           };
         }),
       );
-      pushToast(`Auto balanced ${targetIds.length} ${targetIds.length === 1 ? 'photo' : 'photos'}.`, 'success', 2200);
+      pushToast(
+        `Auto exposed ${targetIds.length} ${targetIds.length === 1 ? 'photo' : 'photos'} (color & subject aware).`,
+        'success',
+        2400,
+      );
     },
     [pushToast],
   );

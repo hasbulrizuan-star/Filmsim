@@ -304,7 +304,7 @@ export const BatchSheet: React.FC<BatchSheetProps> = ({
         </div>
 
         {/* 3-Tab Segmented Switch */}
-        <div className="shrink-0 px-4 pt-3 pb-2">
+        <div className="shrink-0 px-4 pt-3 pb-2 space-y-2">
           <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[#0b0b0c] border border-white/[0.06]">
             {(
               [
@@ -330,6 +330,21 @@ export const BatchSheet: React.FC<BatchSheetProps> = ({
               );
             })}
           </div>
+
+          <button
+            type="button"
+            onClick={() => onAutoBalanceIds(photos.map((p) => p.id))}
+            disabled={busy || photos.length === 0}
+            className="w-full min-h-[42px] px-3.5 rounded-xl bg-[#e85d2a]/15 hover:bg-[#e85d2a]/25 active:scale-[0.99] border border-[#e85d2a]/40 text-xs font-semibold text-[#ffd7c7] hover:text-white flex items-center justify-center gap-2 transition-all disabled:opacity-40 whitespace-nowrap tabular-nums"
+          >
+            <Sparkles className="w-4 h-4 text-[#e85d2a] shrink-0" />
+            <span>
+              Auto all {photos.length} {photos.length === 1 ? 'photo' : 'photos'}
+            </span>
+            <span className="text-[10px] font-normal text-white/60 hidden sm:inline">
+              · Color &amp; subject exposure
+            </span>
+          </button>
         </div>
 
         {/* Scrollable Body */}
