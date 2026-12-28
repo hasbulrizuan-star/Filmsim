@@ -14,8 +14,10 @@ import {
 import {
   BATCH_SYNC_FIELDS,
   BatchSyncOptions,
+  CopiedEdits,
   hasAnyBatchSyncField,
   isPhotoEdited,
+  summarizeCopySelection,
 } from '../engine/batchSync';
 import { FILM_PROFILES, PROFILE_MAP } from '../engine/profiles';
 import { resolveExportConcurrency } from '../engine/rawWorkerPool';
@@ -47,7 +49,7 @@ interface BatchSheetProps {
   syncOptions: BatchSyncOptions;
   onChangeSyncOptions: (next: BatchSyncOptions) => void;
   hasCopiedRecipe: boolean;
-  copiedRecipe: Omit<Recipe, 'crop'> | null;
+  copiedEdits: CopiedEdits | null;
   onCopyActiveRecipe: () => void;
   onApplySourceToIds: (
     targetIds: string[],
@@ -95,7 +97,7 @@ export const BatchSheet: React.FC<BatchSheetProps> = ({
   syncOptions,
   onChangeSyncOptions,
   hasCopiedRecipe,
-  copiedRecipe,
+  copiedEdits,
   onCopyActiveRecipe,
   onApplySourceToIds,
   onApplyProfileToIds,
@@ -261,9 +263,9 @@ export const BatchSheet: React.FC<BatchSheetProps> = ({
   const activeProfileName = activePhoto
     ? PROFILE_MAP[activePhoto.recipe.profileId]?.shortName ?? activePhoto.recipe.profileId
     : '';
-  const copiedProfileName = copiedRecipe
-    ? PROFILE_MAP[copiedRecipe.profileId]?.shortName ?? copiedRecipe.profileId
-    : '';
+  const copiedSummary = copiedEdits
+    ? summarizeCopySelection(copiedEdits.selection)
+    : 'Nothing copied';
 
   return (
     <div
@@ -576,7 +578,7 @@ export const BatchSheet: React.FC<BatchSheetProps> = ({
                     className="min-h-[34px] px-2.5 rounded-lg text-xs font-medium text-[#d4d4d8] hover:text-white hover:bg-white/[0.06] flex items-center gap-1.5 disabled:opacity-40"
                   >
                     <Copy className="w-3.5 h-3.5" />
-                    Snapshot current
+                    Selective copy
                   </button>
                 </div>
                 <div className="grid grid-cols-2 gap-2">
@@ -618,7 +620,7 @@ export const BatchSheet: React.FC<BatchSheetProps> = ({
                     <div className="min-w-0">
                       <p className="text-xs font-medium truncate">Copied edits</p>
                       <p className="text-[11px] text-[#8a8a93] truncate">
-                        {hasCopiedRecipe ? copiedProfileName : 'Nothing copied'}
+                        {copiedSummary}
                       </p>
                     </div>
                   </button>

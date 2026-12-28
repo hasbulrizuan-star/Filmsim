@@ -33,6 +33,7 @@ import {
 import { ActivityOverlay, ActivityProgress } from './components/ActivityOverlay';
 import { BatchSheet, BatchSheetTab } from './components/BatchSheet';
 import { CameraViewfinder } from './components/CameraViewfinder';
+import { CopySettingsModal } from './components/CopySettingsModal';
 import { CropOverlay } from './components/CropOverlay';
 import { ExportModal } from './components/ExportModal';
 import { Filmstrip } from './components/Filmstrip';
@@ -124,9 +125,15 @@ import {
   saveCameraSettings,
 } from './engine/settings';
 import {
+  applyRecipeWithCopySelection,
   applyRecipeWithSyncOptions,
   BatchSyncOptions,
+  CopiedEdits,
+  CopySelection,
+  copySelectionToBatchSync,
   DEFAULT_BATCH_SYNC,
+  DEFAULT_COPY_SELECTION,
+  summarizeCopySelection,
 } from './engine/batchSync';
 import {
   ACCEPTED_FILE_TYPES,
@@ -370,7 +377,19 @@ export function App() {
     () => [...userGradingPresets, ...BUILTIN_GRADING_PRESETS],
     [userGradingPresets],
   );
-  const [copiedRecipe, setCopiedRecipe] = useState<Omit<Recipe, 'crop'> | null>(null);
+  const [copiedEdits, setCopiedEdits] = useState<CopiedEdits | null>(null);
+  const [copyModalOpen, setCopyModalOpen] = useState(false);
+  const [copySelection, setCopySelection] = useState<CopySelection>(() => {
+    try {
+      const raw = localStorage.getItem('filmsim.copySelection.v1');
+      if (raw) {
+        return { ...DEFAULT_COPY_SELECTION, ...JSON.parse(raw) };
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return { ...DEFAULT_COPY_SELECTION };
+  });
   const [batchSheetOpen, setBatchSheetOpen] = useState(false);
   const [batchSheetTab, setBatchSheetTab] = useState<BatchSheetTab>('select');
   const [selectedBatchIds, setSelectedBatchIds] = useState<Set<string>>(() => new Set());
@@ -2409,30 +2428,63 @@ export function App() {
 
   const handleCopyRecipe = useCallback(() => {
     if (!activePhoto) return;
-    const cloned = cloneRecipe(activePhoto.recipe);
-    setCopiedRecipe({
-      profileId: cloned.profileId,
-      lutId: cloned.lutId,
-      lutStrength: cloned.lutStrength,
-      adjustments: cloned.adjustments,
-    });
-    pushToast('Copied edits.', 'info', 1600);
-  }, [activePhoto, pushToast]);
+    setCopyModalOpen(true);
+  }, [activePhoto]);
+
+  const handleConfirmCopyRecipe = useCallback(
+    (selection: CopySelection) => {
+      if (!activePhoto) {
+        setCopyModalOpen(false);
+        return;
+      }
+      const nextSel = { ...selection };
+      setCopySelection(nextSel);
+      try {
+        localStorage.setItem('filmsim.copySelection.v1', JSON.stringify(nextSel));
+      } catch {
+        // ignore storage errors
+      }
+      setCopiedEdits({
+        recipe: cloneRecipe(activePhoto.recipe),
+        selection: nextSel,
+        sourcePhotoId: activePhoto.id,
+      });
+      setBatchSyncOptions(copySelectionToBatchSync(nextSel));
+      setCopyModalOpen(false);
+      pushToast(`Copied: ${summarizeCopySelection(nextSel)}`, 'info', 2200);
+    },
+    [activePhoto, pushToast],
+  );
 
   const handlePasteRecipe = useCallback(() => {
-    if (!activePhoto || !copiedRecipe) return;
-    updateActiveRecipe(
-      (prev) => ({
-        ...prev,
-        profileId: copiedRecipe.profileId,
-        lutId: copiedRecipe.lutId,
-        lutStrength: copiedRecipe.lutStrength,
-        adjustments: cloneRecipe({ ...copiedRecipe, crop: prev.crop }).adjustments,
-      }),
-      true,
-    );
-    pushToast('Pasted edits.', 'success', 1600);
-  }, [activePhoto, copiedRecipe, updateActiveRecipe, pushToast]);
+    if (!activePhoto || !copiedEdits) return;
+    const { recipe: src, selection: sel, sourcePhotoId } = copiedEdits;
+    updateActiveRecipe((prev) => {
+      const next = applyRecipeWithCopySelection(prev, src, sel);
+      if (sel.masks) {
+        next.masks = (src.masks ?? []).map((m, idx) => {
+          const newId = `mask_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+          if (sourcePhotoId) {
+            copyCachedMaskRasterAcrossPhotos(sourcePhotoId, m.id, activePhoto.id, newId);
+          }
+          return {
+            ...m,
+            id: newId,
+            adjustments: { ...m.adjustments },
+            linear: m.linear ? { ...m.linear } : undefined,
+            radial: m.radial ? { ...m.radial } : undefined,
+            lumaRange: m.lumaRange ? { ...m.lumaRange } : undefined,
+            colorRange: m.colorRange ? { ...m.colorRange } : undefined,
+          };
+        });
+      }
+      return next;
+    }, true);
+    if (sel.masks) {
+      setMaskTexVersion((v) => v + 1);
+    }
+    pushToast(`Pasted: ${summarizeCopySelection(sel)}`, 'success', 2000);
+  }, [activePhoto, copiedEdits, updateActiveRecipe, pushToast]);
 
 
 
@@ -2533,18 +2585,38 @@ export function App() {
   const handleApplySourceToIds = useCallback(
     (targetIds: string[], sourceKind: 'active' | 'copied', opts: BatchSyncOptions) => {
       if (targetIds.length === 0) return;
-      const sourceObj = sourceKind === 'copied' ? copiedRecipe : activePhoto?.recipe ?? null;
+      const sourceObj = sourceKind === 'copied' ? copiedEdits?.recipe ?? null : activePhoto?.recipe ?? null;
       if (!sourceObj) return;
-      const sourcePhotoId = sourceKind === 'active' ? activePhoto?.id ?? null : null;
+      const sourcePhotoId =
+        sourceKind === 'copied' ? copiedEdits?.sourcePhotoId ?? null : activePhoto?.id ?? null;
       const targetSet = new Set(targetIds);
-      const sourceMasks = opts.masks ? sourceObj.masks ?? [] : [];
+      const effectiveCopySel: CopySelection | null =
+        sourceKind === 'copied' && copiedEdits
+          ? {
+              profile: opts.profile && copiedEdits.selection.profile,
+              exposure: opts.light && copiedEdits.selection.exposure,
+              tone: opts.light && copiedEdits.selection.tone,
+              toneCurve: opts.light && copiedEdits.selection.toneCurve,
+              wb: opts.color && copiedEdits.selection.wb,
+              color: opts.color && copiedEdits.selection.color,
+              effects: opts.effects && copiedEdits.selection.effects,
+              detail: opts.detail && copiedEdits.selection.detail,
+              optics: opts.optics && copiedEdits.selection.optics,
+              crop: opts.crop && copiedEdits.selection.crop,
+              masks: opts.masks && copiedEdits.selection.masks,
+            }
+          : null;
+      const applyMasks = effectiveCopySel ? effectiveCopySel.masks : opts.masks;
+      const sourceMasks = applyMasks ? sourceObj.masks ?? [] : [];
 
       setPhotos((prev) =>
         prev.map((item) => {
           if (!targetSet.has(item.id)) return item;
           if (sourceKind === 'active' && item.id === activePhoto?.id) return item;
-          const nextRecipe = applyRecipeWithSyncOptions(item.recipe, sourceObj, opts);
-          if (opts.masks) {
+          const nextRecipe = effectiveCopySel
+            ? applyRecipeWithCopySelection(item.recipe, sourceObj, effectiveCopySel)
+            : applyRecipeWithSyncOptions(item.recipe, sourceObj, opts);
+          if (applyMasks) {
             nextRecipe.masks = sourceMasks.map((m, idx) => {
               const newId = `mask_${Date.now().toString(36)}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
               if (sourcePhotoId) {
@@ -2572,12 +2644,12 @@ export function App() {
           };
         }),
       );
-      if (opts.masks) {
+      if (applyMasks) {
         setMaskTexVersion((v) => v + 1);
       }
       pushToast(`Applied edits to ${targetIds.length} ${targetIds.length === 1 ? 'photo' : 'photos'}.`, 'success', 2000);
     },
-    [activePhoto, copiedRecipe, pushToast],
+    [activePhoto, copiedEdits, pushToast],
   );
 
   const handleApplyProfileToIds = useCallback(
@@ -3726,7 +3798,7 @@ export function App() {
             selectedCount={selectedBatchIds.size}
             hasEmbeddedRaw={photos.some((p) => p.isRaw && p.rawSource === 'embedded')}
             exportOptions={exportOptions}
-            hasCopiedRecipe={Boolean(copiedRecipe)}
+            hasCopiedRecipe={Boolean(copiedEdits)}
             onChangeOptions={setExportOptions}
             onSaveSingle={handleSaveSingle}
             onShareSingle={handleShareSingle}
@@ -4739,8 +4811,8 @@ export function App() {
         }}
         syncOptions={batchSyncOptions}
         onChangeSyncOptions={setBatchSyncOptions}
-        hasCopiedRecipe={Boolean(copiedRecipe)}
-        copiedRecipe={copiedRecipe}
+        hasCopiedRecipe={Boolean(copiedEdits)}
+        copiedEdits={copiedEdits}
         onCopyActiveRecipe={handleCopyRecipe}
         onApplySourceToIds={handleApplySourceToIds}
         onApplyProfileToIds={handleApplyProfileToIds}
@@ -4755,6 +4827,14 @@ export function App() {
         onChangeExportOptions={setExportOptions}
         onExportIds={(ids) => handleExportBatch(ids)}
         busy={isSavingSingle || exportProgress.active}
+      />
+
+      <CopySettingsModal
+        open={copyModalOpen && Boolean(activePhoto)}
+        initialSelection={copySelection}
+        hasMasks={(activePhoto?.recipe.masks?.length ?? 0) > 0}
+        onClose={() => setCopyModalOpen(false)}
+        onConfirm={handleConfirmCopyRecipe}
       />
 
       <ActivityOverlay progress={activity} />
