@@ -6504,7 +6504,11 @@ jobs:
               import android.mtp.MtpConstants;
               import android.mtp.MtpDevice;
               import android.mtp.MtpObjectInfo;
+              import android.net.ConnectivityManager;
+              import android.net.Network;
+              import android.net.NetworkCapabilities;
               import android.net.Uri;
+              import android.net.DhcpInfo;
               import android.net.wifi.WifiManager;
               import android.os.Build;
               import android.os.IBinder;
@@ -6584,11 +6588,17 @@ jobs:
                   private static volatile String cameraName = "";
                   private static volatile String statusMessage = "Service stopped";
                   private static final AtomicInteger importedCount = new AtomicInteger(0);
+                  private static final AtomicInteger spoolSeq = new AtomicInteger(0);
                   private static volatile boolean liveViewActive = false;
 
+                  private static volatile Context appCtx = null;
                   private static volatile String wifiCameraEndpoint = null;
                   private static volatile String wifiAvEndpoint = null;
+                  private static volatile String wifiContentDirUrl = null;
+                  private static volatile String wifiModeLabel = "Wi-Fi";
+                  private static volatile String resolvedStorageUri = null;
                   private static volatile String wifiLiveViewUrl = null;
+                  private static volatile String lastWifiError = "";
                   private static volatile SonyImportService instance = null;
 
                   private static final ExecutorService actionExec = Executors.newCachedThreadPool();
@@ -6633,6 +6643,7 @@ jobs:
 
                   public static void saveConfigJson(Context ctx, String json) {
                       if (ctx == null) return;
+                      appCtx = ctx.getApplicationContext();
                       ctx.getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_CONFIG, json != null ? json : "{}").apply();
                   }
 
@@ -6692,6 +6703,7 @@ jobs:
                   }
 
                   public static String getStatusJson(Context ctx) {
+                      if (ctx != null) appCtx = ctx.getApplicationContext();
                       try {
                           JSONObject o = new JSONObject();
                           o.put("running", serviceRunning);
@@ -6796,7 +6808,7 @@ jobs:
                   private static String queueSpoolBytes(Context ctx, String filename, String mime, String source, byte[] data, String dedupKey) {
                       if (data == null || data.length == 0) return null;
                       File dir = getSpoolDir(ctx);
-                      String id = "sony_" + System.currentTimeMillis() + "_" + Math.abs(filename.hashCode() % 10000);
+                      String id = "sony_" + System.currentTimeMillis() + "_" + (spoolSeq.incrementAndGet() % 10000) + "_" + Math.abs(filename.hashCode() % 1000);
                       File tmp = new File(dir, id + ".tmp");
                       File bin = new File(dir, id + ".bin");
                       File meta = new File(dir, id + ".meta.json");
@@ -6859,6 +6871,7 @@ jobs:
                   }
 
                   public static String probeNow(Context ctx) {
+                      if (ctx != null) appCtx = ctx.getApplicationContext();
                       if (findSonyUsbDevice(ctx) != null) {
                           connected = true;
                           if (!"usb-ptp".equals(activeLink)) activeLink = "usb-mtp";
@@ -6866,11 +6879,11 @@ jobs:
                           emitStatus(ctx, "Sony camera detected on USB");
                           return getStatusJson(ctx);
                       }
-                      if (discoverWifiCamera()) {
+                      if (discoverWifiCamera(ctx)) {
                           connected = true;
                           activeLink = "wifi";
-                          cameraName = "Sony a6400 (Wi-Fi)";
-                          emitStatus(ctx, "Connected to Sony camera via Wi-Fi");
+                          cameraName = "Sony a6400 (" + wifiModeLabel + ")";
+                          emitStatus(ctx, "Connected to Sony a6400 via " + wifiModeLabel);
                           return getStatusJson(ctx);
                       }
                       String sd = getSdTreeUri(ctx);
@@ -6881,11 +6894,15 @@ jobs:
                           emitStatus(ctx, "Ready to import from SD folder");
                           return getStatusJson(ctx);
                       }
-                      emitStatus(ctx, "No Sony camera found yet");
+                      String msg = (lastWifiError != null && !lastWifiError.isEmpty())
+                          ? lastWifiError
+                          : "No Sony camera found yet";
+                      emitStatus(ctx, msg);
                       return getStatusJson(ctx);
                   }
 
                   public static String browseMedia(Context ctx, String source) {
+                      if (ctx != null) appCtx = ctx.getApplicationContext();
                       JSONObject out = new JSONObject();
                       JSONArray items = new JSONArray();
                       try {
@@ -6894,7 +6911,7 @@ jobs:
                           String src = source;
                           if ("auto".equals(src)) {
                               if (findSonyUsbDevice(ctx) != null) src = "usb";
-                              else if (discoverWifiCamera()) src = "wifi";
+                              else if (discoverWifiCamera(ctx)) src = "wifi";
                               else if (!getSdTreeUri(ctx).isEmpty()) src = "sd";
                               else src = "wifi";
                           }
@@ -6913,57 +6930,25 @@ jobs:
                   }
 
                   private static void browseWifi(Context ctx, JSONArray items, JSONObject out) throws Exception {
-                      if (wifiAvEndpoint == null && !discoverWifiCamera()) {
-                          out.put("error", "Connect phone Wi-Fi to your Sony a6400 first (DIRECT-…).");
+                      if (wifiAvEndpoint == null && wifiContentDirUrl == null && !discoverWifiCamera(ctx)) {
+                          out.put("error", (lastWifiError != null && !lastWifiError.isEmpty())
+                              ? lastWifiError
+                              : "Connect phone Wi-Fi to your Sony a6400 first (DIRECT-…).");
                           return;
                       }
-                      if (wifiAvEndpoint == null) {
-                          out.put("error", "Camera Wi-Fi found, but card browsing is not active in this mode. Switch camera to Send to Smartphone.");
+                      if (wifiAvEndpoint == null && wifiContentDirUrl == null) {
+                          out.put("error", "Connected in remote shutter mode only (no card browser). Use Auto-Pull or switch a6400 to Send to Smartphone.");
                           return;
                       }
-                      JSONObject res = sonyJsonRpc(wifiAvEndpoint, "getContentList",
-                          new JSONArray().put(new JSONObject()
-                              .put("uri", "storage:memoryCard1")
-                              .put("stIdx", 0)
-                              .put("cnt", 50)
-                              .put("view", "flat")
-                              .put("sort", "descending")));
-                      if (res == null || !res.has("result")) {
-                          out.put("error", "No photos returned by camera Wi-Fi.");
-                          return;
-                      }
-                      JSONArray list = res.getJSONArray("result").optJSONArray(0);
-                      if (list == null) return;
-                      Set<String> seen = loadSeenIds(ctx);
-                      for (int i = 0; i < list.length(); i++) {
-                          JSONObject c = list.optJSONObject(i);
-                          if (c == null) continue;
-                          JSONObject content = c.optJSONObject("content");
-                          if (content == null) continue;
-                          JSONArray orig = content.optJSONArray("original");
-                          String url = (orig != null && orig.length() > 0 && orig.optJSONObject(0) != null)
-                              ? orig.optJSONObject(0).optString("url", "")
-                              : "";
-                          if (url.isEmpty()) continue;
-                          String fileNo = c.optString("fileNo", "DSC" + (i + 1));
-                          String name = fileNo.toUpperCase(Locale.US).endsWith(".JPG") ? fileNo : (fileNo + ".JPG");
-                          String id = "wifi:" + c.optString("uri", url);
-                          JSONObject it = new JSONObject();
-                          it.put("id", id);
-                          it.put("name", name);
-                          it.put("source", "wifi");
-                          it.put("isRaw", false);
-                          it.put("sizeBytes", 0);
-                          it.put("url", url);
-                          it.put("imported", seen.contains(id));
-                          String thumbUrl = content.optString("thumbnailUrl", "");
-                          if (!thumbUrl.isEmpty()) {
-                              byte[] tb = httpGetBytes(thumbUrl, 2500);
-                              if (tb != null && tb.length > 0 && tb.length < 180_000) {
-                                  it.put("thumbDataUrl", "data:image/jpeg;base64," + Base64.encodeToString(tb, Base64.NO_WRAP));
-                              }
-                          }
+                      List<JSONObject> found = fetchWifiMediaList(ctx, 50, true);
+                      for (JSONObject it : found) {
                           items.put(it);
+                      }
+                      if (found.isEmpty()) {
+                          String err = (lastWifiError != null && !lastWifiError.isEmpty())
+                              ? lastWifiError
+                              : "Connected via " + wifiModeLabel + ", but no photos were returned by the camera.";
+                          out.put("error", err);
                       }
                   }
 
@@ -7114,6 +7099,7 @@ jobs:
                   }
 
                   public static void requestLiveView(final Context ctx, final boolean enable) {
+                      if (ctx != null) appCtx = ctx.getApplicationContext();
                       liveViewActive = enable;
                       SonyImportService svc = instance;
                       if (enable) {
@@ -7122,7 +7108,7 @@ jobs:
                               actionExec.execute(new Runnable() {
                                   @Override
                                   public void run() {
-                                      if (!discoverWifiCamera()) return;
+                                      if (!discoverWifiCamera(ctx)) return;
                                       if (instance != null) instance.startLiveViewLoop();
                                   }
                               });
@@ -7141,6 +7127,7 @@ jobs:
                   }
 
                   public static void triggerShutterAsync(final Context ctx) {
+                      if (ctx != null) appCtx = ctx.getApplicationContext();
                       actionExec.execute(new Runnable() {
                           @Override
                           public void run() {
@@ -7149,15 +7136,20 @@ jobs:
                                   svc.triggerPtpShutter();
                                   return;
                               }
-                              if (wifiCameraEndpoint == null && !discoverWifiCamera()) {
+                              if (wifiCameraEndpoint == null && !discoverWifiCamera(ctx)) {
                                   emitStatus(ctx, "No camera connected for remote shutter");
+                                  return;
+                              }
+                              if (wifiCameraEndpoint == null) {
+                                  emitStatus(ctx, "Switch a6400 to Ctrl w/ Smartphone for remote shutter");
                                   return;
                               }
                               try {
                                   sonyJsonRpc(wifiCameraEndpoint, "startRecMode", new JSONArray());
                                   JSONObject res = sonyJsonRpc(wifiCameraEndpoint, "actTakePicture", new JSONArray());
                                   if (res != null && res.has("result")) {
-                                      JSONArray urls = res.getJSONArray("result").optJSONArray(0);
+                                      JSONArray resArr = res.optJSONArray("result");
+                                      JSONArray urls = resArr != null ? resArr.optJSONArray(0) : null;
                                       if (urls != null) {
                                           for (int i = 0; i < urls.length(); i++) {
                                               String u = urls.optString(i, "");
@@ -7178,66 +7170,268 @@ jobs:
                       });
                   }
 
-                  // ---------------- Sony ScalarWebAPI Wi-Fi helpers ----------------
+                  // ---------------- Sony Wi-Fi Network Binding + ScalarWebAPI + UPnP ContentDirectory ----------------
+                  private static Network findWifiNetwork(Context ctx) {
+                      Context c = ctx != null ? ctx : appCtx;
+                      if (c == null || Build.VERSION.SDK_INT < 21) return null;
+                      try {
+                          ConnectivityManager cm = (ConnectivityManager) c.getSystemService(Context.CONNECTIVITY_SERVICE);
+                          if (cm == null) return null;
+                          Network fallback = null;
+                          for (Network n : cm.getAllNetworks()) {
+                              NetworkCapabilities caps = cm.getNetworkCapabilities(n);
+                              if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) {
+                                  if (Build.VERSION.SDK_INT >= 23 && !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+                                      return n;
+                                  }
+                                  fallback = n;
+                              }
+                          }
+                          return fallback;
+                      } catch (Exception ignored) {
+                          return null;
+                      }
+                  }
+
+                  private static String getWifiGatewayIp(Context ctx) {
+                      Context c = ctx != null ? ctx : appCtx;
+                      if (c == null) return null;
+                      try {
+                          WifiManager wm = (WifiManager) c.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                          if (wm == null) return null;
+                          DhcpInfo d = wm.getDhcpInfo();
+                          if (d == null || d.gateway == 0) return null;
+                          int ip = d.gateway;
+                          return (ip & 0xFF) + "." + ((ip >> 8) & 0xFF) + "." + ((ip >> 16) & 0xFF) + "." + ((ip >> 24) & 0xFF);
+                      } catch (Exception ignored) {
+                          return null;
+                      }
+                  }
+
+                  private static HttpURLConnection openWifiHttp(String urlStr) throws Exception {
+                      URL url = new URL(urlStr);
+                      Network wifiNet = findWifiNetwork(appCtx);
+                      HttpURLConnection conn;
+                      if (wifiNet != null && Build.VERSION.SDK_INT >= 21) {
+                          try {
+                              conn = (HttpURLConnection) wifiNet.openConnection(url);
+                          } catch (Exception e) {
+                              conn = (HttpURLConnection) url.openConnection();
+                          }
+                      } else {
+                          conn = (HttpURLConnection) url.openConnection();
+                      }
+                      conn.setInstanceFollowRedirects(true);
+                      return conn;
+                  }
+
                   private static boolean discoverWifiCamera() {
+                      return discoverWifiCamera(appCtx);
+                  }
+
+                  private static boolean discoverWifiCamera(Context ctx) {
+                      if (ctx != null) appCtx = ctx.getApplicationContext();
+                      // Re-validate cached endpoints first
                       if (wifiCameraEndpoint != null) {
                           if (sonyJsonRpc(wifiCameraEndpoint, "getVersions", new JSONArray()) != null) return true;
                           wifiCameraEndpoint = null;
+                      }
+                      if (wifiAvEndpoint != null) {
+                          if (sonyJsonRpc(wifiAvEndpoint, "getVersions", new JSONArray()) != null) return true;
                           wifiAvEndpoint = null;
+                          resolvedStorageUri = null;
                       }
-                      String[] directCands = new String[]{
-                          "http://192.168.122.1:8080/sony/camera",
-                          "http://192.168.122.1:10000/sony/camera"
-                      };
-                      for (String ep : directCands) {
-                          if (sonyJsonRpc(ep, "getVersions", new JSONArray()) != null) {
-                              wifiCameraEndpoint = ep;
-                              wifiAvEndpoint = ep.replace("/camera", "/avContent");
-                              return true;
-                          }
+                      if (wifiContentDirUrl != null) {
+                          if (soapBrowseContentDir(wifiContentDirUrl, "0", 1, "BrowseMetadata") != null) return true;
+                          wifiContentDirUrl = null;
                       }
-                      String ddUrl = ssdpDiscoverDdXml();
-                      if (ddUrl != null) {
-                          byte[] xmlBytes = httpGetBytes(ddUrl, 2500);
-                          if (xmlBytes != null) {
-                              String xml = new String(xmlBytes, StandardCharsets.UTF_8);
-                              String base = parseXmlTag(xml, "av:X_ScalarWebAPI_ActionList_URL");
-                              if (base != null && !base.isEmpty()) {
-                                  if (!base.endsWith("/")) base += "/";
-                                  wifiCameraEndpoint = base + "camera";
-                                  wifiAvEndpoint = base + "avContent";
+
+                      String gw = getWifiGatewayIp(appCtx);
+                      List<String> hosts = new ArrayList<>();
+                      hosts.add("192.168.122.1");
+                      if (gw != null && !gw.isEmpty() && !hosts.contains(gw)) hosts.add(gw);
+
+                      // 1. Direct ScalarWebAPI JSON-RPC probe (fast, bypasses blocked multicast)
+                      String[] camPorts = new String[]{"8080", "10000"};
+                      for (String host : hosts) {
+                          for (String port : camPorts) {
+                              String camEp = "http://" + host + ":" + port + "/sony/camera";
+                              if (sonyJsonRpc(camEp, "getVersions", new JSONArray()) != null) {
+                                  wifiCameraEndpoint = camEp;
+                                  String avCand = "http://" + host + ":" + port + "/sony/avContent";
+                                  if (sonyJsonRpc(avCand, "getVersions", new JSONArray()) != null) {
+                                      wifiAvEndpoint = avCand;
+                                  }
+                                  wifiModeLabel = "Ctrl w/ Smartphone";
+                                  lastWifiError = "";
+                                  return true;
+                              }
+                              String avEp = "http://" + host + ":" + port + "/sony/avContent";
+                              if (sonyJsonRpc(avEp, "getVersions", new JSONArray()) != null) {
+                                  wifiAvEndpoint = avEp;
+                                  wifiModeLabel = "Send to Smartphone";
+                                  lastWifiError = "";
                                   return true;
                               }
                           }
                       }
+
+                      // 2. Direct dd.xml / UPnP device descriptor probe (works even if SSDP UDP is blocked)
+                      List<String> ddUrls = new ArrayList<>();
+                      String[] ddPaths = new String[]{
+                          ":64321/dd.xml",
+                          ":60152/dd.xml",
+                          ":61000/dd.xml",
+                          ":64321/DmsDesc.xml",
+                          ":60152/description.xml",
+                          ":10000/dd.xml",
+                          ":8080/dd.xml",
+                          ":64321/scalarwebapi_dd.xml"
+                      };
+                      for (String host : hosts) {
+                          for (String p : ddPaths) ddUrls.add("http://" + host + p);
+                      }
+
+                      // 3. SSDP multicast discovery over the Wi-Fi Network with MulticastLock
+                      for (String discovered : ssdpDiscoverAllDdXmls(appCtx)) {
+                          if (!ddUrls.contains(discovered)) ddUrls.add(0, discovered);
+                      }
+
+                      String foundCam = null;
+                      String foundAv = null;
+                      String foundCd = null;
+                      for (String ddUrl : ddUrls) {
+                          byte[] xmlBytes = httpGetBytes(ddUrl, 1600);
+                          if (xmlBytes == null || xmlBytes.length < 40) continue;
+                          String xml = new String(xmlBytes, StandardCharsets.UTF_8);
+                          // Parse ScalarWebAPI endpoints
+                          String actionBase = parseXmlTag(xml, "av:X_ScalarWebAPI_ActionList_URL");
+                          if (actionBase == null || actionBase.isEmpty()) {
+                              actionBase = parseXmlTag(xml, "X_ScalarWebAPI_ActionList_URL");
+                          }
+                          if (actionBase != null && !actionBase.isEmpty()) {
+                              if (!actionBase.endsWith("/")) actionBase += "/";
+                              if (xml.contains(">camera<") || xml.contains("camera")) {
+                                  String cand = actionBase + "camera";
+                                  if (foundCam == null && sonyJsonRpc(cand, "getVersions", new JSONArray()) != null) {
+                                      foundCam = cand;
+                                  }
+                              }
+                              if (xml.contains(">avContent<") || xml.contains("avContent")) {
+                                  String cand = actionBase + "avContent";
+                                  if (foundAv == null && sonyJsonRpc(cand, "getVersions", new JSONArray()) != null) {
+                                      foundAv = cand;
+                                  }
+                              }
+                          }
+                          // Parse UPnP ContentDirectory:1 controlURL (Sony a6400 Send to Smartphone!)
+                          String cdCtrl = parseUpnpControlUrl(xml, ddUrl, "ContentDirectory");
+                          if (cdCtrl != null && !cdCtrl.isEmpty() && foundCd == null) {
+                              foundCd = cdCtrl;
+                          }
+                          if (foundAv != null || foundCd != null) break;
+                      }
+
+                      if (foundCam != null || foundAv != null || foundCd != null) {
+                          wifiCameraEndpoint = foundCam;
+                          wifiAvEndpoint = foundAv;
+                          wifiContentDirUrl = foundCd;
+                          if (foundCam != null) wifiModeLabel = "Ctrl w/ Smartphone";
+                          else wifiModeLabel = "Send to Smartphone";
+                          lastWifiError = "";
+                          return true;
+                      }
+
+                      Network wifiNet = findWifiNetwork(appCtx);
+                      if (wifiNet != null) {
+                          lastWifiError = "Wi-Fi hotspot connected (" + (gw != null ? gw : "no gateway") + "), but no Sony photo service responded. Open 'Send to Smartphone' or 'Ctrl w/ Smartphone' on the a6400.";
+                      } else {
+                          lastWifiError = "Connect phone Wi-Fi to your Sony a6400 hotspot (DIRECT-…) first.";
+                      }
                       return false;
                   }
 
-                  private static String ssdpDiscoverDdXml() {
+                  private static List<String> ssdpDiscoverAllDdXmls(Context ctx) {
+                      List<String> out = new ArrayList<>();
                       DatagramSocket sock = null;
+                      WifiManager.MulticastLock mLock = null;
                       try {
+                          if (ctx != null) {
+                              WifiManager wm = (WifiManager) ctx.getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                              if (wm != null) {
+                                  mLock = wm.createMulticastLock("FilmSimPocket:SSDP");
+                                  mLock.setReferenceCounted(false);
+                                  mLock.acquire();
+                              }
+                          }
                           sock = new DatagramSocket();
-                          sock.setSoTimeout(1200);
-                          String msg = "M-SEARCH * HTTP/1.1\\r\\n"
-                              + "HOST: 239.255.255.250:1900\\r\\n"
-                              + "MAN: \\\"ssdp:discover\\\"\\r\\n"
-                              + "MX: 1\\r\\n"
-                              + "ST: urn:schemas-sony-com:service:ScalarWebAPI:1\\r\\n\\r\\n";
-                          byte[] send = msg.getBytes(StandardCharsets.UTF_8);
+                          Network wifiNet = findWifiNetwork(ctx);
+                          if (wifiNet != null && Build.VERSION.SDK_INT >= 23) {
+                              try { wifiNet.bindSocket(sock); } catch (Exception ignored) {}
+                          }
+                          sock.setSoTimeout(700);
                           InetAddress group = InetAddress.getByName("239.255.255.250");
-                          sock.send(new DatagramPacket(send, send.length, group, 1900));
-                          byte[] buf = new byte[2048];
-                          DatagramPacket pkt = new DatagramPacket(buf, buf.length);
-                          sock.receive(pkt);
-                          String resp = new String(pkt.getData(), 0, pkt.getLength(), StandardCharsets.UTF_8);
-                          for (String line : resp.split("\\r?\\n")) {
-                              if (line.toLowerCase(Locale.US).startsWith("location:")) {
-                                  return line.substring(9).trim();
+                          String[] targets = new String[]{
+                              "urn:schemas-sony-com:service:ScalarWebAPI:1",
+                              "urn:schemas-upnp-org:service:ContentDirectory:1",
+                              "ssdp:all"
+                          };
+                          for (String st : targets) {
+                              String msg = "M-SEARCH * HTTP/1.1\\r\\n"
+                                  + "HOST: 239.255.255.250:1900\\r\\n"
+                                  + "MAN: \\\"ssdp:discover\\\"\\r\\n"
+                                  + "MX: 1\\r\\n"
+                                  + "ST: " + st + "\\r\\n\\r\\n";
+                              byte[] send = msg.getBytes(StandardCharsets.UTF_8);
+                              sock.send(new DatagramPacket(send, send.length, group, 1900));
+                          }
+                          long deadline = System.currentTimeMillis() + 1800L;
+                          byte[] buf = new byte[4096];
+                          while (System.currentTimeMillis() < deadline && out.size() < 12) {
+                              DatagramPacket pkt = new DatagramPacket(buf, buf.length);
+                              try {
+                                  sock.receive(pkt);
+                              } catch (Exception timeout) {
+                                  break;
+                              }
+                              String resp = new String(pkt.getData(), 0, pkt.getLength(), StandardCharsets.UTF_8);
+                              for (String line : resp.split("\\r?\\n")) {
+                                  if (line.toLowerCase(Locale.US).startsWith("location:")) {
+                                      String loc = line.substring(9).trim();
+                                      if (!loc.isEmpty() && !out.contains(loc)) out.add(loc);
+                                  }
                               }
                           }
                       } catch (Exception ignored) {
                       } finally {
                           if (sock != null) try { sock.close(); } catch (Exception ignored) {}
+                          if (mLock != null && mLock.isHeld()) try { mLock.release(); } catch (Exception ignored) {}
+                      }
+                      return out;
+                  }
+
+                  private static String parseUpnpControlUrl(String xml, String ddUrl, String serviceKeyword) {
+                      int idx = 0;
+                      while (true) {
+                          int sStart = xml.indexOf("<service>", idx);
+                          if (sStart < 0) sStart = xml.indexOf("<service ", idx);
+                          if (sStart < 0) break;
+                          int sEnd = xml.indexOf("</service>", sStart);
+                          if (sEnd < 0) break;
+                          String block = xml.substring(sStart, sEnd);
+                          if (block.contains(serviceKeyword)) {
+                              String ctrl = parseXmlTag(block, "controlURL");
+                              if (ctrl != null && !ctrl.isEmpty()) {
+                                  if (ctrl.startsWith("http://") || ctrl.startsWith("https://")) return ctrl;
+                                  try {
+                                      URL base = new URL(ddUrl);
+                                      return new URL(base, ctrl).toString();
+                                  } catch (Exception ignored) {
+                                      return ctrl;
+                                  }
+                              }
+                          }
+                          idx = sEnd + 10;
                       }
                       return null;
                   }
@@ -7252,6 +7446,294 @@ jobs:
                       return xml.substring(a + open.length(), b).trim();
                   }
 
+                  private static String unescapeXml(String s) {
+                      if (s == null) return "";
+                      return s.replace("&lt;", "<")
+                          .replace("&gt;", ">")
+                          .replace("&quot;", "\\\"")
+                          .replace("&apos;", "'")
+                          .replace("&amp;", "&");
+                  }
+
+                  private static String soapBrowseContentDir(String controlUrl, String objectId, int requestedCount, String browseFlag) {
+                      HttpURLConnection conn = null;
+                      try {
+                          String soap = "<?xml version=\\\"1.0\\\" encoding=\\\"utf-8\\\"?>"
+                              + "<s:Envelope xmlns:s=\\\"http://schemas.xmlsoap.org/soap/envelope/\\\" s:encodingStyle=\\\"http://schemas.xmlsoap.org/soap/encoding/\\\">"
+                              + "<s:Body>"
+                              + "<u:Browse xmlns:u=\\\"urn:schemas-upnp-org:service:ContentDirectory:1\\\">"
+                              + "<ObjectID>" + objectId + "</ObjectID>"
+                              + "<BrowseFlag>" + browseFlag + "</BrowseFlag>"
+                              + "<Filter>*</Filter>"
+                              + "<StartingIndex>0</StartingIndex>"
+                              + "<RequestedCount>" + requestedCount + "</RequestedCount>"
+                              + "<SortCriteria></SortCriteria>"
+                              + "</u:Browse>"
+                              + "</s:Body></s:Envelope>";
+                          byte[] body = soap.getBytes(StandardCharsets.UTF_8);
+                          conn = openWifiHttp(controlUrl);
+                          conn.setRequestMethod("POST");
+                          conn.setDoOutput(true);
+                          conn.setConnectTimeout(2500);
+                          conn.setReadTimeout(6000);
+                          conn.setRequestProperty("Content-Type", "text/xml; charset=\\\"utf-8\\\"");
+                          conn.setRequestProperty("SOAPACTION", "\\\"urn:schemas-upnp-org:service:ContentDirectory:1#Browse\\\"");
+                          OutputStream os = conn.getOutputStream();
+                          os.write(body);
+                          os.close();
+                          if (conn.getResponseCode() != 200) return null;
+                          byte[] resp = readAllBytes(conn.getInputStream());
+                          return new String(resp, StandardCharsets.UTF_8);
+                      } catch (Exception e) {
+                          return null;
+                      } finally {
+                          if (conn != null) conn.disconnect();
+                      }
+                  }
+
+                  private static List<JSONObject> fetchWifiMediaList(Context ctx, int maxItems, boolean includeThumbs) {
+                      List<JSONObject> results = new ArrayList<>();
+                      Set<String> seen = loadSeenIds(ctx);
+                      // A) Sony ScalarWebAPI avContent
+                      if (wifiAvEndpoint != null) {
+                          try {
+                              fetchAvContentPhotos(wifiAvEndpoint, maxItems, includeThumbs, seen, results);
+                          } catch (Exception e) {
+                              lastWifiError = "avContent error: " + e.getMessage();
+                          }
+                      }
+                      // B) UPnP ContentDirectory SOAP (Sony a6400 Send to Smartphone)
+                      if (results.isEmpty() && wifiContentDirUrl != null) {
+                          try {
+                              fetchUpnpContentDirPhotos(wifiContentDirUrl, maxItems, includeThumbs, seen, results);
+                          } catch (Exception e) {
+                              lastWifiError = "ContentDirectory error: " + e.getMessage();
+                          }
+                      }
+                      if (!results.isEmpty()) lastWifiError = "";
+                      return results;
+                  }
+
+                  private static void fetchAvContentPhotos(String avEp, int maxItems, boolean includeThumbs, Set<String> seen, List<JSONObject> out) throws Exception {
+                      List<String> storageUris = new ArrayList<>();
+                      if (resolvedStorageUri != null && !resolvedStorageUri.isEmpty()) {
+                          storageUris.add(resolvedStorageUri);
+                      } else {
+                          JSONObject srcRes = sonyJsonRpc(avEp, "getSourceList",
+                              new JSONArray().put(new JSONObject().put("scheme", "storage")));
+                          if (srcRes != null && srcRes.has("result")) {
+                              JSONArray srcArr = srcRes.optJSONArray("result");
+                              JSONArray list = srcArr != null ? srcArr.optJSONArray(0) : null;
+                              if (list != null) {
+                                  for (int i = 0; i < list.length(); i++) {
+                                      JSONObject s = list.optJSONObject(i);
+                                      if (s != null) {
+                                          String u = s.optString("source", "");
+                                          if (!u.isEmpty() && !storageUris.contains(u)) storageUris.add(u);
+                                      }
+                                  }
+                              }
+                          }
+                      }
+                      if (!storageUris.contains("storage:memoryCard1")) storageUris.add("storage:memoryCard1");
+                      if (!storageUris.contains("storage:memoryCard2")) storageUris.add("storage:memoryCard2");
+
+                      for (String rootUri : storageUris) {
+                          List<String> queue = new ArrayList<>();
+                          queue.add(rootUri);
+                          Set<String> visited = new HashSet<>();
+                          int expanded = 0;
+                          while (!queue.isEmpty() && out.size() < maxItems && expanded < 8) {
+                              String uri = queue.remove(0);
+                              if (!visited.add(uri)) continue;
+                              expanded++;
+                              JSONObject res = sonyJsonRpc(avEp, "getContentList",
+                                  new JSONArray().put(new JSONObject()
+                                      .put("uri", uri)
+                                      .put("stIdx", 0)
+                                      .put("cnt", maxItems)
+                                      .put("view", "flat")
+                                      .put("sort", "descending")));
+                              JSONArray list = null;
+                              if (res != null && res.has("result")) {
+                                  JSONArray rArr = res.optJSONArray("result");
+                                  list = rArr != null ? rArr.optJSONArray(0) : null;
+                              }
+                              if (list == null) {
+                                  // Retry minimal params (some Sony firmware rejects view/sort)
+                                  res = sonyJsonRpc(avEp, "getContentList",
+                                      new JSONArray().put(new JSONObject()
+                                          .put("uri", uri)
+                                          .put("stIdx", 0)
+                                          .put("cnt", maxItems)));
+                                  if (res != null && res.has("result")) {
+                                      JSONArray rArr = res.optJSONArray("result");
+                                      list = rArr != null ? rArr.optJSONArray(0) : null;
+                                  }
+                              }
+                              if (list == null) continue;
+                              for (int i = 0; i < list.length() && out.size() < maxItems; i++) {
+                                  JSONObject c = list.optJSONObject(i);
+                                  if (c == null) continue;
+                                  String cUri = c.optString("uri", "");
+                                  JSONObject content = c.optJSONObject("content");
+                                  if (content == null) {
+                                      // Folder/date container — recurse newest
+                                      if (!cUri.isEmpty() && !visited.contains(cUri)) queue.add(0, cUri);
+                                      continue;
+                                  }
+                                  JSONArray orig = content.optJSONArray("original");
+                                  String url = (orig != null && orig.length() > 0 && orig.optJSONObject(0) != null)
+                                      ? orig.optJSONObject(0).optString("url", "")
+                                      : "";
+                                  if (url.isEmpty()) continue;
+                                  resolvedStorageUri = rootUri;
+                                  String fileNo = c.optString("fileNo", "DSC" + (out.size() + 1));
+                                  String name = fileNo.toUpperCase(Locale.US).endsWith(".JPG") ? fileNo : (fileNo + ".JPG");
+                                  String id = "wifi:" + (!cUri.isEmpty() ? cUri : url);
+                                  JSONObject it = new JSONObject();
+                                  it.put("id", id);
+                                  it.put("name", name);
+                                  it.put("source", "wifi");
+                                  it.put("isRaw", false);
+                                  it.put("sizeBytes", 0);
+                                  it.put("url", url);
+                                  it.put("imported", seen.contains(id));
+                                  if (includeThumbs) {
+                                      String thumbUrl = content.optString("thumbnailUrl", "");
+                                      if (!thumbUrl.isEmpty()) {
+                                          byte[] tb = httpGetBytes(thumbUrl, 2500);
+                                          if (tb != null && tb.length > 0 && tb.length < 180_000) {
+                                              it.put("thumbDataUrl", "data:image/jpeg;base64," + Base64.encodeToString(tb, Base64.NO_WRAP));
+                                          }
+                                      }
+                                  }
+                                  out.add(it);
+                              }
+                          }
+                          if (!out.isEmpty()) return;
+                      }
+                  }
+
+                  private static void fetchUpnpContentDirPhotos(String cdUrl, int maxItems, boolean includeThumbs, Set<String> seen, List<JSONObject> out) throws Exception {
+                      List<String> containers = new ArrayList<>();
+                      containers.add("0");
+                      Set<String> visited = new HashSet<>();
+                      int browsed = 0;
+                      while (!containers.isEmpty() && out.size() < maxItems && browsed < 10) {
+                          String objId = containers.remove(0);
+                          if (!visited.add(objId)) continue;
+                          browsed++;
+                          String soapResp = soapBrowseContentDir(cdUrl, objId, 100, "BrowseDirectChildren");
+                          if (soapResp == null) continue;
+                          String didlRaw = parseXmlTag(soapResp, "Result");
+                          if (didlRaw == null || didlRaw.isEmpty()) continue;
+                          String didl = unescapeXml(didlRaw);
+
+                          // Queue child containers (prepend newest last-seen so newest date folder is browsed first)
+                          int cPos = 0;
+                          while (true) {
+                              int cs = didl.indexOf("<container ", cPos);
+                              if (cs < 0) break;
+                              int ce = didl.indexOf(">", cs);
+                              if (ce < 0) break;
+                              String head = didl.substring(cs, ce);
+                              String cid = parseAttr(head, "id");
+                              if (cid != null && !cid.isEmpty() && !visited.contains(cid)) {
+                                  containers.add(0, cid);
+                              }
+                              cPos = ce + 1;
+                          }
+
+                          // Parse <item> photo entries
+                          int iPos = 0;
+                          while (out.size() < maxItems) {
+                              int is = didl.indexOf("<item ", iPos);
+                              if (is < 0) break;
+                              int ie = didl.indexOf("</item>", is);
+                              if (ie < 0) break;
+                              String block = didl.substring(is, ie);
+                              iPos = ie + 7;
+
+                              String title = parseXmlTag(block, "dc:title");
+                              String bestUrl = null;
+                              String thumbUrl = null;
+                              int bestRank = -1;
+                              long bestSize = 0L;
+                              int rPos = 0;
+                              while (true) {
+                                  int rs = block.indexOf("<res", rPos);
+                                  if (rs < 0) break;
+                                  int reOpen = block.indexOf(">", rs);
+                                  int reClose = block.indexOf("</res>", reOpen);
+                                  if (reOpen < 0 || reClose < 0) break;
+                                  String rHead = block.substring(rs, reOpen);
+                                  String rUrl = unescapeXml(block.substring(reOpen + 1, reClose).trim());
+                                  rPos = reClose + 6;
+                                  if (rUrl.isEmpty() || !rUrl.startsWith("http")) continue;
+                                  String pInfo = rHead.toUpperCase(Locale.US);
+                                  int rank = 2;
+                                  if (pInfo.contains("JPEG_TN") || pInfo.contains("SM_TN") || pInfo.contains("THUMB")) {
+                                      if (thumbUrl == null) thumbUrl = rUrl;
+                                      rank = 0;
+                                  } else if (pInfo.contains("JPEG_SM") || pInfo.contains("JPEG_MED") || pInfo.contains("LRG_TN")) {
+                                      if (thumbUrl == null) thumbUrl = rUrl;
+                                      rank = 1;
+                                  } else if (pInfo.contains("ARW") || rUrl.toUpperCase(Locale.US).endsWith(".ARW")) {
+                                      rank = 4;
+                                  } else if (pInfo.contains("JPEG_LRG") || pInfo.contains("JPEG_ORG") || pInfo.contains("IMAGE/JPEG")) {
+                                      rank = 3;
+                                  }
+                                  if (rank > bestRank) {
+                                      bestRank = rank;
+                                      bestUrl = rUrl;
+                                      String szStr = parseAttr(rHead, "size");
+                                      if (szStr != null) {
+                                          try { bestSize = Long.parseLong(szStr); } catch (Exception ignored) {}
+                                      }
+                                  }
+                              }
+                              if (bestUrl == null || bestRank <= 0) continue;
+                              boolean isRaw = bestRank == 4 || bestUrl.toUpperCase(Locale.US).endsWith(".ARW");
+                              String name = (title != null && !title.isEmpty()) ? title : ("A6400_" + (out.size() + 1) + (isRaw ? ".ARW" : ".JPG"));
+                              String low = name.toLowerCase(Locale.US);
+                              if (!low.endsWith(".jpg") && !low.endsWith(".jpeg") && !low.endsWith(".arw")) {
+                                  name = name + (isRaw ? ".ARW" : ".JPG");
+                              }
+                              String id = "wifi:" + bestUrl;
+                              JSONObject it = new JSONObject();
+                              it.put("id", id);
+                              it.put("name", name);
+                              it.put("source", "wifi");
+                              it.put("isRaw", isRaw);
+                              it.put("sizeBytes", bestSize);
+                              it.put("url", bestUrl);
+                              it.put("imported", seen.contains(id));
+                              if (includeThumbs && thumbUrl != null) {
+                                  byte[] tb = httpGetBytes(thumbUrl, 2500);
+                                  if (tb != null && tb.length > 0 && tb.length < 180_000) {
+                                      it.put("thumbDataUrl", "data:image/jpeg;base64," + Base64.encodeToString(tb, Base64.NO_WRAP));
+                                  }
+                              }
+                              out.add(it);
+                          }
+                      }
+                  }
+
+                  private static String parseAttr(String tagHeader, String attr) {
+                      String needle = attr + "=\\\"";
+                      int a = tagHeader.indexOf(needle);
+                      if (a < 0) {
+                          needle = attr + "='";
+                          a = tagHeader.indexOf(needle);
+                          if (a < 0) return null;
+                          int b = tagHeader.indexOf("'", a + needle.length());
+                          return b > a ? tagHeader.substring(a + needle.length(), b) : null;
+                      }
+                      int b = tagHeader.indexOf("\\\"", a + needle.length());
+                      return b > a ? tagHeader.substring(a + needle.length(), b) : null;
+                  }
+
                   private static JSONObject sonyJsonRpc(String endpoint, String method, JSONArray params) {
                       HttpURLConnection conn = null;
                       try {
@@ -7261,11 +7743,11 @@ jobs:
                           req.put("id", 1);
                           req.put("version", "1.0");
                           byte[] body = req.toString().getBytes(StandardCharsets.UTF_8);
-                          conn = (HttpURLConnection) new URL(endpoint).openConnection();
+                          conn = openWifiHttp(endpoint);
                           conn.setRequestMethod("POST");
                           conn.setDoOutput(true);
                           conn.setConnectTimeout(2000);
-                          conn.setReadTimeout(method.equals("getEvent") ? 12000 : 4000);
+                          conn.setReadTimeout(method.equals("getEvent") ? 5000 : 4000);
                           conn.setRequestProperty("Content-Type", "application/json");
                           OutputStream os = conn.getOutputStream();
                           os.write(body);
@@ -7283,7 +7765,7 @@ jobs:
                   private static byte[] httpGetBytes(String urlStr, int timeoutMs) {
                       HttpURLConnection conn = null;
                       try {
-                          conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                          conn = openWifiHttp(urlStr);
                           conn.setConnectTimeout(Math.min(3500, timeoutMs));
                           conn.setReadTimeout(timeoutMs);
                           if (conn.getResponseCode() != 200) return null;
@@ -7315,6 +7797,7 @@ jobs:
                   public void onCreate() {
                       super.onCreate();
                       instance = this;
+                      appCtx = getApplicationContext();
                       nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
                       ensureChannel();
                       IntentFilter f = new IntentFilter();
@@ -7508,24 +7991,32 @@ jobs:
                                   }
                               }
 
-                              // 2. Check Wi-Fi Sony a6400 (Ctrl w/ Smartphone / Send to Smartphone)
+                              // 2. Check Wi-Fi Sony a6400 (Ctrl w/ Smartphone + Send to Smartphone UPnP)
                               if ("auto".equals(mode) || "wifi".equals(mode)) {
-                                  if (discoverWifiCamera()) {
-                                      if (!"wifi".equals(activeLink) || !connected) {
+                                  if (discoverWifiCamera(this)) {
+                                      boolean justConnected = !"wifi".equals(activeLink) || !connected;
+                                      if (justConnected) {
                                           connected = true;
                                           activeLink = "wifi";
-                                          cameraName = "Sony a6400 (Wi-Fi)";
-                                          String pSize = cfg.optString("wifiPostviewSize", "Original");
-                                          sonyJsonRpc(wifiCameraEndpoint, "startRecMode", new JSONArray());
-                                          sonyJsonRpc(wifiCameraEndpoint, "setPostviewImageSize", new JSONArray().put(pSize));
-                                          emitStatus(this, "Listening to Sony a6400 over Wi-Fi…");
+                                          cameraName = "Sony a6400 (" + wifiModeLabel + ")";
+                                          if (wifiCameraEndpoint != null) {
+                                              String pSize = cfg.optString("wifiPostviewSize", "Original");
+                                              sonyJsonRpc(wifiCameraEndpoint, "startRecMode", new JSONArray());
+                                              sonyJsonRpc(wifiCameraEndpoint, "setPostviewImageSize", new JSONArray().put(pSize));
+                                          }
+                                          emitStatus(this, "Listening via " + wifiModeLabel + "…");
+                                          lastWifiListPoll = 0L;
                                       }
-                                      // Long-poll getEvent for instant shutter snap pulls
-                                      pollWifiEventOnce();
                                       long now = System.currentTimeMillis();
-                                      if (now - lastWifiListPoll > 3000L && wifiAvEndpoint != null) {
+                                      if (now - lastWifiListPoll > 2500L && (wifiAvEndpoint != null || wifiContentDirUrl != null)) {
                                           lastWifiListPoll = now;
                                           pollWifiNewContentOnce();
+                                      }
+                                      if (wifiCameraEndpoint != null) {
+                                          // Short-poll getEvent (5s max) so content polling stays responsive
+                                          pollWifiEventOnce();
+                                      } else {
+                                          Thread.sleep(1000L);
                                       }
                                       continue;
                                   }
@@ -7552,7 +8043,7 @@ jobs:
                                   connected = false;
                                   activeLink = "none";
                                   cameraName = "";
-                                  emitStatus(this, "Waiting for Sony a6400 (Wi-Fi / USB)…");
+                                  emitStatus(this, (lastWifiError != null && !lastWifiError.isEmpty()) ? lastWifiError : "Waiting for Sony a6400 (Wi-Fi / USB)…");
                               }
                               Thread.sleep(1500L);
                           } catch (InterruptedException ie) {
@@ -7563,68 +8054,69 @@ jobs:
                       }
                   }
 
+                  private void collectTakePictureUrls(Object node, List<String> out) {
+                      if (node == null) return;
+                      if (node instanceof JSONObject) {
+                          JSONObject obj = (JSONObject) node;
+                          JSONArray tp = obj.optJSONArray("takePictureUrl");
+                          if (tp != null) {
+                              for (int i = 0; i < tp.length(); i++) {
+                                  String u = tp.optString(i, "");
+                                  if (!u.isEmpty() && !out.contains(u)) out.add(u);
+                              }
+                          }
+                          JSONArray names = obj.names();
+                          if (names != null) {
+                              for (int i = 0; i < names.length(); i++) {
+                                  String k = names.optString(i, "");
+                                  if ("takePictureUrl".equals(k)) continue;
+                                  collectTakePictureUrls(obj.opt(k), out);
+                              }
+                          }
+                      } else if (node instanceof JSONArray) {
+                          JSONArray arr = (JSONArray) node;
+                          for (int i = 0; i < arr.length(); i++) {
+                              collectTakePictureUrls(arr.opt(i), out);
+                          }
+                      }
+                  }
+
                   private void pollWifiEventOnce() {
                       if (wifiCameraEndpoint == null) return;
                       JSONObject ev = sonyJsonRpc(wifiCameraEndpoint, "getEvent", new JSONArray().put(true));
-                      if (ev == null) ev = sonyJsonRpc(wifiCameraEndpoint, "getEvent", new JSONArray().put(false));
                       if (ev == null || !ev.has("result")) return;
-                      JSONArray arr = ev.optJSONArray("result");
-                      if (arr == null || arr.length() <= 5) return;
-                      JSONArray takeArr = arr.optJSONArray(5);
-                      if (takeArr == null) return;
+                      List<String> urls = new ArrayList<>();
+                      collectTakePictureUrls(ev.optJSONArray("result"), urls);
+                      if (urls.isEmpty()) return;
                       Set<String> seen = loadSeenIds(this);
-                      for (int i = 0; i < takeArr.length(); i++) {
-                          JSONObject item = takeArr.optJSONObject(i);
-                          if (item == null) continue;
-                          JSONArray urls = item.optJSONArray("takePictureUrl");
-                          if (urls == null) continue;
-                          for (int u = 0; u < urls.length(); u++) {
-                              String url = urls.optString(u, "");
-                              if (url.isEmpty() || seen.contains("wifi:" + url)) continue;
-                              byte[] jpg = httpGetBytes(url, 15000);
-                              if (jpg != null && jpg.length > 0) {
-                                  queueSpoolBytes(this, "A6400_" + System.currentTimeMillis() + ".JPG", "image/jpeg", "wifi", jpg, "wifi:" + url);
-                              }
+                      for (String url : urls) {
+                          if (url.isEmpty() || seen.contains("wifi:" + url)) continue;
+                          byte[] jpg = httpGetBytes(url, 15000);
+                          if (jpg != null && jpg.length > 0) {
+                              queueSpoolBytes(this, "A6400_" + System.currentTimeMillis() + ".JPG", "image/jpeg", "wifi", jpg, "wifi:" + url);
                           }
                       }
                   }
 
                   private void pollWifiNewContentOnce() {
                       try {
-                          JSONObject res = sonyJsonRpc(wifiAvEndpoint, "getContentList",
-                              new JSONArray().put(new JSONObject()
-                                  .put("uri", "storage:memoryCard1")
-                                  .put("stIdx", 0)
-                                  .put("cnt", 5)
-                                  .put("view", "flat")
-                                  .put("sort", "descending")));
-                          if (res == null || !res.has("result")) return;
-                          JSONArray resArr = res.optJSONArray("result");
-                          if (resArr == null) return;
-                          JSONArray list = resArr.optJSONArray(0);
-                          if (list == null) return;
+                          List<JSONObject> items = fetchWifiMediaList(this, 8, false);
+                          if (items.isEmpty()) return;
                           Set<String> seen = loadSeenIds(this);
-                          for (int i = 0; i < list.length(); i++) {
-                              JSONObject c = list.optJSONObject(i);
-                              if (c == null) continue;
-                              String uri = c.optString("uri", "");
-                              String key = "wifi:" + uri;
-                              if (seen.contains(key)) continue;
-                              JSONObject content = c.optJSONObject("content");
-                              if (content == null) continue;
-                              JSONArray orig = content.optJSONArray("original");
-                              String url = (orig != null && orig.length() > 0 && orig.optJSONObject(0) != null)
-                                  ? orig.optJSONObject(0).optString("url", "")
-                                  : "";
-                              if (url.isEmpty()) continue;
-                              byte[] jpg = httpGetBytes(url, 15000);
-                              if (jpg != null && jpg.length > 0) {
-                                  String fileNo = c.optString("fileNo", "A6400_" + System.currentTimeMillis());
-                                  String fname = fileNo.toUpperCase(Locale.US).endsWith(".JPG") ? fileNo : (fileNo + ".JPG");
-                                  queueSpoolBytes(this, fname, "image/jpeg", "wifi", jpg, key);
+                          for (JSONObject it : items) {
+                              String key = it.optString("id", "");
+                              String url = it.optString("url", "");
+                              String name = it.optString("name", "A6400_" + System.currentTimeMillis() + ".JPG");
+                              boolean isRaw = it.optBoolean("isRaw", false);
+                              if (url.isEmpty() || key.isEmpty() || seen.contains(key)) continue;
+                              byte[] data = httpGetBytes(url, 20000);
+                              if (data != null && data.length > 0) {
+                                  queueSpoolBytes(this, name, isRaw ? "image/x-sony-arw" : "image/jpeg", "wifi", data, key);
                               }
                           }
-                      } catch (Exception ignored) {}
+                      } catch (Exception e) {
+                          lastWifiError = "Pull error: " + e.getMessage();
+                      }
                   }
 
                   // ---------------- Sony USB PC Remote PTP Tether (TRUE .ARW RAW in RAM!) ----------------
@@ -8055,17 +8547,18 @@ jobs:
                       liveViewThread = new Thread(new Runnable() {
                           @Override
                           public void run() {
-                              if (wifiCameraEndpoint == null && !discoverWifiCamera()) return;
+                              if (wifiCameraEndpoint == null && !discoverWifiCamera(SonyImportService.this)) return;
                               sonyJsonRpc(wifiCameraEndpoint, "startRecMode", new JSONArray());
                               JSONObject res = sonyJsonRpc(wifiCameraEndpoint, "startLiveview", new JSONArray());
                               if (res == null || !res.has("result")) return;
-                              String lvUrl = res.optJSONArray("result").optString(0, "");
+                              JSONArray lvArr = res.optJSONArray("result");
+                              String lvUrl = lvArr != null ? lvArr.optString(0, "") : "";
                               if (lvUrl.isEmpty()) return;
                               wifiLiveViewUrl = lvUrl;
                               HttpURLConnection conn = null;
                               BufferedInputStream bis = null;
                               try {
-                                  conn = (HttpURLConnection) new URL(lvUrl).openConnection();
+                                  conn = openWifiHttp(lvUrl);
                                   conn.setConnectTimeout(4000);
                                   conn.setReadTimeout(5000);
                                   bis = new BufferedInputStream(conn.getInputStream(), 65536);
