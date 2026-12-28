@@ -3829,7 +3829,7 @@ export function App() {
                         : 'text-[#d4d4d8]'
                     }`}
                   />
-                  <span className="hidden xl:inline">Sony</span>
+                  <span className="hidden sm:inline">a6400</span>
                   {sonyStatus.running && (
                     <span
                       aria-hidden="true"

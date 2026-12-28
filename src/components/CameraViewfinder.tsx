@@ -3004,13 +3004,20 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                 }}
                 aria-label="Sony a6400 sync"
                 title="Sony a6400 import & live auto-pull"
-                className="vf-press relative min-w-[40px] min-h-[40px] rounded-full bg-black/50 hover:bg-black/70 border border-white/15 text-[#f4f4f5] flex items-center justify-center backdrop-blur-md shrink-0"
+                className={`vf-press relative min-h-[40px] px-2.5 rounded-full border text-xs font-medium flex items-center gap-1.5 backdrop-blur-md whitespace-nowrap shrink-0 ${
+                  sonyState === 'connected'
+                    ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
+                    : sonyState === 'running'
+                    ? 'bg-[#e85d2a]/20 border-[#e85d2a]/50 text-[#ffd7c7]'
+                    : 'bg-black/50 hover:bg-black/70 border-white/15 text-[#f4f4f5]'
+                }`}
               >
-                <Wifi className={`w-4 h-4 ${sonyState === 'connected' ? 'text-emerald-400' : sonyState === 'running' ? 'text-[#e85d2a]' : 'text-white/90'}`} />
+                <Wifi className={`w-3.5 h-3.5 shrink-0 ${sonyState === 'connected' ? 'text-emerald-400' : sonyState === 'running' ? 'text-[#e85d2a]' : 'text-white/90'}`} />
+                <span>a6400</span>
                 {sonyState !== 'off' && (
                   <span
                     aria-hidden="true"
-                    className={`absolute top-1.5 right-1.5 w-2 h-2 rounded-full ring-1 ring-black/60 ${
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                       sonyState === 'connected' ? 'bg-emerald-400' : 'bg-[#e85d2a] animate-pulse'
                     }`}
                   />
@@ -3783,24 +3790,60 @@ export const CameraViewfinder: React.FC<CameraViewfinderProps> = ({
                       </button>
                     </div>
 
-                    {/* Library Import shortcut */}
-                    <div className="pt-2 border-t border-white/[0.08] flex items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setOptionsOpen(false);
-                          onOpenGallery();
-                        }}
-                        className="min-h-[40px] px-3 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] text-xs font-medium text-[#f4f4f5] flex items-center gap-2 transition-colors"
-                      >
-                        <ImagePlus className="w-4 h-4 text-[#e85d2a]" />
-                        Import photos or RAW
-                      </button>
-                      {activePresetObj && captureMode === 'final' && (
-                        <span className="text-[11px] text-[#8a8a93] truncate">
-                          Active: {activePresetObj.name}
-                        </span>
+                    {/* Library Import & Sony a6400 Sync shortcuts */}
+                    <div className="pt-2 border-t border-white/[0.08] space-y-2">
+                      {onOpenSony && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOptionsOpen(false);
+                            onOpenSony();
+                          }}
+                          className={`w-full min-h-[44px] px-3 rounded-xl border text-xs font-medium flex items-center justify-between gap-2 transition-colors ${
+                            sonyState === 'connected'
+                              ? 'bg-emerald-500/15 border-emerald-400/35 text-emerald-100 hover:bg-emerald-500/20'
+                              : sonyState === 'running'
+                              ? 'bg-[#e85d2a]/15 border-[#e85d2a]/40 text-white hover:bg-[#e85d2a]/20'
+                              : 'bg-white/[0.07] border-white/[0.1] text-[#f4f4f5] hover:bg-white/[0.12]'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2 min-w-0">
+                            <Wifi
+                              className={`w-4 h-4 shrink-0 ${
+                                sonyState === 'connected'
+                                  ? 'text-emerald-400'
+                                  : 'text-[#e85d2a]'
+                              }`}
+                            />
+                            <span className="truncate">Connect Sony a6400 (Wi-Fi / USB / SD)</span>
+                          </span>
+                          <span className="text-[10px] font-mono uppercase tracking-wider shrink-0 opacity-80">
+                            {sonyState === 'connected'
+                              ? 'Connected'
+                              : sonyState === 'running'
+                              ? 'Syncing'
+                              : 'Setup'}
+                          </span>
+                        </button>
                       )}
+                      <div className="flex items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOptionsOpen(false);
+                            onOpenGallery();
+                          }}
+                          className="min-h-[40px] px-3 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] text-xs font-medium text-[#f4f4f5] flex items-center gap-2 transition-colors"
+                        >
+                          <ImagePlus className="w-4 h-4 text-[#e85d2a]" />
+                          Import photos or RAW
+                        </button>
+                        {activePresetObj && captureMode === 'final' && (
+                          <span className="text-[11px] text-[#8a8a93] truncate">
+                            Active: {activePresetObj.name}
+                          </span>
+                        )}
+                      </div>
                     </div>
                   </>
                 )}
