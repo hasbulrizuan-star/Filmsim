@@ -820,21 +820,22 @@ export function computeAutoEdit(
     (salCount >= 6 && bgMedian > salMedian + 0.16 && salMedian < 0.43 && (hasBlueSky || whiteBgPct >= 8 || p95 > 0.78));
 
   // Skin-tone aware target luminance using ITA° (Individual Typology Angle)
+  // Tuned for bright, luminous, lively skin tones while keeping highlights cleanly rolled off.
   const skinTargetSrgb = hasPortrait
     ? skinITA > 41
       ? isOverblownFace || isUnderexposedFace
-        ? 0.6
-        : 0.63 // light / very light skin
+        ? 0.65
+        : 0.68 // light / very light skin
       : skinITA > 10
         ? isOverblownFace || isUnderexposedFace
-          ? 0.55
-          : 0.56 // medium / olive / tan skin
-        : 0.49 // deep / dark skin
-    : 0.55;
+          ? 0.6
+          : 0.62 // medium / olive / tan skin
+        : 0.54 // deep / dark skin
+    : 0.6;
 
   // Object- & color-aware metered luminance + target luminance
   let meteredSubjectSrgb = salMedian;
-  let targetMid = 0.5;
+  let targetMid = 0.55;
   let meterSourceTag = 'object';
 
   if (isOverblownFace) {
@@ -847,7 +848,7 @@ export function computeAutoEdit(
     meterSourceTag = 'underexposed face';
   } else if (explicitObjLumas.length >= 24) {
     meteredSubjectSrgb = pickPct(explicitObjLumas, 0.5, salMedian);
-    targetMid = hasPortrait ? skinTargetSrgb : isBacklit ? 0.52 : 0.5;
+    targetMid = hasPortrait ? skinTargetSrgb : isBacklit ? 0.58 : 0.56;
     meterSourceTag = 'subject';
   } else if (faceValid) {
     meteredSubjectSrgb = faceMedianLuma * 0.8 + salMedian * 0.2;
@@ -859,39 +860,40 @@ export function computeAutoEdit(
     meterSourceTag = skinITA > 41 ? 'light skin' : skinITA > 10 ? 'skin' : 'deep skin';
   } else if (isSnowOrHighKey) {
     meteredSubjectSrgb = p50 * 0.55 + salMedian * 0.45;
-    targetMid = clamp(Math.max(0.62, p50 * 0.98), 0.6, 0.74);
+    targetMid = clamp(Math.max(0.66, p50 * 1.02), 0.64, 0.78);
     meterSourceTag = 'high-key';
   } else if (isNight) {
     meteredSubjectSrgb = salCount >= 6 ? salMedian * 0.65 + p50 * 0.35 : p50;
-    targetMid = isBacklit ? 0.38 : 0.32;
+    targetMid = isBacklit ? 0.42 : 0.36;
     meterSourceTag = 'night';
   } else if (hasFoliage && !isBacklit) {
     meteredSubjectSrgb = salMedian * 0.6 + p50 * 0.4;
-    targetMid = 0.46;
+    targetMid = 0.52;
     meterSourceTag = 'foliage';
   } else if (isWarmScene && !isBacklit) {
     meteredSubjectSrgb = salMedian * 0.7 + p50 * 0.3;
-    targetMid = 0.48;
+    targetMid = 0.54;
     meterSourceTag = 'warm scene';
   } else if (isVividObject) {
     const vividMed = pickPct(vividLumas, 0.5, salMedian);
     meteredSubjectSrgb = salMedian * 0.6 + vividMed * 0.4;
-    targetMid = 0.5;
+    targetMid = 0.56;
     meterSourceTag = 'color object';
   } else if (hasBlueSky && salCount >= 4) {
     meteredSubjectSrgb = salMedian;
-    targetMid = isBacklit ? 0.52 : 0.49;
+    targetMid = isBacklit ? 0.58 : 0.54;
     meterSourceTag = 'sky + object';
   } else {
     meteredSubjectSrgb = salCount >= 4 ? salMedian * 0.72 + p50 * 0.28 : p50;
-    targetMid = isBacklit ? 0.52 : 0.5;
+    targetMid = isBacklit ? 0.58 : 0.55;
   }
 
   const dynRange = p95 - p05;
-  // Strict face highlight ceiling so auto exposure NEVER pushes bright cheeks/forehead into clipping
+  // Balanced face highlight ceiling so bright skin stays clean and never clips,
+  // while allowing enough EV lift that portraits look bright and vibrant instead of dim.
   const skinP90Srgb = pickPct(skinLumas, 0.9, faceP90Luma);
-  const safeFaceP90Lin = skinITA > 41 ? 0.58 : skinITA > 10 ? 0.52 : 0.46;
-  const safeFaceP95Lin = skinITA > 41 ? 0.66 : skinITA > 10 ? 0.6 : 0.54;
+  const safeFaceP90Lin = skinITA > 41 ? 0.68 : skinITA > 10 ? 0.62 : 0.56;
+  const safeFaceP95Lin = skinITA > 41 ? 0.78 : skinITA > 10 ? 0.72 : 0.66;
   const faceHighlightRef = faceValid ? Math.max(faceP90Luma, faceP95Luma * 0.94) : skinP90Srgb;
   const hasFaceHighlightGuard = faceValid || (hasPortrait && skinLumas.length >= 24);
   const maxFaceSafeEv = hasFaceHighlightGuard
@@ -908,28 +910,27 @@ export function computeAutoEdit(
       Math.max(0.02, srgbToLinear(targetMid)) / Math.max(0.04, srgbToLinear(faceMedianLuma)),
     );
     const p90Ev = Math.log2(
-      srgbToLinear(0.77) / Math.max(0.08, srgbToLinear(faceP90Luma)),
+      srgbToLinear(0.81) / Math.max(0.08, srgbToLinear(faceP90Luma)),
     );
     const severity = clamp(
-      Math.max(faceBlownPct * 1.35, (faceP90Luma - 0.8) * 3.2, (faceMedianLuma - 0.66) * 2.8),
-      0.16,
-      1.0,
+      Math.max(faceBlownPct * 1.2, (faceP90Luma - 0.82) * 3.0, (faceMedianLuma - 0.7) * 2.5),
+      0.14,
+      0.95,
     );
-    // For split-lit faces (blown cheek + shadowed cheek), use a gentler global EV drop and let monotonic highlights/shadows balance both sides
+    // Keep recovered overblown faces luminous and natural rather than gloomy gray.
     const desiredEv = isSplitLitFace
-      ? Math.min(medEv * 0.58, p90Ev * 0.55)
-      : Math.min(medEv * 0.85, p90Ev * 0.8) - severity * 0.2;
-    exposure = Number(clamp(Math.min(desiredEv, -0.3), -1.65, -0.3).toFixed(2));
+      ? Math.min(medEv * 0.52, p90Ev * 0.5)
+      : Math.min(medEv * 0.78, p90Ev * 0.74) - severity * 0.14;
+    exposure = Number(clamp(Math.min(desiredEv, -0.2), -1.5, -0.2).toFixed(2));
   } else if (isUnderexposedFace) {
     const faceEv = Math.log2(
       Math.max(0.02, srgbToLinear(targetMid)) / Math.max(0.008, srgbToLinear(faceMedianLuma)),
     );
-    // Prefer balanced EV + clean monotonic shadow lift over blasting global exposure upward
-    const softCeiling = faceP90Luma < 0.32 ? 1.65 : 1.45;
+    // Lift dim faces cleanly while letting monotonic highlights protect forehead/cheek peaks.
+    const softCeiling = faceP90Luma < 0.34 ? 1.95 : 1.75;
     const bgGuard =
-      hasBlueSky || p95 > 0.82 ? Math.min(faceEv * 0.68, softCeiling - 0.1) : faceEv * 0.72;
-    // Enforce strict highlight ceiling so forehead/cheek highlights NEVER blow out during recovery
-    exposure = Number(clamp(Math.min(bgGuard, maxFaceSafeEv), 0.1, softCeiling).toFixed(2));
+      hasBlueSky || p95 > 0.84 ? Math.min(faceEv * 0.78, softCeiling - 0.08) : faceEv * 0.84;
+    exposure = Number(clamp(Math.min(bgGuard, maxFaceSafeEv), 0.18, softCeiling).toFixed(2));
   } else {
     const rawEv = Math.log2(
       Math.max(0.02, srgbToLinear(targetMid)) / Math.max(0.015, srgbToLinear(meteredSubjectSrgb)),
@@ -937,95 +938,94 @@ export function computeAutoEdit(
     const protectP = hasBlueSky ? Math.max(skyP85, p95) : p98Safe(p95, p99);
     const maxSafeEv = hasUnrecoverableBlown
       ? hasFaceHighlightGuard
-        ? Math.min(1.15, maxFaceSafeEv)
-        : 1.35
-      : Math.log2((hasBlueSky ? 0.9 : 0.92) / Math.max(0.18, srgbToLinear(protectP)));
-    const evBlend = isNight ? 0.5 : hasPortrait ? 0.74 : isBacklit ? 0.72 : 0.7;
-    const evFloor = isNight ? -0.35 : -1.25;
-    const evCeiling = isNight ? 0.95 : isSnowOrHighKey ? 1.05 : hasFaceHighlightGuard ? 1.35 : 1.65;
-    // Never add clipping allowance bonus when a face/skin is present
-    const clipBonus = hasFaceHighlightGuard ? 0.0 : isBacklit || hasUnrecoverableBlown ? 0.24 : 0.14;
+        ? Math.min(1.45, maxFaceSafeEv)
+        : 1.65
+      : Math.log2((hasBlueSky ? 0.94 : 0.98) / Math.max(0.18, srgbToLinear(protectP)));
+    const evBlend = isNight ? 0.58 : hasPortrait ? 0.84 : isBacklit ? 0.82 : 0.8;
+    const evFloor = isNight ? -0.3 : -1.15;
+    const evCeiling = isNight ? 1.15 : isSnowOrHighKey ? 1.2 : hasFaceHighlightGuard ? 1.65 : 1.95;
+    // Allow a small controlled lift on non-face scenes; keep zero clipping bonus on faces.
+    const clipBonus = hasFaceHighlightGuard ? 0.0 : isBacklit || hasUnrecoverableBlown ? 0.28 : 0.18;
     const cappedEv = Math.min(rawEv * evBlend, maxSafeEv + clipBonus, maxFaceSafeEv);
     exposure = Number(clamp(cappedEv, evFloor, evCeiling).toFixed(2));
   }
 
   const expGain = Math.pow(2, exposure);
-  const estP99 = Math.min(1.5, srgbToLinear(p99) * expGain);
-  const estP95 = Math.min(1.3, srgbToLinear(p95) * expGain);
+  const estP99 = Math.min(1.6, srgbToLinear(p99) * expGain);
+  const estP95 = Math.min(1.4, srgbToLinear(p95) * expGain);
   const estP05 = Math.max(0, srgbToLinear(p05) * expGain);
-  const estFaceP90 = Math.min(1.5, srgbToLinear(faceP90Luma) * expGain);
+  const estFaceP90 = Math.min(1.6, srgbToLinear(faceP90Luma) * expGain);
 
   // 2. Highlights & Shadows (calibrated for strictly monotonic zone curves)
   let highlights = 0;
   if (isOverblownFace) {
     const hiStrength = clamp(
-      Math.round(52 + faceBlownPct * 48 + Math.max(0, estFaceP90 - 0.45) * 42 + (isSplitLitFace ? 10 : 0)),
-      52,
-      90,
+      Math.round(44 + faceBlownPct * 44 + Math.max(0, estFaceP90 - 0.5) * 40 + (isSplitLitFace ? 8 : 0)),
+      44,
+      82,
     );
     highlights = -hiStrength;
   } else if (isUnderexposedFace) {
-    if (estP99 > 0.7 || hasBlueSky || isBacklit || p95 > 0.72) {
-      highlights = -clamp(Math.round(28 + Math.max(0, estP99 - 0.6) * 50 + (isBacklit ? 14 : 0)), 28, 72);
-    } else if (estFaceP90 > 0.48 || estP95 > 0.6) {
-      highlights = -clamp(Math.round((Math.max(estFaceP90, estP95) - 0.44) * 55), 10, 42);
+    if (estP99 > 0.78 || hasBlueSky || isBacklit || p95 > 0.78) {
+      highlights = -clamp(Math.round(22 + Math.max(0, estP99 - 0.66) * 46 + (isBacklit ? 12 : 0)), 22, 64);
+    } else if (estFaceP90 > 0.58 || estP95 > 0.68) {
+      highlights = -clamp(Math.round((Math.max(estFaceP90, estP95) - 0.52) * 52), 10, 38);
     }
-  } else if (hasFaceHighlightGuard && estFaceP90 > 0.5) {
-    highlights = -clamp(Math.round((estFaceP90 - 0.44) * 85), 12, 58);
+  } else if (hasFaceHighlightGuard && estFaceP90 > 0.6) {
+    highlights = -clamp(Math.round((estFaceP90 - 0.52) * 78), 10, 50);
   } else if (hasUnrecoverableBlown) {
-    highlights = isBacklit ? -48 : -36;
-  } else if (hasBlueSky && skyP85 * Math.pow(2, exposure * 0.5) > 0.68) {
-    highlights = -clamp(Math.round((estP99 - 0.55) * 76), 18, 56);
-  } else if (estP99 > 0.76) {
-    highlights = -clamp(Math.round((estP99 - 0.58) * 78), 14, 62);
-  } else if (estP95 < 0.5 && !isNight) {
-    highlights = clamp(Math.round((0.56 - estP95) * 32), 4, 16);
+    highlights = isBacklit ? -42 : -30;
+  } else if (hasBlueSky && skyP85 * Math.pow(2, exposure * 0.5) > 0.72) {
+    highlights = -clamp(Math.round((estP99 - 0.6) * 72), 14, 52);
+  } else if (estP99 > 0.84) {
+    highlights = -clamp(Math.round((estP99 - 0.64) * 74), 12, 56);
+  } else if (estP95 < 0.58 && !isNight) {
+    highlights = clamp(Math.round((0.64 - estP95) * 34), 6, 20);
   }
 
   let shadows = 0;
   if (isUnderexposedFace) {
-    // Lean on monotonic shadow lift whenever exposure was capped to protect face highlights
-    const evGapBoost = Math.max(0, 0.9 - exposure) * 24;
+    const evGapBoost = Math.max(0, 1.0 - exposure) * 22;
     shadows = clamp(
-      Math.round(42 + (0.42 - Math.min(0.42, faceMedianLuma)) * 115 + faceShadowPct * 16 + evGapBoost),
-      42,
-      86,
+      Math.round(40 + (0.46 - Math.min(0.46, faceMedianLuma)) * 108 + faceShadowPct * 16 + evGapBoost),
+      40,
+      84,
     );
   } else if (isOverblownFace && isSplitLitFace) {
-    shadows = clamp(Math.round(28 + faceShadowPct * 44 + Math.max(0, 0.34 - faceP15Luma) * 40), 28, 58);
-  } else if (isOverblownFace && (p25 < 0.28 || faceP15Luma < 0.32)) {
-    shadows = clamp(Math.round((0.35 - Math.min(p25, faceP15Luma)) * 80), 12, 42);
-  } else if (hasFaceHighlightGuard && faceMedianLuma < 0.46 && exposure < 0.35) {
-    shadows = clamp(Math.round((0.48 - faceMedianLuma) * 145), 14, 56);
-  } else if (p25 < 0.3 || isBacklit || (hasUnrecoverableBlown && meteredSubjectSrgb < 0.5)) {
+    shadows = clamp(Math.round(28 + faceShadowPct * 42 + Math.max(0, 0.36 - faceP15Luma) * 38), 28, 56);
+  } else if (isOverblownFace && (p25 < 0.3 || faceP15Luma < 0.34)) {
+    shadows = clamp(Math.round((0.36 - Math.min(p25, faceP15Luma)) * 78), 12, 42);
+  } else if (hasFaceHighlightGuard && faceMedianLuma < 0.48 && exposure < 0.45) {
+    shadows = clamp(Math.round((0.5 - faceMedianLuma) * 140), 14, 54);
+  } else if (p25 < 0.32 || isBacklit || (hasUnrecoverableBlown && meteredSubjectSrgb < 0.54)) {
     shadows = clamp(
-      Math.round((0.35 - Math.min(p25, meteredSubjectSrgb)) * 95 + (isBacklit ? 16 : 0)),
-      8,
-      hasPortrait ? 46 : 52,
+      Math.round((0.37 - Math.min(p25, meteredSubjectSrgb)) * 90 + (isBacklit ? 18 : 0)),
+      10,
+      hasPortrait ? 48 : 54,
     );
-  } else if (p05 > 0.16 && !isNight && !isSnowOrHighKey) {
-    shadows = -clamp(Math.round((p05 - 0.12) * 50), 2, 12);
+  } else if (p05 > 0.18 && !isNight && !isSnowOrHighKey) {
+    shadows = -clamp(Math.round((p05 - 0.14) * 44), 2, 10);
   }
   if (isNight) {
-    shadows = clamp(Math.round(shadows * 0.65), 0, 28);
+    shadows = clamp(Math.round(shadows * 0.7), 0, 32);
   }
 
-  // 3. Whites & Blacks
-  let whites = hasPortrait ? 8 : isSnowOrHighKey ? 16 : 12;
+  // 3. Whites & Blacks — crisp luminous white point for "pop" without clipping skin
+  let whites = hasPortrait ? 14 : isSnowOrHighKey ? 20 : 18;
   if (isOverblownFace) {
-    whites = -clamp(Math.round(12 + faceBlownPct * 42 + Math.max(0, faceP90Luma - 0.85) * 60), 12, 42);
+    whites = -clamp(Math.round(8 + faceBlownPct * 36 + Math.max(0, faceP90Luma - 0.87) * 52), 8, 34);
   } else if (isUnderexposedFace) {
-    whites = estP99 > 0.9 ? -clamp(Math.round((estP99 - 0.85) * 30), 4, 22) : 2;
+    whites = estP99 > 0.96 ? -clamp(Math.round((estP99 - 0.9) * 26), 2, 18) : 10;
   } else if (hasUnrecoverableBlown) {
-    whites = 4;
-  } else if (hasBlueSky && estP99 > 0.92) {
-    whites = 2;
-  } else if (p99 < 0.94 && !isNight) {
-    whites = clamp(Math.round((0.96 - p99) * 100 + 8), 8, hasPortrait ? 22 : 30);
-  } else if (estP99 > 1.12) {
-    whites = -4;
+    whites = 10;
+  } else if (hasBlueSky && estP99 > 0.96) {
+    whites = 8;
+  } else if (p99 < 0.96 && !isNight) {
+    whites = clamp(Math.round((0.98 - p99) * 105 + 12), 12, hasPortrait ? 28 : 36);
+  } else if (estP99 > 1.2) {
+    whites = -2;
   } else if (isNight) {
-    whites = 4;
+    whites = 10;
   }
 
   // --- Intelligent Dark-Object Detection ("things supposed to be dark": black hair, clothes, tires, crevices) ---
@@ -1087,65 +1087,62 @@ export function computeAutoEdit(
     hasDarkObjects &&
     hasSceneContrast &&
     darkDistinctFromFace &&
-    estDarkLin > 0.0055 &&
+    estDarkLin > 0.0065 &&
     estDarkLin < 0.095;
 
-  // Skin-safe deep black anchoring: blacks curve ONLY affects [0, 0.08] linear (< 0.31 sRGB),
-  // so well-exposed skin tones stay 100% untouched. Soften slightly only if deep skin sits near blacks.
+  // Skin-safe deep black anchoring: slightly moderated max pull so portraits stay rich and crisp without feeling dark/heavy.
   const deepSkinNearBlack = faceValid && faceP15Luma < 0.28;
-  let blacks = hasPortrait ? -6 : hasFoliage ? -10 : -8;
+  let blacks = hasPortrait ? -4 : hasFoliage ? -10 : -8;
   let anchoredDarkObjects = false;
   if (hazyDarkObjects) {
-    // Target crisp rich black (~0.0035..0.008 linear -> ~0.04..0.08 sRGB) without crushing deep skin
-    const targetDarkLin = deepSkinNearBlack ? 0.01 : isNight ? 0.006 : 0.004;
+    const targetDarkLin = deepSkinNearBlack ? 0.012 : isNight ? 0.007 : 0.005;
     const hazeExcess = Math.max(0, estDarkLin - targetDarkLin);
-    // Solve approximate monotonic blacks pull: u_out = u + (b * 0.88) * u * (1 - u)^2
     const u = clamp(estDarkLin / 0.08, 0.02, 0.92);
     const uTarget = clamp(targetDarkLin / 0.08, 0.01, u);
     const denom = Math.max(0.02, 0.88 * u * (1 - u) * (1 - u));
     const solvedPull = Math.round(((u - uTarget) / denom) * 100);
-    const maxBlackPull = deepSkinNearBlack ? 42 : isNight ? 36 : 82;
-    blacks = -clamp(Math.max(solvedPull, Math.round(hazeExcess * 1250 + 18)), 18, maxBlackPull);
+    const maxBlackPull = deepSkinNearBlack ? 34 : isNight ? 30 : hasPortrait ? 52 : 66;
+    blacks = -clamp(Math.max(solvedPull, Math.round(hazeExcess * 1100 + 16)), 16, maxBlackPull);
     anchoredDarkObjects = blacks <= -20;
   } else if (isUnderexposedFace && !hasDarkObjects) {
-    blacks = clamp(Math.round(4 + Math.max(0, 0.25 - faceMedianLuma) * 40), 4, 14);
+    blacks = clamp(Math.round(6 + Math.max(0, 0.28 - faceMedianLuma) * 38), 6, 16);
   } else if (isOverblownFace && isSplitLitFace) {
-    blacks = clamp(Math.round(2 + faceShadowPct * 12), 2, 8);
-  } else if (p01 > 0.04) {
-    blacks = -clamp(Math.round((p01 - 0.025) * 180 + 8), 8, deepSkinNearBlack ? 26 : 56);
+    blacks = clamp(Math.round(4 + faceShadowPct * 12), 4, 10);
+  } else if (p01 > 0.045) {
+    blacks = -clamp(Math.round((p01 - 0.03) * 160 + 6), 6, deepSkinNearBlack ? 24 : hasPortrait ? 38 : 48);
     anchoredDarkObjects = blacks <= -20;
-  } else if (estP05 < 0.008 && !isNight && !hasDarkObjects) {
-    blacks = clamp(Math.round((0.014 - estP05) * 650), 4, 12);
+  } else if (estP05 < 0.009 && !isNight && !hasDarkObjects) {
+    blacks = clamp(Math.round((0.015 - estP05) * 650), 4, 14);
   }
 
-  // 4. Contrast, Dehaze & Clarity
-  let contrast = hasPortrait ? 2 : hasFoliage ? 6 : 4;
+  // 4. Contrast, Dehaze & Clarity — punchier clean contrast & micro-pop
+  let contrast = hasPortrait ? 8 : hasFoliage ? 12 : 10;
   if (isOverblownFace || isUnderexposedFace) {
-    contrast = dynRange < 0.45 ? 2 : 0;
-  } else if (dynRange < 0.56) {
-    contrast = clamp(Math.round((0.64 - dynRange) * 28 + 2), 2, hasPortrait ? 6 : 10);
-  } else if (dynRange > 0.8) {
-    contrast = hasPortrait ? 0 : 2;
+    contrast = dynRange < 0.5 ? 6 : 4;
+  } else if (dynRange < 0.58) {
+    contrast = clamp(Math.round((0.66 - dynRange) * 32 + 6), 6, hasPortrait ? 14 : 18);
+  } else if (dynRange > 0.82) {
+    contrast = hasPortrait ? 4 : 6;
   }
 
   const dehaze =
     isOverblownFace || isUnderexposedFace
       ? 0
       : hasBlueSky && p05 > 0.08 && dynRange < 0.68
-        ? clamp(Math.round((p05 - 0.06) * 85 + 4), 4, 16)
+        ? clamp(Math.round((p05 - 0.06) * 85 + 6), 6, 18)
         : p05 > 0.1 && dynRange < 0.62
-          ? clamp(Math.round((p05 - 0.08) * 90), 2, hasPortrait ? 8 : 14)
+          ? clamp(Math.round((p05 - 0.08) * 90 + 2), 4, hasPortrait ? 10 : 16)
           : 0;
   const clarity =
     isOverblownFace
-      ? 0
+      ? 2
       : isUnderexposedFace
-        ? 1
+        ? 4
         : hasPortrait
-          ? 2
+          ? 6
           : isNight
-            ? 8
-            : clamp(Math.round((0.7 - dynRange) * 16 + 4), 4, 10);
+            ? 12
+            : clamp(Math.round((0.72 - dynRange) * 18 + 8), 8, 16);
 
   // 5. Intelligent Multi-Cue White Balance (catches blue/green/orange face casts & histogram skew)
   const wbEst = estimateAutoWhiteBalance(canvas, autoBase, autoBaseEnabled);
@@ -1171,25 +1168,25 @@ export function computeAutoEdit(
     if (Math.abs(tint) <= 2) tint = 0;
   }
 
-  // 6. Vibrance & Saturation: restore washed-out overblown skin subtly without overcooking vivid scenes
-  let vibrance = hasPortrait ? 8 : hasFoliage || isVividObject ? 6 : 12;
+  // 6. Vibrance & Saturation: lively clean color pop while keeping skin tones natural
+  let vibrance = hasPortrait ? 14 : hasFoliage || isVividObject ? 14 : 16;
   if (isOverblownFace) {
-    vibrance = clamp(Math.round(8 + faceBlownPct * 14), 8, 16);
-  } else if (avgSat < 0.34) {
-    vibrance = clamp(Math.round((0.38 - avgSat) * 68 + 4), 6, hasPortrait ? 14 : 22);
-  } else if (avgSat > 0.54) {
-    vibrance = -clamp(Math.round((avgSat - 0.5) * 32), 0, 12);
+    vibrance = clamp(Math.round(12 + faceBlownPct * 16), 12, 20);
+  } else if (avgSat < 0.36) {
+    vibrance = clamp(Math.round((0.4 - avgSat) * 72 + 10), 12, hasPortrait ? 22 : 28);
+  } else if (avgSat > 0.56) {
+    vibrance = -clamp(Math.round((avgSat - 0.52) * 28), 0, 10);
   }
   const saturation = hasPortrait
     ? avgSat > 0.56
       ? -4
       : 0
     : avgSat < 0.24
-      ? 5
+      ? 6
       : avgSat > 0.62
         ? -6
-        : 0;
-  const sharpen = isOverblownFace ? 8 : isUnderexposedFace ? 8 : hasPortrait ? 10 : hasFoliage ? 16 : 14;
+        : 2;
+  const sharpen = isOverblownFace ? 10 : isUnderexposedFace ? 10 : hasPortrait ? 12 : hasFoliage ? 18 : 16;
 
   const tags: string[] = [meterSourceTag];
   if (wbEst.faceCastDetected) tags.push(wbEst.castLabel);

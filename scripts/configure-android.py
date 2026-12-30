@@ -472,9 +472,56 @@ java_code = textwrap.dedent("""\
                 } else {
                     startService(intent);
                 }
+                if (total > 0 && !isFinishing()) {
+                    runOnUiThread(new Runnable() {
+                        @Override
+                        public void run() {
+                            keepWebViewAliveIfExporting();
+                        }
+                    });
+                }
             } catch (Exception ignored) {
                 processingServiceRunning = false;
             }
+        }
+
+        private boolean hasActiveBackgroundExport() {
+            return processingServiceRunning
+                || activeJsProcJobs.get() > 0
+                || activeNativeProcJobs.get() > 0;
+        }
+
+        private void keepWebViewAliveIfExporting() {
+            if (!hasActiveBackgroundExport() || isFinishing()) return;
+            try {
+                if (bridge != null && bridge.getWebView() != null) {
+                    final WebView wv = bridge.getWebView();
+                    wv.resumeTimers();
+                    wv.onResume();
+                }
+            } catch (Exception ignored) {}
+        }
+
+        private void scheduleBackgroundWebViewKeepAlive() {
+            if (!hasActiveBackgroundExport() || isFinishing()) return;
+            keepWebViewAliveIfExporting();
+            try {
+                if (getWindow() != null && getWindow().getDecorView() != null) {
+                    final View decor = getWindow().getDecorView();
+                    decor.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            keepWebViewAliveIfExporting();
+                        }
+                    }, 120L);
+                    decor.postDelayed(new Runnable() {
+                        @Override
+                        public void run() {
+                            keepWebViewAliveIfExporting();
+                        }
+                    }, 600L);
+                }
+            } catch (Exception ignored) {}
         }
 
         private void submitProcTask(final String reqId, final Runnable task) {
@@ -697,6 +744,12 @@ java_code = textwrap.dedent("""\
         @Override
         public void onResume() {
             super.onResume();
+            try {
+                if (bridge != null && bridge.getWebView() != null) {
+                    bridge.getWebView().resumeTimers();
+                    bridge.getWebView().onResume();
+                }
+            } catch (Exception ignored) {}
             boolean granted = ContextCompat.checkSelfPermission(
                 this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED;
             if (granted != lastKnownCameraGranted) {
@@ -759,6 +812,15 @@ java_code = textwrap.dedent("""\
             updateGyroRegistration(false);
             closeCameraAsync();
             super.onPause();
+            // Capacitor's BridgeActivity.onPause() pauses WebView timers/JS; keep them alive while exporting.
+            scheduleBackgroundWebViewKeepAlive();
+        }
+
+        @Override
+        public void onStop() {
+            super.onStop();
+            // Prevent Chromium/Android from suspending batch exports when switching apps or locking screen.
+            scheduleBackgroundWebViewKeepAlive();
         }
 
         @Override

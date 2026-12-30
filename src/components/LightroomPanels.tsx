@@ -1191,40 +1191,70 @@ export const DetailPanel: React.FC<DetailPanelProps> = ({
   onChange,
   onCommit,
 }) => (
-  <div className="space-y-0.5">
-    <DarkroomSlider
-      id={`${prefix}-sharpen`}
-      label="Sharpen"
-      value={adjustments.sharpen}
-      min={0}
-      max={100}
-      defaultValue={0}
-      formatValue={(v) => `${Math.round(v)}%`}
-      onChange={(v) => onChange('sharpen', v)}
-      onCommit={onCommit}
-    />
-    <DarkroomSlider
-      id={`${prefix}-nr`}
-      label="Noise reduction"
-      value={adjustments.noiseReduction}
-      min={0}
-      max={100}
-      defaultValue={0}
-      formatValue={(v) => `${Math.round(v)}%`}
-      onChange={(v) => onChange('noiseReduction', v)}
-      onCommit={onCommit}
-    />
-    <DarkroomSlider
-      id={`${prefix}-cnr`}
-      label="Color noise reduction"
-      value={adjustments.colorNoiseReduction}
-      min={0}
-      max={100}
-      defaultValue={0}
-      formatValue={(v) => `${Math.round(v)}%`}
-      onChange={(v) => onChange('colorNoiseReduction', v)}
-      onCommit={onCommit}
-    />
+  <div className="space-y-1.5">
+    <div className="space-y-0.5 rounded-lg border border-amber-500/20 bg-amber-500/[0.04] px-2.5 py-2">
+      <div className="mb-1 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-amber-300/90">
+        <span>PureRAW Engine</span>
+        <span className="font-normal normal-case tracking-normal text-zinc-400">Edge-safe</span>
+      </div>
+      <DarkroomSlider
+        id={`${prefix}-deep-denoise`}
+        label="Pure Denoise"
+        value={adjustments.deepDenoise ?? 0}
+        min={0}
+        max={100}
+        defaultValue={0}
+        formatValue={(v) => `${Math.round(v)}%`}
+        onChange={(v) => onChange('deepDenoise', v)}
+        onCommit={onCommit}
+      />
+      <DarkroomSlider
+        id={`${prefix}-pure-detail`}
+        label="Pure Detail"
+        value={adjustments.pureDetail ?? 0}
+        min={0}
+        max={100}
+        defaultValue={0}
+        formatValue={(v) => `${Math.round(v)}%`}
+        onChange={(v) => onChange('pureDetail', v)}
+        onCommit={onCommit}
+      />
+    </div>
+    <div className="space-y-0.5 pt-1">
+      <DarkroomSlider
+        id={`${prefix}-sharpen`}
+        label="Sharpen"
+        value={adjustments.sharpen}
+        min={0}
+        max={100}
+        defaultValue={0}
+        formatValue={(v) => `${Math.round(v)}%`}
+        onChange={(v) => onChange('sharpen', v)}
+        onCommit={onCommit}
+      />
+      <DarkroomSlider
+        id={`${prefix}-nr`}
+        label="Noise reduction"
+        value={adjustments.noiseReduction}
+        min={0}
+        max={100}
+        defaultValue={0}
+        formatValue={(v) => `${Math.round(v)}%`}
+        onChange={(v) => onChange('noiseReduction', v)}
+        onCommit={onCommit}
+      />
+      <DarkroomSlider
+        id={`${prefix}-cnr`}
+        label="Color noise reduction"
+        value={adjustments.colorNoiseReduction}
+        min={0}
+        max={100}
+        defaultValue={0}
+        formatValue={(v) => `${Math.round(v)}%`}
+        onChange={(v) => onChange('colorNoiseReduction', v)}
+        onCommit={onCommit}
+      />
+    </div>
   </div>
 );
 

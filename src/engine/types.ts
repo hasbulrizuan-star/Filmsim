@@ -254,6 +254,8 @@ export interface Adjustments {
   sharpen: number; // 0..100
   noiseReduction: number; // 0..100
   colorNoiseReduction: number; // 0..100
+  deepDenoise?: number; // 0..100 — PureRAW-style multi-scale patch NLM + chroma outlier denoise
+  pureDetail?: number; // 0..100 — Multi-scale halo-clamped deconvolution-style sharpening
   // Optics
   lensDistortion: number; // -100..+100
   chromaticAberration: number; // 0..100
@@ -666,6 +668,8 @@ export function createDefaultAdjustments(): Adjustments {
     sharpen: 0,
     noiseReduction: 0,
     colorNoiseReduction: 0,
+    deepDenoise: 0,
+    pureDetail: 0,
     lensDistortion: 0,
     chromaticAberration: 0,
   };

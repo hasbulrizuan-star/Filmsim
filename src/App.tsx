@@ -3112,6 +3112,21 @@ export function App() {
     [decodingRawId, applyFullRawUpgrade, pushToast],
   );
 
+  // MessageChannel yields without requestAnimationFrame stalls or background setTimeout clamping.
+  const yieldBackgroundSafe = (): Promise<void> =>
+    new Promise<void>((resolve) => {
+      if (typeof MessageChannel !== 'undefined') {
+        const ch = new MessageChannel();
+        ch.port1.onmessage = () => {
+          ch.port1.onmessage = null;
+          resolve();
+        };
+        ch.port2.postMessage(null);
+      } else {
+        setTimeout(resolve, 0);
+      }
+    });
+
   const renderSinglePhotoBlob = async (
     item: PhotoItem,
     onStage?: (stageLabel: string) => void,
@@ -3132,8 +3147,7 @@ export function App() {
     const useFullRaw = exportOptions.rawMode !== 'preview';
     if (!rawDecodeHandled && useFullRaw && item.isRaw && item.rawSource === 'embedded') {
       onStage?.('Decoding full RAW…');
-      // Use setTimeout(0) instead of requestAnimationFrame so backgrounded WebViews never stall.
-      await new Promise<void>((r) => setTimeout(r, 0));
+      await yieldBackgroundSafe();
       const singlePool = new LibRawWorkerPool(1);
       try {
         const refPts = sampleCanvasLumaPercentiles(item.previewCanvas);
@@ -3528,8 +3542,7 @@ export function App() {
           threads: concurrency,
           cancelled: false,
         }));
-        // Use setTimeout(0) instead of requestAnimationFrame so backgrounded Android WebViews keep running.
-        await new Promise<void>((r) => setTimeout(r, 0));
+        await yieldBackgroundSafe();
         if (cancelBatchRef.current) {
           if (decodedCanvas) {
             decodedCanvas.width = 0;
@@ -3586,6 +3599,11 @@ export function App() {
           errorMap.set(item.id, err instanceof Error ? err.message : 'Export error');
         } finally {
           completed++;
+          const pctDone = Math.round((completed / queue.length) * 100);
+          setExportProgress((p) => ({
+            ...p,
+            percent: Math.max(p.percent ?? 0, pctDone),
+          }));
         }
       }
     } finally {

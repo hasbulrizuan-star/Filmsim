@@ -119,6 +119,8 @@ export function applyRecipeWithSyncOptions(
     next.adjustments.sharpen = srcAdj.sharpen;
     next.adjustments.noiseReduction = srcAdj.noiseReduction;
     next.adjustments.colorNoiseReduction = srcAdj.colorNoiseReduction;
+    next.adjustments.deepDenoise = srcAdj.deepDenoise ?? 0;
+    next.adjustments.pureDetail = srcAdj.pureDetail ?? 0;
   }
 
   if (opts.optics) {
@@ -179,7 +181,7 @@ export const COPY_SELECTION_FIELDS: Array<{
   { key: 'wb', label: 'White balance', description: 'Temperature (warmth) and tint' },
   { key: 'color', label: 'Color', description: 'Vibrance, saturation, B&W, HSL, color grading' },
   { key: 'effects', label: 'Effects', description: 'Texture, clarity, dehaze, grain, halation, bloom, bokeh, vignette' },
-  { key: 'detail', label: 'Detail', description: 'Sharpening and noise reduction' },
+  { key: 'detail', label: 'Detail', description: 'Pure Denoise, Pure Detail, sharpening & NR' },
   { key: 'optics', label: 'Optics', description: 'Lens distortion and fringe correction' },
   { key: 'crop', label: 'Crop & rotate', description: 'Framing, aspect ratio, straighten, and flip' },
   { key: 'masks', label: 'Masks', description: 'Local adjustment masks (replaces existing masks)' },
@@ -283,6 +285,8 @@ export function applyRecipeWithCopySelection(
     next.adjustments.sharpen = srcAdj.sharpen;
     next.adjustments.noiseReduction = srcAdj.noiseReduction;
     next.adjustments.colorNoiseReduction = srcAdj.colorNoiseReduction;
+    next.adjustments.deepDenoise = srcAdj.deepDenoise ?? 0;
+    next.adjustments.pureDetail = srcAdj.pureDetail ?? 0;
   }
 
   if (sel.optics) {
@@ -329,6 +333,8 @@ export function isPhotoEdited(photo: PhotoItem): boolean {
     a.sharpen !== DEFAULT_ADJ.sharpen ||
     a.noiseReduction !== DEFAULT_ADJ.noiseReduction ||
     a.colorNoiseReduction !== DEFAULT_ADJ.colorNoiseReduction ||
+    (a.deepDenoise ?? 0) !== (DEFAULT_ADJ.deepDenoise ?? 0) ||
+    (a.pureDetail ?? 0) !== (DEFAULT_ADJ.pureDetail ?? 0) ||
     a.lensDistortion !== DEFAULT_ADJ.lensDistortion ||
     a.chromaticAberration !== DEFAULT_ADJ.chromaticAberration
   );

@@ -422,6 +422,8 @@ uniform float uVignetteFeather;
 uniform float uSharpen;
 uniform float uNoiseRed;
 uniform float uColorNoiseRed;
+uniform float uDeepDenoise;
+uniform float uPureDetail;
 uniform float uLensDistortion;
 uniform float uChromaticAberr;
 uniform float uShowClipping;
@@ -566,6 +568,38 @@ void accBilateral(
   }
 }
 
+void accPureNlm(
+  vec3 sc,
+  float spatialW,
+  float pC,
+  vec3 cC,
+  float invHL2,
+  float invHC2,
+  float invHChromaGate2,
+  inout float sumL,
+  inout float sumWL,
+  inout vec3 sumC,
+  inout float sumWC
+) {
+  float ls = luma709(sc);
+  float ps = sqrt(max(ls, 0.0));
+  float dp = ps - pC;
+  float dp2 = dp * dp;
+  vec3 cs = sc - vec3(ls);
+  vec3 dcVec = cs - cC;
+  float dc2 = dot(dcVec, dcVec);
+
+  // Luma weight uses both perceptual luma similarity AND chroma gate so color edges never bleed
+  float wl = spatialW * exp(-dp2 * invHL2 - dc2 * invHChromaGate2);
+  sumL += ls * wl;
+  sumWL += wl;
+
+  // Outlier-rejected wide chroma weight erases magenta/green high-ISO blotches completely
+  float wc = spatialW * exp(-dp2 * invHL2 * 0.45) / (1.0 + dc2 * invHC2);
+  sumC += cs * wc;
+  sumWC += wc;
+}
+
 void main() {
   vec3 src = sampleLensRgb(vUv);
   if (uCompare > 0.5) {
@@ -610,13 +644,21 @@ void main() {
     }
   }
 
-  // 1a. Detail: Strong Multi-Radius Bilateral Noise Reduction (luma & chroma) + Optical Sharpen + Texture
-  bool needFine = (uSharpen > 0.001) || (uNoiseRed > 0.001) || (uColorNoiseRed > 0.001) || (abs(uTexture) > 0.001);
+  // 1a. Detail: Pure Denoise (multi-scale NLM + adaptive flatness + chroma outlier) &
+  //     Pure Detail (two-scale halo-clamped deconvolution sharpening) + classic NR/Sharpen
+  bool needFine =
+    (uSharpen > 0.001) ||
+    (uPureDetail > 0.001) ||
+    (uNoiseRed > 0.001) ||
+    (uColorNoiseRed > 0.001) ||
+    (uDeepDenoise > 0.001) ||
+    (abs(uTexture) > 0.001);
   if (needFine) {
     float lC0 = luma709(lin);
     float rad = clamp(max(uResolution.x, uResolution.y) / 900.0, 0.9, 3.0);
     vec2 s1 = texel * (rad * 1.15);
     vec2 s2 = texel * (rad * 2.55);
+    vec2 s3 = texel * (rad * 4.2);
 
     // Ring 1 (8 taps around center)
     vec3 n0 = decodeSourceLinear(sampleLensRgb(vUv + vec2(-s1.x, -s1.y)), uSourceEncoding);
@@ -630,10 +672,18 @@ void main() {
 
     vec3 innerBlur = (n1 + n3 + n5 + n7) * 0.125 + (n0 + n2 + n6 + n8) * 0.0625 + lin * 0.25;
     float lB = luma709(innerBlur);
+    float lMidAvg = lB;
 
-    // Perform 2-ring perceptual bilateral denoise whenever either NR slider is active
-    if (uNoiseRed > 0.001 || uColorNoiseRed > 0.001) {
-      // Ring 2 (8 wider isotropic taps for blotchy high-ISO luma grain & color noise)
+    // Exact 3x3 luminance bounds (used for halo-free overshoot clamping in Pure Detail)
+    float ln0 = luma709(n0); float ln1 = luma709(n1); float ln2 = luma709(n2);
+    float ln3 = luma709(n3); float ln5 = luma709(n5); float ln6 = luma709(n6);
+    float ln7 = luma709(n7); float ln8 = luma709(n8);
+    float lMin3 = min(lC0, min(min(min(ln0, ln1), min(ln2, ln3)), min(min(ln5, ln6), min(ln7, ln8))));
+    float lMax3 = max(lC0, max(max(max(ln0, ln1), max(ln2, ln3)), max(max(ln5, ln6), max(ln7, ln8))));
+
+    // Fetch Ring 2 whenever any denoise or Pure Detail is active
+    bool needRing2 = (uNoiseRed > 0.001) || (uColorNoiseRed > 0.001) || (uDeepDenoise > 0.001) || (uPureDetail > 0.001);
+    if (needRing2) {
       vec3 o0 = decodeSourceLinear(sampleLensRgb(vUv + vec2( 0.0,   -s2.y)), uSourceEncoding);
       vec3 o1 = decodeSourceLinear(sampleLensRgb(vUv + vec2( 0.0,    s2.y)), uSourceEncoding);
       vec3 o2 = decodeSourceLinear(sampleLensRgb(vUv + vec2(-s2.x,   0.0 )), uSourceEncoding);
@@ -643,63 +693,154 @@ void main() {
       vec3 o6 = decodeSourceLinear(sampleLensRgb(vUv + vec2(-s2.x * 0.72,  s2.y * 0.72)), uSourceEncoding);
       vec3 o7 = decodeSourceLinear(sampleLensRgb(vUv + vec2( s2.x * 0.72,  s2.y * 0.72)), uSourceEncoding);
 
-      // Evaluate edge similarity in perceptual gamma space (uniform across shadows/midtones/sky)
-      float pC = sqrt(max(lC0, 0.0));
-      float invSigL = 1.0 / max(0.001, mix(0.032, 0.24, uNoiseRed));
-      float invSigC = 1.0 / max(0.001, mix(0.07, 0.36, uColorNoiseRed));
-      float invSigL2 = invSigL * invSigL;
-      float invSigC2 = invSigC * invSigC;
-      float spOuterL = mix(0.35, 0.95, uNoiseRed);
+      lMidAvg = (luma709(o0 + o1 + o2 + o3) * 0.14 + luma709(o4 + o5 + o6 + o7) * 0.11);
 
-      float wLSum = 1.0;
-      float bilatL = lC0;
-      float wCSum = 0.6;
-      vec3 bilatChroma = (lin - vec3(lC0)) * 0.6;
+      // Step 1: Classic bilateral NR (when enabled)
+      if (uNoiseRed > 0.001 || uColorNoiseRed > 0.001) {
+        float pC = sqrt(max(lC0, 0.0));
+        float invSigL = 1.0 / max(0.001, mix(0.032, 0.24, uNoiseRed));
+        float invSigC = 1.0 / max(0.001, mix(0.07, 0.36, uColorNoiseRed));
+        float invSigL2 = invSigL * invSigL;
+        float invSigC2 = invSigC * invSigC;
+        float spOuterL = mix(0.35, 0.95, uNoiseRed);
 
-      // GLSL ES 1.00 safe unrolled accumulation via helper function
-      accBilateral(n0, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
-      accBilateral(n1, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
-      accBilateral(n2, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
-      accBilateral(n3, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
-      accBilateral(n5, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
-      accBilateral(n6, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
-      accBilateral(n7, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
-      accBilateral(n8, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
-      accBilateral(o0, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
-      accBilateral(o1, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
-      accBilateral(o2, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
-      accBilateral(o3, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
-      accBilateral(o4, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
-      accBilateral(o5, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
-      accBilateral(o6, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
-      accBilateral(o7, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+        float wLSum = 1.0;
+        float bilatL = lC0;
+        float wCSum = 0.6;
+        vec3 bilatChroma = (lin - vec3(lC0)) * 0.6;
 
-      float targetL = lC0;
-      if (uNoiseRed > 0.001) {
-        float cleanL = bilatL / max(wLSum, 0.0001);
-        targetL = mix(lC0, cleanL, clamp(uNoiseRed, 0.0, 1.0));
+        accBilateral(n0, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+        accBilateral(n1, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+        accBilateral(n2, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+        accBilateral(n3, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+        accBilateral(n5, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+        accBilateral(n6, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+        accBilateral(n7, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+        accBilateral(n8, 1.0, 0.85, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+        accBilateral(o0, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+        accBilateral(o1, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+        accBilateral(o2, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+        accBilateral(o3, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+        accBilateral(o4, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+        accBilateral(o5, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+        accBilateral(o6, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+        accBilateral(o7, spOuterL, 1.15, pC, invSigL2, invSigC2, uNoiseRed, uColorNoiseRed, bilatL, wLSum, bilatChroma, wCSum);
+
+        float targetL = lC0;
+        if (uNoiseRed > 0.001) {
+          targetL = mix(lC0, bilatL / max(wLSum, 0.0001), clamp(uNoiseRed, 0.0, 1.0));
+        }
+        vec3 targetChroma = lin - vec3(lC0);
+        if (uColorNoiseRed > 0.001) {
+          targetChroma = mix(targetChroma, bilatChroma / max(wCSum, 0.0001), clamp(uColorNoiseRed * 0.98, 0.0, 1.0));
+        }
+        lin = max(vec3(targetL) + targetChroma, vec3(0.0));
       }
 
-      vec3 targetChroma = lin - vec3(lC0);
-      if (uColorNoiseRed > 0.001) {
-        vec3 cleanC = bilatChroma / max(wCSum, 0.0001);
-        targetChroma = mix(targetChroma, cleanC, clamp(uColorNoiseRed * 0.98, 0.0, 1.0));
-      }
+      // Step 2: Pure Denoise (DxO PureRAW-inspired multi-scale NLM + adaptive flatness + chroma outlier cleanup)
+      if (uDeepDenoise > 0.001) {
+        float dd = clamp(uDeepDenoise, 0.0, 1.0);
+        float lCur = luma709(lin);
+        float pCur = sqrt(max(lCur, 0.0));
+        vec3 cCur = lin - vec3(lCur);
 
-      lin = max(vec3(targetL) + targetChroma, vec3(0.0));
+        // Distinguish real directional step edges from isotropic sensor noise in perceptual gamma space
+        float p0 = sqrt(max(ln0, 0.0)); float p1 = sqrt(max(ln1, 0.0));
+        float p2 = sqrt(max(ln2, 0.0)); float p3 = sqrt(max(ln3, 0.0));
+        float p5 = sqrt(max(ln5, 0.0)); float p6 = sqrt(max(ln6, 0.0));
+        float p7 = sqrt(max(ln7, 0.0)); float p8 = sqrt(max(ln8, 0.0));
+        float stepH = abs(p5 - p3);
+        float stepV = abs(p7 - p1);
+        float stepD1 = abs(p8 - p0);
+        float stepD2 = abs(p6 - p2);
+        float stepEnergy = max(max(stepH, stepV), max(stepD1, stepD2));
+        float flatness = 1.0 - smoothstep(0.018 + dd * 0.055, 0.085 + dd * 0.165, stepEnergy);
+
+        // Adaptive perceptual bandwidth: wider in flat skies/shadows/walls, tighter along real edges/hair
+        float hL = mix(0.04, 0.25, dd) * (1.0 + flatness * 1.15 * dd);
+        float invHL2 = 1.0 / max(0.0004, hL * hL);
+        float hC = mix(0.05, 0.22, dd);
+        float invHC2 = 1.0 / max(0.001, hC * hC * 0.25);
+        float invHChromaGate2 = 1.0 / max(0.002, mix(0.08, 0.28, dd) * mix(0.08, 0.28, dd));
+
+        // Lower center weight in flat regions so strong high-ISO grain is erased completely
+        float wCenterL = mix(0.9, mix(0.45, 0.14, flatness), dd);
+        float wCenterC = mix(0.45, 0.08, dd);
+        float sumL = lCur * wCenterL;
+        float sumWL = wCenterL;
+        vec3 sumC = cCur * wCenterC;
+        float sumWC = wCenterC;
+
+        // Ring 1 (8 taps)
+        accPureNlm(n0, 0.85, pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+        accPureNlm(n1, 1.0,  pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+        accPureNlm(n2, 0.85, pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+        accPureNlm(n3, 1.0,  pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+        accPureNlm(n5, 1.0,  pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+        accPureNlm(n6, 0.85, pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+        accPureNlm(n7, 1.0,  pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+        accPureNlm(n8, 0.85, pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+
+        // Ring 2 (8 wider isotropic taps)
+        float wRing2 = mix(0.55, 1.0, dd) * (0.75 + 0.35 * flatness);
+        accPureNlm(o0, wRing2, pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+        accPureNlm(o1, wRing2, pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+        accPureNlm(o2, wRing2, pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+        accPureNlm(o3, wRing2, pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+        accPureNlm(o4, wRing2 * 0.85, pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+        accPureNlm(o5, wRing2 * 0.85, pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+        accPureNlm(o6, wRing2 * 0.85, pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+        accPureNlm(o7, wRing2 * 0.85, pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+
+        // Ring 3 (4 far cardinal taps to flatten coarse low-frequency blotchy high-ISO chroma & luma noise)
+        vec3 f0 = decodeSourceLinear(sampleLensRgb(vUv + vec2( 0.0,  -s3.y)), uSourceEncoding);
+        vec3 f1 = decodeSourceLinear(sampleLensRgb(vUv + vec2( 0.0,   s3.y)), uSourceEncoding);
+        vec3 f2 = decodeSourceLinear(sampleLensRgb(vUv + vec2(-s3.x,  0.0 )), uSourceEncoding);
+        vec3 f3 = decodeSourceLinear(sampleLensRgb(vUv + vec2( s3.x,  0.0 )), uSourceEncoding);
+        float wRing3 = dd * (0.45 + 0.55 * flatness);
+        accPureNlm(f0, wRing3, pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+        accPureNlm(f1, wRing3, pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+        accPureNlm(f2, wRing3, pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+        accPureNlm(f3, wRing3, pCur, cCur, invHL2, invHC2, invHChromaGate2, sumL, sumWL, sumC, sumWC);
+
+        float cleanL = sumL / max(sumWL, 0.0001);
+        vec3 cleanC = sumC / max(sumWC, 0.0001);
+        float lMix = clamp(dd * (0.84 + 0.16 * flatness), 0.0, 1.0);
+        float cMix = clamp(dd * 1.12, 0.0, 1.0);
+        lin = max(vec3(mix(lCur, cleanL, lMix)) + mix(cCur, cleanC, cMix), vec3(0.0));
+      }
     }
 
     float lC = luma709(lin);
 
-    // Luminance-only halo-clamped Sharpen & Texture (noise-cored when NR is active)
+    // Classic Luminance-only halo-clamped Sharpen & Texture (noise-cored when NR/Pure Denoise is active)
+    float nrGuard = max(uNoiseRed, uDeepDenoise);
     float fineBoost = uSharpen * 2.4 + uTexture * 1.4;
     if (abs(fineBoost) > 0.001) {
       float detail = lC - lB;
-      float nrCore = uNoiseRed > 0.001 ? smoothstep(0.0, 0.02 + uNoiseRed * 0.035, abs(detail)) : 1.0;
+      float nrCore = nrGuard > 0.001 ? smoothstep(0.0, 0.02 + nrGuard * 0.035, abs(detail)) : 1.0;
       float damped = (detail * nrCore) / (1.0 + abs(detail) * 6.0);
       float lGain = clamp(lC + damped * fineBoost, 0.0, 12.0);
       float ratio = lC > 0.0005 ? lGain / lC : 1.0;
       lin = max(lin * clamp(ratio, 0.25, 2.5), vec3(0.0));
+      lC = luma709(lin);
+    }
+
+    // Pure Detail: Two-scale deconvolution-inspired sharpening with noise coring & strict halo clamping
+    if (uPureDetail > 0.001) {
+      float pd = clamp(uPureDetail, 0.0, 1.0);
+      float dFine = lC - lB;
+      float dMicro = lC - lMidAvg;
+      float rawDetail = dFine * 0.72 + dMicro * 0.48;
+      float coreThr = 0.003 + nrGuard * 0.022;
+      float coreMask = smoothstep(0.0, coreThr, abs(rawDetail));
+      float boost = pd * 3.1;
+      float lSharp = lC + (rawDetail * coreMask * boost) / (1.0 + abs(rawDetail) * 4.5);
+      // Asymmetric overshoot clamping to local 3x3 envelope eliminates white/dark ringing halos
+      float overshoot = (lMax3 - lMin3) * 0.16 + 0.003;
+      float lClamped = clamp(lSharp, max(0.0, lMin3 - overshoot), min(12.0, lMax3 + overshoot));
+      float ratio = lC > 0.0005 ? lClamped / lC : 1.0;
+      lin = max(lin * clamp(ratio, 0.35, 2.2), vec3(0.0));
     }
   }
 
@@ -1719,6 +1860,8 @@ export class FilmSimEngine {
     gl.uniform1f(gl.getUniformLocation(p, 'uSharpen'), (adj.sharpen ?? 0) / 100);
     gl.uniform1f(gl.getUniformLocation(p, 'uNoiseRed'), (adj.noiseReduction ?? 0) / 100);
     gl.uniform1f(gl.getUniformLocation(p, 'uColorNoiseRed'), (adj.colorNoiseReduction ?? 0) / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uDeepDenoise'), (adj.deepDenoise ?? 0) / 100);
+    gl.uniform1f(gl.getUniformLocation(p, 'uPureDetail'), (adj.pureDetail ?? 0) / 100);
     gl.uniform1f(gl.getUniformLocation(p, 'uLensDistortion'), (adj.lensDistortion ?? 0) / 100);
     gl.uniform1f(gl.getUniformLocation(p, 'uChromaticAberr'), (adj.chromaticAberration ?? 0) / 100);
     gl.uniform1f(gl.getUniformLocation(p, 'uShowClipping'), params.showClipping ? 1 : 0);
@@ -2152,8 +2295,16 @@ export function renderFallback2D(
   const fineBoost = ((adj.sharpen ?? 0) / 100) * 2.4 + ((adj.texture ?? 0) / 100) * 1.4;
   const nrAmt = (adj.noiseReduction ?? 0) / 100;
   const cnrAmt = (adj.colorNoiseReduction ?? 0) / 100;
+  const deepDenoiseAmt = Math.max(0, Math.min(1, (adj.deepDenoise ?? 0) / 100));
+  const pureDetailAmt = Math.max(0, Math.min(1, (adj.pureDetail ?? 0) / 100));
   const needCpuClarity = Math.abs(clarity) > 0.001;
-  const needCpuFine = Math.abs(fineBoost) > 0.001 || nrAmt > 0.001 || cnrAmt > 0.001 || needCpuClarity;
+  const needCpuFine =
+    Math.abs(fineBoost) > 0.001 ||
+    nrAmt > 0.001 ||
+    cnrAmt > 0.001 ||
+    deepDenoiseAmt > 0.001 ||
+    pureDetailAmt > 0.001 ||
+    needCpuClarity;
   const srcCopy = needCpuFine && !linBuf ? new Uint8ClampedArray(d) : null;
   const linCopy = needCpuFine && linBuf ? new Float32Array(linBuf) : null;
   const radStep = Math.max(1, Math.min(3, Math.round(Math.max(w, h) / 900)));
@@ -2185,6 +2336,7 @@ export function renderFallback2D(
         };
         const r1 = radStep;
         const r2 = Math.max(2, Math.round(radStep * 2.2));
+        const r3 = Math.max(4, Math.round(radStep * 4.0));
         const xm1 = x >= r1 ? x - r1 : 0;
         const xp1 = x + r1 < w ? x + r1 : w - 1;
         const ym1 = y >= r1 ? y - r1 : 0;
@@ -2193,6 +2345,10 @@ export function renderFallback2D(
         const xp2 = x + r2 < w ? x + r2 : w - 1;
         const ym2 = y >= r2 ? y - r2 : 0;
         const yp2 = y + r2 < h ? y + r2 : h - 1;
+        const xm3 = x >= r3 ? x - r3 : 0;
+        const xp3 = x + r3 < w ? x + r3 : w - 1;
+        const ym3 = y >= r3 ? y - r3 : 0;
+        const yp3 = y + r3 < h ? y + r3 : h - 1;
 
         const lC0 = 0.2126 * baseR + 0.7152 * baseG + 0.0722 * baseB;
         const pC = Math.sqrt(Math.max(0, lC0));
@@ -2204,8 +2360,18 @@ export function renderFallback2D(
           [xm1, ym1, 0.75], [xp1, ym1, 0.75], [xm1, yp1, 0.75], [xp1, yp1, 0.75],
           [xm2, y, 0.65], [xp2, y, 0.65], [x, ym2, 0.65], [x, yp2, 0.65],
         ];
+        const ring2Diag: Array<[number, number, number]> = [
+          [Math.max(0, Math.round(x - r2 * 0.72)), Math.max(0, Math.round(y - r2 * 0.72)), 0.85],
+          [Math.min(w - 1, Math.round(x + r2 * 0.72)), Math.max(0, Math.round(y - r2 * 0.72)), 0.85],
+          [Math.max(0, Math.round(x - r2 * 0.72)), Math.min(h - 1, Math.round(y + r2 * 0.72)), 0.85],
+          [Math.min(w - 1, Math.round(x + r2 * 0.72)), Math.min(h - 1, Math.round(y + r2 * 0.72)), 0.85],
+        ];
 
         let lBlur = lC0 * 0.25;
+        let lMidSum = 0;
+        let lMin3 = lC0;
+        let lMax3 = lC0;
+        const innerP = new Float32Array(8);
         let wLSum = 1;
         let bilatL = lC0;
         let wCSum = 0.6;
@@ -2213,13 +2379,30 @@ export function renderFallback2D(
         let cG = (baseG - lC0) * 0.6;
         let cB = (baseB - lC0) * 0.6;
 
+        const tapSamples: Array<[number, number, number, number, number]> = [];
+
         for (let ci = 0; ci < coords.length; ci++) {
           const [sx, sy, sp] = coords[ci];
           const [sr, sg, sb] = readRgb(sx, sy);
           const ls = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
-          if (ci < 4) lBlur += ls * 0.125;
-          else if (ci < 8) lBlur += ls * 0.0625;
-          const dp = Math.sqrt(Math.max(0, ls)) - pC;
+          const ps = Math.sqrt(Math.max(0, ls));
+          if (ci < 4) {
+            lBlur += ls * 0.125;
+            innerP[ci] = ps;
+            if (ls < lMin3) lMin3 = ls;
+            if (ls > lMax3) lMax3 = ls;
+          } else if (ci < 8) {
+            lBlur += ls * 0.0625;
+            innerP[ci] = ps;
+            if (ls < lMin3) lMin3 = ls;
+            if (ls > lMax3) lMax3 = ls;
+          } else {
+            lMidSum += ls * 0.14;
+          }
+          if (deepDenoiseAmt > 0.001) {
+            tapSamples.push([sr, sg, sb, ls, ci < 4 ? 1.0 : ci < 8 ? 0.85 : 0.9]);
+          }
+          const dp = ps - pC;
           const dp2 = dp * dp;
           if (nrAmt > 0.001) {
             const wl = sp * Math.exp(-dp2 * invSigL2);
@@ -2235,6 +2418,18 @@ export function renderFallback2D(
           }
         }
 
+        if (deepDenoiseAmt > 0.001 || pureDetailAmt > 0.001) {
+          for (let di = 0; di < ring2Diag.length; di++) {
+            const [sx, sy, sp] = ring2Diag[di];
+            const [sr, sg, sb] = readRgb(sx, sy);
+            const ls = 0.2126 * sr + 0.7152 * sg + 0.0722 * sb;
+            lMidSum += ls * 0.11;
+            if (deepDenoiseAmt > 0.001) {
+              tapSamples.push([sr, sg, sb, ls, sp * 0.82]);
+            }
+          }
+        }
+
         let targetL = nrAmt > 0.001 ? lC0 + (bilatL / wLSum - lC0) * nrAmt : lC0;
         let dR = baseR - lC0;
         let dG = baseG - lC0;
@@ -2245,10 +2440,94 @@ export function renderFallback2D(
           dG += (cG / wCSum - dG) * cf;
           dB += (cB / wCSum - dB) * cf;
         }
+
+        if (deepDenoiseAmt > 0.001) {
+          const dd = deepDenoiseAmt;
+          const stepEnergy = Math.max(
+            Math.abs(innerP[1] - innerP[0]),
+            Math.abs(innerP[3] - innerP[2]),
+            Math.abs(innerP[7] - innerP[4]),
+            Math.abs(innerP[6] - innerP[5]),
+          );
+          const fLo = 0.018 + dd * 0.055;
+          const fHi = 0.085 + dd * 0.165;
+          const ft = Math.max(0, Math.min(1, (stepEnergy - fLo) / Math.max(0.0001, fHi - fLo)));
+          const flatness = 1 - ft * ft * (3 - 2 * ft);
+
+          const pCur = Math.sqrt(Math.max(0, targetL));
+          const hL = (0.04 + (0.25 - 0.04) * dd) * (1 + flatness * 1.15 * dd);
+          const invHL2 = 1 / Math.max(0.0004, hL * hL);
+          const hC = 0.05 + (0.22 - 0.05) * dd;
+          const invHC2 = 1 / Math.max(0.001, hC * hC * 0.25);
+          const hCg = 0.08 + (0.28 - 0.08) * dd;
+          const invHCg2 = 1 / Math.max(0.002, hCg * hCg);
+
+          const wCenterL = 0.9 + (0.45 + (0.14 - 0.45) * flatness - 0.9) * dd;
+          const wCenterC = 0.45 + (0.08 - 0.45) * dd;
+          let sumL = targetL * wCenterL;
+          let sumWL = wCenterL;
+          let sumCR = dR * wCenterC;
+          let sumCG = dG * wCenterC;
+          let sumCB = dB * wCenterC;
+          let sumWC = wCenterC;
+
+          // Far cardinal taps for coarse high-ISO chroma & luma blotches
+          const farW = dd * (0.45 + 0.55 * flatness);
+          const farCoords: Array<[number, number]> = [[x, ym3], [x, yp3], [xm3, y], [xp3, y]];
+          for (let fi = 0; fi < farCoords.length; fi++) {
+            const [sr, sg, sb] = readRgb(farCoords[fi][0], farCoords[fi][1]);
+            tapSamples.push([sr, sg, sb, 0.2126 * sr + 0.7152 * sg + 0.0722 * sb, farW]);
+          }
+
+          for (let ti = 0; ti < tapSamples.length; ti++) {
+            const [sr, sg, sb, ls, sw] = tapSamples[ti];
+            const dp = Math.sqrt(Math.max(0, ls)) - pCur;
+            const dp2 = dp * dp;
+            const csr = sr - ls;
+            const csg = sg - ls;
+            const csb = sb - ls;
+            const dcr = csr - dR;
+            const dcg = csg - dG;
+            const dcb = csb - dB;
+            const dc2 = dcr * dcr + dcg * dcg + dcb * dcb;
+            const wl = sw * Math.exp(-dp2 * invHL2 - dc2 * invHCg2);
+            sumL += ls * wl;
+            sumWL += wl;
+            const wc = (sw * Math.exp(-dp2 * invHL2 * 0.45)) / (1 + dc2 * invHC2);
+            sumCR += csr * wc;
+            sumCG += csg * wc;
+            sumCB += csb * wc;
+            sumWC += wc;
+          }
+
+          const cleanL = sumL / Math.max(0.0001, sumWL);
+          const lMix = Math.min(1, dd * (0.84 + 0.16 * flatness));
+          const cMix = Math.min(1, dd * 1.12);
+          targetL = targetL + (cleanL - targetL) * lMix;
+          dR = dR + (sumCR / Math.max(0.0001, sumWC) - dR) * cMix;
+          dG = dG + (sumCG / Math.max(0.0001, sumWC) - dG) * cMix;
+          dB = dB + (sumCB / Math.max(0.0001, sumWC) - dB) * cMix;
+        }
+
+        const nrGuard = Math.max(nrAmt, deepDenoiseAmt);
         if (Math.abs(fineBoost) > 0.001) {
           const det = targetL - lBlur;
-          const damped = det / (1 + Math.abs(det) * 6);
-          targetL = Math.max(0, Math.min(4, targetL + damped * fineBoost));
+          const coreThr = nrGuard > 0.001 ? 0.02 + nrGuard * 0.035 : 0;
+          const coreT = coreThr > 0 ? Math.max(0, Math.min(1, Math.abs(det) / coreThr)) : 1;
+          const nrCore = coreThr > 0 ? coreT * coreT * (3 - 2 * coreT) : 1;
+          const damped = (det * nrCore) / (1 + Math.abs(det) * 6);
+          targetL = Math.max(0, Math.min(12, targetL + damped * fineBoost));
+        }
+        if (pureDetailAmt > 0.001) {
+          const dFine = targetL - lBlur;
+          const dMicro = targetL - lMidSum;
+          const rawDetail = dFine * 0.72 + dMicro * 0.48;
+          const coreThr = 0.003 + nrGuard * 0.022;
+          const ct = Math.max(0, Math.min(1, Math.abs(rawDetail) / coreThr));
+          const coreMask = ct * ct * (3 - 2 * ct);
+          const lSharp = targetL + (rawDetail * coreMask * (pureDetailAmt * 3.1)) / (1 + Math.abs(rawDetail) * 4.5);
+          const overshoot = (lMax3 - lMin3) * 0.16 + 0.003;
+          targetL = Math.max(Math.max(0, lMin3 - overshoot), Math.min(Math.min(12, lMax3 + overshoot), lSharp));
         }
         baseR = Math.max(0, targetL + dR);
         baseG = Math.max(0, targetL + dG);
